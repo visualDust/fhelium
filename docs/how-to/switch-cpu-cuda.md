@@ -28,27 +28,37 @@ Backend inclusion is a source-build choice. A visible GPU does not add CUDA to a
 
 ## Select placement for created values
 
+Values follow the device of the data they are created from:
+
+| Call | Device without `device=` |
+| --- | --- |
+| `encode`, `encrypt_message`, `prepare_compressed_plaintext` with a Tensor message | the Tensor's device |
+| the same calls with a Python list or scalar | PyTorch's default device |
+| `create_secret_key`, `create_keys`, and key properties such as `engine.rotation_key(step)` | PyTorch's default device |
+| `create_public_key`, `create_rotation_key` and other keys derived from a secret key | the secret key's device |
+| `encrypt`, `decrypt`, `decode` | the device of their plaintext or ciphertext |
+
+Placing the message on the device therefore places the computation:
+
 ```python
 import fhelium as fh
 import torch
 from fhelium.eager import Engine
 
-config = fh.CkksConfig.parse(fh.Preset.slots8192_scale40_depth7)
-engine = Engine(config)
-
-torch.set_default_device("cuda:0")
-plaintext = engine.encode(message)
-secret_key = engine.create_secret_key()
+engine = Engine(fh.Preset.slots8192_scale40_depth7)
+message = torch.linspace(-0.1, 0.1, engine.num_slots, dtype=torch.float64, device="cuda:0")
+ciphertext = engine.encrypt_message(message)        # on cuda:0
+plaintext = engine.encode(message.cpu())            # on cpu
 ```
 
-Source and material factories use `torch.get_default_device()` when `device` is omitted. A caller may instead select placement on each call:
+`device=` on a call places its result on that device, moving the message first:
 
 ```python
-plaintext = engine.encode(message, device="cuda:0")
 secret_key = engine.create_secret_key(device="cuda:0")
-public_key = engine.create_public_key(secret_key)
-ciphertext = engine.encrypt(plaintext, public_key)
+ciphertext = engine.encrypt_message([0.1, 0.2], device="cuda:0")
 ```
+
+A secret or public key that an operation needs and the Engine has not been given is generated on that operation's device, and evaluation keys generated on demand are placed on the device of the operation that needs them.
 
 The first operation on a device constructs and caches that device's RNS/NTT tables, random stream, operation bindings, and direct-dispatch state. Later calls reuse them. Random streams on different devices use separate nonce domains.
 
@@ -60,7 +70,7 @@ Homomorphic operations dispatch from Tensor operand placement:
 cuda_sum = engine.add(cuda_left, cuda_right)
 ```
 
-They do not consult PyTorch's default device and do not move operands. Invalid mixed-device calls fail in Torch or native execution rather than triggering an Engine copy:
+Ciphertext operators such as `a * b` and `a.roll(1)` follow the same rule. Neither consults PyTorch's default device, and neither moves operands. Invalid mixed-device calls fail in Torch or native execution rather than triggering an Engine copy:
 
 ```python
 engine.add(cpu_ciphertext, cuda_ciphertext)
@@ -93,7 +103,7 @@ cuda_secret_key = cpu_secret_key.to("cuda:0")
 plaintext_cuda = engine.decrypt(cuda_ciphertext, cuda_secret_key)
 ```
 
-To opt into cached, lazy replicas of installed keys, construct the Engine with `allow_automatic_key_replication=True`. Enabling this setting permits secret, public, and evaluation-key tensors to be copied to devices selected by operands. The original key remains on its source device; this setting does not provide secure memory erasure or a device trust policy.
+To opt into cached, lazy replicas of keys held by the Engine, construct the Engine with `allow_automatic_key_replication=True`. Enabling this setting permits secret, public, and evaluation-key tensors to be copied to devices selected by operands. The original key remains on its source device; this setting does not provide secure memory erasure or a device trust policy.
 
 ## Preserve one key relation across devices
 
@@ -115,11 +125,9 @@ The Engine does not silently resample a destination secret key. Unless automatic
 
 ## Compiled execution placement
 
-Prepare a Compilation’s numerical materials on the intended device before linking with `OperationBackend`. `prepare_material_bindings` can fill missing symbols from caller-supplied device-local providers and keys; direct Tensor assignment is also available. Neither a material lookup nor linking generates evaluation keys or silently transfers incompatible operands. See [Bind and deploy a Program](persist-compiled-program.md) for a complete procedure.
+Placement in a compiled function is part of its dataflow. A `.to(device)`, `.cpu()`, or `.pin_memory()` call on a value inside the function is captured as a `fhelium_memory.transfer` of its payload and executes at that position on every call; every other operation executes on the device of its operands, as in Eager mode. Compile neither inserts nor removes transfers, so a function that mixes devices states each transfer where it occurs. Argument devices are part of the call signature: calling the same function with CPU and CUDA inputs prepares two specializations. Materials such as keys and plaintexts captured from the function's closure or instance keep the device they had at capture; place them on the execution device before the first call.
 
-For a callable, placement contributes to its input signature. Prepare the intended placed inputs and retain the specialization’s resources while reusing it. A manually linked Program and a compiled callable use the same Backend execution mechanisms; neither requires an Engine to own the binding. Non-Tensor handles such as process groups must be supplied for the destination process. CUDA Graph captures and fixed buffers need their own destination-device construction and lifetime management.
-
-A creation operation may define its own static or dynamic device parameter when it allocates a new Tensor without a placed Tensor operand. Operations over existing Tensor values dispatch from operand placement. A pass that changes placement must insert a real transfer operation before or after the numerical operation, rather than attaching a generic device attribute to every operation. `fhelium_memory.transfer` represents an actual placement change; mixed-device arithmetic regions still require callers to insert and schedule those transfers.
+A loaded artifact runs on the device passed to `fc.load(..., device=...)`, which places its CUDA materials and execution there; keys supplied to it are read on their own device and should be on that device.
 
 ## Account for backend-specific capabilities
 
@@ -127,7 +135,7 @@ CPU and CUDA share public CKKS methods, but not every optimization exists on bot
 
 - CPU uses the indexed radix-2 NTT backend and Torch intra-op parallelism;
 - CUDA may provide indexed radix-2 and configuration-selected compact NTT implementations;
-- CUDA Graph capture, CUDA streams, and device-resident graph buffers remain CUDA-specific execution mechanisms.
+- CUDA Graph execution of compiled callables, CUDA streams, and fixed device buffers are CUDA-specific; compiled callables on CPU run their schedules directly.
 
 Callers that depend on one implementation should check the installed backend and requested implementation rather than infer capability from the public method name.
 

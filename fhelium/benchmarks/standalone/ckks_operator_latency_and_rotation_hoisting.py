@@ -20,6 +20,7 @@ from fhelium.benchmarks.model import (
 from fhelium.benchmarks.registry import register_benchmark
 from fhelium.benchmarks.synthetic import ckks_engine, ckks_message
 from fhelium.eager import Engine
+from fhelium.values import EvaluationKeyRequirements
 from fhelium.benchmarks.timing import (
     measure,
     measure_paired,
@@ -109,9 +110,15 @@ def _operator_latency(
     ct_y = engine.encrypt_message(y, device=device)
     ct_x_ntt = engine.coefficient_domain_to_ntt_domain(ct_x)
     ct_y_ntt = engine.coefficient_domain_to_ntt_domain(ct_y)
-    engine.relinearization_key
-    for rotation_step in rotation_steps:
-        engine.rotation_key(rotation_step)
+    engine.keys.update(
+        engine.create_keys(
+            EvaluationKeyRequirements(
+                rotation_steps=frozenset(rotation_steps),
+                requires_relinearization=True,
+            ),
+            device=device,
+        )
+    )
 
     operations = {
         "encrypt_message": lambda: engine.encrypt_message(x, device=device),
@@ -119,7 +126,7 @@ def _operator_latency(
         "add": lambda: engine.add(ct_x, ct_y),
         "multiply": lambda: engine.multiply(ct_x_ntt, ct_y_ntt),
         "rotate_with_key": lambda: engine.rotate_with_key(
-            ct_x, engine.rotation_key(rotation_steps[0])
+            ct_x, engine.rotation_key(rotation_steps[0], device=device)
         ),
         f"rotate_many_by_steps[{len(rotation_steps)}]": lambda: (
             engine.rotate_many_by_steps(ct_x, rotation_steps)
@@ -217,7 +224,7 @@ def _operator_latency(
         engine.decrypt_message(product, device="cpu"), x * y
     )
     rotated = engine.rotate_with_key(
-        ct_x, engine.rotation_key(rotation_steps[0])
+        ct_x, engine.rotation_key(rotation_steps[0], device=device)
     )
     correctness["rotate_with_key"] = _error_stats(
         engine.decrypt_message(rotated, device="cpu"),
@@ -342,7 +349,7 @@ def _rotation_workload(
     max_count = max(counts)
     rotation_steps = tuple(range(1, max_count + 1))
     for rotation_step in rotation_steps:
-        engine.rotation_key(rotation_step)
+        engine.rotation_key(rotation_step, device=device)
 
     rows = []
     evidence = []
@@ -354,7 +361,9 @@ def _rotation_workload(
 
         def independent_rotation():
             return [
-                engine.rotate_with_key(ct, engine.rotation_key(rotation_step))
+                engine.rotate_with_key(
+                    ct, engine.rotation_key(rotation_step, device=device)
+                )
                 for rotation_step in selected
             ]
 

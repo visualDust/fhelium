@@ -1,22 +1,11 @@
 """Galois permutations of bit-reversed NTT evaluations."""
 
 from __future__ import annotations
-from functools import cache
-from xdsl.ir import Operation
 from fhelium.backend.implementation import OperationInvocation
 from fhelium.backend.resources import BoundResource, ResourceRequirement
-from fhelium.ir.dialects.ntt import AutomorphismOp
 import torch
 
-from fhelium.native.wrapper import ntt_ops
-
-
-@cache
-def ntt_galois_indices(
-    n: int, galois_element: int, device: torch.device
-) -> torch.Tensor:
-    """Map stored bit-reversed NTT positions through the Galois automorphism."""
-    return ntt_ops.galois_indices(n.bit_length() - 1, galois_element).to(device)
+from fhelium.backend.lowering import ExecBuilder
 
 
 class NativeNttAutomorphismImplementation:
@@ -24,20 +13,20 @@ class NativeNttAutomorphismImplementation:
 
     name = "native-ntt-automorphism"
     supports_in_place = False
-    operation_types: tuple[type[Operation], ...] = (AutomorphismOp,)
+    operations: tuple[str, ...] = ("fhelium_ntt.automorphism",)
 
     def resource_requirements(
         self, invocation: OperationInvocation
     ) -> tuple[ResourceRequirement, ...]:
         return ()
 
-    def execute(
+    def lower(
         self,
         invocation: OperationInvocation,
         values: tuple[torch.Tensor, ...],
         resources: tuple[BoundResource, ...],
-        *,
-        in_place: bool,
+        builder: ExecBuilder,
+        /,
     ) -> tuple[torch.Tensor, ...]:
         from fhelium.native.wrapper import ckks_ops
 

@@ -1,84 +1,50 @@
-# Key material lifecycle
+# Evaluation keys
 
 **Example source:** [`examples/02_eager_key_materials.py`](https://github.com/VisualDust/fhelium/blob/main/examples/02_eager_key_materials.py)
 
-Example 02 creates keys from one secret, installs selected evaluator capabilities, and inspects their layouts. File persistence and artifact generations are covered by [10](value-memory-and-persistence.md) and [11](artifact-store.md).
+Example 02 lets a client Engine generate keys on demand, provisions a fixed set ahead of time, and evaluates on a server Engine that holds no secret key. [Manage evaluation keys](../how-to/provision-keyset.md) describes every step in detail.
 
 ```bash
-python examples/02_eager_key_materials.py --preset slots8192-scale40-depth7 --rotations=-4,-1,1,2,4
+python examples/02_eager_key_materials.py --device cuda:0 --rotations=1,2,4
 ```
 
-## 1. Create typed keys
+## 1. Generate keys on demand
 
 ```python
-secret_key = engine.create_secret_key()
-public_key = engine.create_public_key(secret_key)
-relinearization_key = engine.create_relinearization_key(secret_key)
-rotation_key = engine.create_rotation_key(1, secret_key)
+client = Engine(config)
+x = client.encrypt_message(message)
+y = (x * x).roll(3)
 ```
 
-The roles are distinct:
+The product needs a relinearization key and the roll a rotation key for step 3. Neither is in `client.keys`, so the Engine generates both from its secret key, which encryption created on the message's device, and adds them to `client.keys`. The example prints the set afterwards.
 
-| Key | Primary use | Typical dense axes |
-| --- | --- | --- |
-| [`SecretKey`](../api/fhelium/values/keys.md#secretkey) | decryption and generation of derived keys | `[limb, coefficient]` |
-| [`PublicKey`](../api/fhelium/values/keys.md#publickey) | public-key encryption | `[key component, limb, coefficient]` |
-| [`RelinearizationKey`](../api/fhelium/values/keys.md#relinearizationkey) | three-component to two-component conversion | `[digit, key component, limb, coefficient]` |
-| [`RotationKey`](../api/fhelium/values/keys.md#rotationkey) | one slot automorphism/key switch | `[digit, key component, limb, coefficient]` |
-
-The example uses factory calls so key creation is visible. Code that must forbid implicit key creation can construct the engine with `allow_automatic_key_generation=False` and install only the keys it owns.
-
-Factory methods select placement directly:
+## 2. Provision a fixed set
 
 ```python
-secret_key = engine.create_secret_key(device="cuda:0")
-public_key = engine.create_public_key(secret_key)
-rotation_key = engine.create_rotation_key(1, secret_key)
+keys = client.create_keys(
+    EvaluationKeyRequirements(
+        rotation_steps=frozenset({1, 2, 4}), requires_relinearization=True
+    ),
+    device=device,
+)
+keys.add(client.create_rotation_key(1, client.secret_key, source_depth=depth, device=device))
 ```
 
-Derived-key factories infer placement from their secret-key input. Supplying a different `device` authorizes a copy of that same secret relation; the Engine does not generate an unrelated secret key on the destination.
+`create_keys` generates the named keys at the depth-0 layout. The second rotation key for step 1 is generated for the Q basis of a later depth and stores fewer rows. A compiled function reports the requirements of a call with `compiled.required_keys(...)`.
 
-Operation use does not imply permission to copy a key. By default, a public, secret, or evaluation key must already be on the Tensor operation's device. Create a copy with `key.to(device)` and pass or install it when placement is caller-managed. `Engine(..., allow_automatic_key_replication=True)` instead permits the Engine to create and cache device replicas when an installed key is first needed there. The source copy remains allocated, and releasing Python references does not guarantee device-memory erasure.
-
-## 2. Treat rotation step as stored specialization
+## 3. Evaluate without the secret key
 
 ```python
-key = engine.rotation_keys[rotation_step]
-assert key.rotation_step == rotation_step
+server = Engine(client.config, keys=keys, allow_automatic_key_generation=False)
+source = server.attach(client.encrypt_message(message, depth=depth))
+rotated = source.roll(1)
 ```
 
-`RotationKeySet` validates normalized signed steps when constructing or updating the mapping. A key for step `+1` must not be silently reused as a key for another step, even if both tensors happen to have the same shape.
+The server shares the provisioned set and generates nothing. `attach` binds the received ciphertext to the server, so its operators run there. The rotation at the later depth selects the smaller key for step 1. `server.rotation_key(5)` asks for the key of a step the set lacks and raises `KeyError` naming the step and the steps the set holds; `source.roll(5)` raises the same error.
 
-This distinction matters in distributed and multi-user systems: the tensor layout alone is not sufficient stored key state, and neither the layout nor the runtime key object proves an external ciphertext/key relation. Preserve that relation in the application that provisions the key.
+## 4. Inspect key sizes
 
-## 3. Inspect key memory
-
-```python
-shape = tuple(relinearization_key.data.shape)
-byte_count = relinearization_key.data.nbytes
-```
-
-Evaluation keys are usually much larger than ciphertexts because they contain multiple decomposition digits and both Q and P basis rows. Capacity planning should use the actual `nbytes` for the active parameter set instead of a count of Python objects.
-
-## 4. Install selected evaluator capabilities
-
-```python
-engine.set_secret_key(secret_key)
-engine.set_public_key(public_key)
-engine.set_relinearization_key(relinearization_key)
-engine.set_rotation_key(rotation_key)
-```
-
-Creation returns a value; installation retains it for the corresponding primitive Engine operation. Composed consumers can share an application-owned inventory instead:
-
-```python
-from fhelium.values import EvaluationKeySet
-
-pool = EvaluationKeySet([rotation_key, relinearization_key])
-pool.add(engine.create_conjugation_key(secret_key))
-```
-
-`add` and `update` retain references with object-identity deduplication. Multiple layouts or device copies for the same rotation step can coexist until a consumer selects a compatible group. Prepared consumers retain their selected references, so removing a member or clearing the inventory does not change their bindings. Placement and the correspondence between ciphertexts, keys and secret relations remain application responsibilities.
+Evaluation keys hold several decomposition digits over the Q and P rows, so one key is usually much larger than a ciphertext. The example prints the role, step, QP rows, digit count, device and bytes of every key; plan capacity with these sizes for the actual parameter set.
 
 ::: details Source
 <<< @/../examples/02_eager_key_materials.py
@@ -86,6 +52,6 @@ pool.add(engine.create_conjugation_key(secret_key))
 
 ## Related concepts and guides
 
+- [Manage evaluation keys](../how-to/provision-keyset.md)
 - [Key lifecycle](../concepts/ckks/key-lifecycle.md)
-- [Serialization and artifacts](../concepts/execution/serialization-and-artifacts.md)
-- [Provision the minimum required keyset](../how-to/provision-keyset.md)
+- [Persistence and artifacts](../concepts/execution/serialization-and-artifacts.md)

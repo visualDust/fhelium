@@ -1,0 +1,6 @@
+set(LLVM_TARGET_DEFINITIONS LogicalOps.td)
+mlir_tablegen(LogicalDialect.h.inc -gen-dialect-decls -dialect=fhelium_logical)
+mlir_tablegen(LogicalDialect.cpp.inc -gen-dialect-defs -dialect=fhelium_logical)
+mlir_tablegen(LogicalOps.h.inc -gen-op-decls)
+mlir_tablegen(LogicalOps.cpp.inc -gen-op-defs)
+add_public_tablegen_target(FHEliumLogicalIncGen)

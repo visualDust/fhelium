@@ -1,0 +1,9 @@
+add_mlir_dialect_library(
+  FHEliumRNSDialect
+  RNSDialect.cpp
+  DEPENDS
+  FHEliumRNSIncGen
+  LINK_LIBS
+  PUBLIC
+  MLIRIR
+  MLIRSideEffectInterfaces)

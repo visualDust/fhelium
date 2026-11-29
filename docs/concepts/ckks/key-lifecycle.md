@@ -25,7 +25,7 @@ up to key-switch error. The application maintains these source and destination r
 
 ## Shared evaluation-key inventory
 
-`EvaluationKeySet` is an application-owned inventory of ordinary `RotationKey`, `RelinearizationKey` and `ConjugationKey` objects. Construction accepts an iterable of these values. Several consumers can share one inventory, and one rotation step can have several stored layouts or device copies. Public and secret keys remain with the encryption, decryption and key-generation owners.
+`EvaluationKeySet` is an inventory of ordinary `RotationKey`, `RelinearizationKey`, `ConjugationKey` and `EncapsulationKey` objects. Construction accepts an iterable of these values. Several consumers can share one inventory, and one rotation step can have several stored layouts or device copies. Public and secret keys remain with the encryption, decryption and key-generation owners.
 
 `add` and `update` retain supplied object references and deduplicate by object identity. Distinct key objects remain distinct entries even when their operation role or payload shape agrees. `remove` and `clear` release only the inventory's references. A prepared computation or another application reference can keep the same key and its Tensor storage alive afterward.
 
@@ -34,6 +34,12 @@ Inventory membership describes available material. A consumer selects from that 
 A `RotationKeySet` represents a selected step-to-key mapping. It is useful for a group of operations that has already chosen one key per step. The shared `EvaluationKeySet` can retain several such alternatives until the consumer chooses a suitable group.
 
 With complete execution facts, rotation selection prefers fewer primitive key-switch applications, then fewer active digit applications, then fewer bytes across the distinct selected key payloads. Insertion order breaks ties. Single-role selection prefers fewer active digits, then smaller stored payloads and insertion order. These rules give deterministic reference selection; they do not predict measured latency. With incomplete facts, selection requires a unique candidate consistent with the known requirements.
+
+## Engine key set
+
+Every Engine holds one `EvaluationKeySet`, `engine.keys`: the set passed as `Engine(keys=...)`, or an empty set the Engine created. Several Engines can share one set. Ciphertext operators and keyless Engine operations select their relinearization, rotation and conjugation keys from it by role, normalized rotation step, the Q rows of the input, ring dimension, dtype and device, using the ranking of the next section. When no key matches, the Engine copies a key of the same role and step from another device if `allow_automatic_key_replication` is set, otherwise generates one from its secret key if `allow_automatic_key_generation` is set (the default), and adds the result to the set; with neither, the operation raises `KeyError`. `engine.rotate_by_step` then composes a rotation from the steps the set holds when they decompose its step. A key is validated against the Engine's configuration once, when it first enters use. Installing another secret key clears a set that the Engine created and stops selection of the keys generated under the previous secret from an application-owned set.
+
+The secret and public keys are held separately, as `engine.secret_key` and `engine.public_key`. An Engine without a secret key evaluates with the keys of its set and cannot generate or decrypt.
 
 ## Coverage, digit supports and group compatibility
 
@@ -63,9 +69,9 @@ flowchart LR
 
 Preparation selects existing keys and records those choices in ordinary material dictionaries. A prepared computation retains the selected key references and its numerical materials. Subsequent additions or removals in the inventory do not change those bindings. In-place changes to a selected Tensor remain visible to execution; changing its layout or placement requires new preparation for the resulting execution contract.
 
-A Compile Program represents key payloads as Tensor operands, including operands referenced by material symbols. `Compilation.material_bindings` assigns live Tensors to those symbols. Capture preserves supplied key data, and optional material preparation can select missing operands from an existing inventory. Linking retains the assigned Tensors. Key generation is a provisioning action performed before these stages. [Neutral IR programs](../neutral-ir-programs.md) describes material operands and [the Compile lifecycle](../open-compiler-stack.md) describes preparation and linking.
+A compiled function reads each evaluation key as a `fhelium_ckks.material` whose type records the key's role and its actual prime and digit layout. Capture records the key objects that the source passes and the keys that the Engine selects from `engine.keys` for keyless operations and Ciphertext operators. On later calls, a key object of the same layout that replaced the captured one at its located position, in the call arguments, the source function, or `engine.keys`, is bound in its place; a key of another layout prepares a new specialization. A *declared key*, returned by `Engine.declare_key`, has the role, prime rows, and digit partition that key generation would produce and no key data; preparation and export compile against it, and calls bind generated keys of that layout. An exported artifact records each key by role and layout, and the loading process binds keys of those layouts. Key generation is a provisioning action performed before these stages. [Compiler IR](../compiler-ir.md) describes materials and [Compile pipeline](../compile-pipeline.md) describes material location.
 
-Eager primitive operations also accept key values directly or use installed Engine keys. Creation returns a value; installation retains it for the corresponding Engine operation. These primitive interfaces remain useful when the application already knows the required key.
+Key-taking Eager operations such as `rotate_with_key` use the key value they receive; keyless operations and Ciphertext operators select from `engine.keys` as described in [Engine key set](#engine-key-set).
 
 ## Seeded key format and resident state
 
@@ -73,7 +79,7 @@ A key-switching key generated by FHElium consists of the component $k_{d,0}$ of 
 
 A key with a seed is resident in one of two states. An expanded key holds $k_{d,0}$ and $k_{d,1}$, and key switches read both. A compact key holds $k_{d,0}$ and the seed, and key switches generate $k_{d,1}$ while forming the digit products. Both states give bitwise identical results. The compact state halves key memory and adds generation work to every key switch: measured on an RTX PRO 6000 Blackwell Max-Q (300 W), a 13-tier bootstrap is about 6% slower and Eager key switches are 13–16% slower, while on an RTX A6000 the bootstrap latency is unchanged. `key.expand()` returns the key with $k_{d,1}$ generated on its device, and `key.compact()` returns it without $k_{d,1}$; both share the seed rows and leave the original key unchanged.
 
-An Engine created with `expand_keys=True` (the default) generates expanded keys and installs the expansion of a compact key supplied to `install_evaluation_key`. With `expand_keys=False` it generates and keeps compact keys. A compact key passed directly to an operation executes on the generating path. Compiled programs record whether each key is expanded in its key type state; a key in the other state requires a new specialization.
+An Engine created with `expand_keys=True` (the default) generates expanded keys and, when `engine.keys` holds a compact key, selects its expansion, generated once and kept while the compact key is alive. With `expand_keys=False` it generates and keeps compact keys. A compact key passed directly to an operation executes on the generating path. Compiled programs record whether each key is expanded in its key type state; a key in the other state requires a new specialization.
 
 Security of a seeded key rests on the RLWE assumption with $k_{d,1}$ replaced by ChaCha12 output, that is, on ChaCha12 being a pseudorandom function, and on the quality of the Engine random stream that supplies the seeds.
 
@@ -83,7 +89,7 @@ The application decides which process owns, replicates, broadcasts, stages or ev
 
 Residency management governs physical materializations and their active lifetimes. The shared inventory governs references to available key values. Clearing an inventory neither evicts a key retained by another owner nor erases device memory. [Residency lifetimes](../execution/residency-lifetimes.md) defines the corresponding storage mechanisms.
 
-Key persistence saves the actual payload, ordered prime rows, digit supports and operation specialization. A key with a seed is saved as $k_{d,0}$, the seed rows and the seed specification in either resident state and loads compact. Loading restores those facts; the application restores the associated parameter context and secret relations before use. Typed secret-key serialization requires an opt-in, and storage encryption and access control belong to the deployment. [Serialization and artifacts](../execution/serialization-and-artifacts.md) defines the value format and artifact lifecycle.
+Key persistence saves the actual payload, ordered prime rows, digit supports and operation specialization. A key with a seed is saved as $k_{d,0}$, the seed rows and the seed specification in either resident state and loads compact. Loading restores those facts; the application restores the associated parameter context and secret relations before use. Typed secret-key serialization requires an opt-in, and storage encryption and access control belong to the deployment. [Persistence and artifacts](../execution/serialization-and-artifacts.md) defines the value format and artifact lifecycle.
 
 Steady-state evaluator measurements exclude key creation, loading, movement and material preparation unless their timing scope includes those actions. Report retained key bytes together with temporary execution storage and any device replicas; counting rotation steps alone does not describe the memory cost.
 

@@ -1,0 +1,6 @@
+set(LLVM_TARGET_DEFINITIONS MemoryOps.td)
+mlir_tablegen(MemoryDialect.h.inc -gen-dialect-decls -dialect=fhelium_memory)
+mlir_tablegen(MemoryDialect.cpp.inc -gen-dialect-defs -dialect=fhelium_memory)
+mlir_tablegen(MemoryOps.h.inc -gen-op-decls)
+mlir_tablegen(MemoryOps.cpp.inc -gen-op-defs)
+add_public_tablegen_target(FHEliumMemoryIncGen)

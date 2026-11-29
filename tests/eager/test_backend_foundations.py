@@ -91,7 +91,7 @@ def test_eager_automatic_key_replication_is_opt_in() -> None:
     ciphertext = engine.encrypt(plaintext, device="cuda:0")
     decrypted = engine.decrypt(ciphertext)
     relinearization_key = engine.create_relinearization_key(secret_key)
-    engine.set_relinearization_key(relinearization_key)
+    engine.keys.add(relinearization_key)
     ciphertext_ntt = engine.coefficient_domain_to_ntt_domain(ciphertext)
     product = engine.multiply(ciphertext_ntt, ciphertext_ntt)
     relinearized = engine.relinearize(product)
@@ -109,7 +109,7 @@ def test_eager_key_lifecycle_controls_dependent_operations() -> None:
         allow_automatic_key_generation=False,
     )
     runtime.set_secret_key(engine.secret_key)
-    runtime.set_relinearization_key(engine.relinearization_key)
+    runtime.keys.add(engine.relinearization_key)
     ciphertext = engine.encrypt_message(
         torch.full((engine.num_slots,), 0.01, dtype=torch.float64),
         engine.public_key,
@@ -118,11 +118,11 @@ def test_eager_key_lifecycle_controls_dependent_operations() -> None:
     product = engine.multiply(ntt, ntt)
     runtime.relinearize(product)
 
-    runtime.remove_evaluation_key("relinearization-key")
+    runtime.keys.remove(engine.relinearization_key)
     with pytest.raises(KeyError):
         runtime.relinearize(product)
 
-    runtime.set_relinearization_key(engine.relinearization_key)
+    runtime.keys.add(engine.relinearization_key)
     runtime.relinearize(product)
     replacement = runtime.create_secret_key()
     runtime.set_secret_key(replacement)

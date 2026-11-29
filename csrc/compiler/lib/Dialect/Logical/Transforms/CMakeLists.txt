@@ -1,0 +1,16 @@
+add_mlir_dialect_library(
+  FHEliumLogicalTransforms
+  FactorRotations.cpp
+  PlaceCkksManagement.cpp
+  DEPENDS
+  FHEliumCKKSIncGen
+  FHEliumLogicalIncGen
+  FHEliumLogicalPassIncGen
+  LINK_LIBS
+  PUBLIC
+  FHEliumLogicalDialect
+  FHEliumCKKSDialect
+  FHEliumCKKSUtils
+  MLIRFuncDialect
+  MLIRIR
+  MLIRPass)

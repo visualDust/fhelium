@@ -183,28 +183,31 @@ if {configuration.has_gpu!r}:
     assert torch.equal(actual.cpu(), expected)
     from fhelium.native.cuda import get_cuda_device_properties
     assert get_cuda_device_properties()
-    from fhelium.eager import Engine
-    from fhelium import compile as fc
-    engine = Engine(fhelium.Preset.slots8192_scale40_depth7, rng_seed=24, rng_nonce=7)
-    secret = engine.create_secret_key(device="cuda:0")
-    public = engine.create_public_key(secret)
-    message = torch.linspace(-0.02, 0.03, engine.num_slots, dtype=torch.float64, device="cuda:0")
-    ciphertext = engine.encrypt_message(message, public, device="cuda:0")
-    torch.testing.assert_close(engine.decrypt_message(ciphertext, secret, is_real=True), message, rtol=0, atol=5e-6)
-    # Keep source inspection available when verification runs with Python -c.
-    namespace = {{"engine": engine}}
-    source = {product_source!r}
-    import linecache
-    filename = "<fhelium-wheel-product>"
-    linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
-    exec(compile(source, filename, "exec"), namespace)
-    reference = namespace["product"]
-    compiled = fc.compile(reference)
-    for operand in (ciphertext, engine.negate(ciphertext)):
-        actual = compiled(operand)
-        torch.testing.assert_close(actual.data, reference(operand).data, rtol=0, atol=0)
-    names = {{dispatch.implementation.name for dispatch in compiled.specializations[0].executable.dispatch_table.operations.values()}}
-    assert any(name.startswith("triton-") for name in names), names
+from fhelium.eager import Engine
+from fhelium import compile as fc
+device = "cuda:0" if {configuration.has_gpu!r} else "cpu"
+engine = Engine(fhelium.Preset.slots8192_scale40_depth7, rng_seed=24, rng_nonce=7)
+secret = engine.create_secret_key(device=device)
+public = engine.create_public_key(secret)
+message = torch.linspace(-0.02, 0.03, engine.num_slots, dtype=torch.float64, device=device)
+ciphertext = engine.encrypt_message(message, public, device=device)
+torch.testing.assert_close(engine.decrypt_message(ciphertext, secret, is_real=True), message, rtol=0, atol=5e-6)
+# Keep source inspection available when verification runs with Python -c.
+namespace = {{"engine": engine}}
+source = {product_source!r}
+import linecache
+filename = "<fhelium-wheel-product>"
+linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
+exec(compile(source, filename, "exec"), namespace)
+reference = namespace["product"]
+compiled = fc.compile(reference)
+for operand in (ciphertext, engine.negate(ciphertext)):
+    actual = compiled(operand)
+    torch.testing.assert_close(actual.data, reference(operand).data, rtol=0, atol=0)
+if {configuration.has_gpu!r}:
+    # GPU links lower the product into generated Triton kernels.
+    statistics = compiled.specializations[0].compiled.linked.statistics
+    assert statistics.fused_fragments > 0, statistics
     torch.cuda.synchronize()
 if {configuration.has_hip!r}:
     installed = {{d.metadata["Name"].lower().replace("_", "-") for d in importlib.metadata.distributions()}}

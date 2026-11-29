@@ -8,8 +8,8 @@ Correct CKKS arithmetic is only one part of a reliable system. The application m
 flowchart LR
     PROCESS["one process / rank"]
     ENGINE["Eager Engine"]
-    COMPILE["Compilation and linked executable"]
-    BINDINGS["Tensor bindings and named handles"]
+    COMPILE["compiled callable<br/>exec schedule"]
+    BINDINGS["located materials"]
     DEVICES["lazy per-device resources"]
     VALUES["placed local values and keys"]
     PROCESS --> ENGINE --> DEVICES
@@ -20,7 +20,7 @@ flowchart LR
 
 One Engine may use CPU and CUDA resources in the same process. Factories follow PyTorch placement defaults or a supplied device. Tensor placement selects the resource bundle and native dispatcher implementation for each operation. Key placement remains caller-controlled unless automatic key replication is enabled.
 
-Each rank owns its local execution services and values. Immediate execution can use an `Engine`; manual or callable Compile can use a linked Program with supplied Tensor materials and non-Tensor handles. Placement plans and process groups connect local values across ranks. These process-local semantics support world-size-one execution, data parallelism, additive-term parallelism (including rotation offsets), and RNS-limb pipelines.
+Each rank owns its local execution services and values. Immediate execution can use an `Engine`; a compiled callable runs a linked schedule whose materials, such as keys, weights, and process groups, are the objects its source function reads. Placement plans and process groups connect local values across ranks. These process-local semantics support world-size-one execution, data parallelism, additive-term parallelism (including rotation offsets), and RNS-limb pipelines.
 
 ## Ownership table
 
@@ -28,16 +28,18 @@ Each rank owns its local execution services and values. Immediate execution can 
 | --- | --- | --- | --- |
 | `fhelium.eager.Engine` | Application using immediate execution | Application | Process-local configuration and lazy device services |
 | Public values, including `CompressedPlaintext` | Eager, executable adapters, or application | Application | `.to(...)`, typed collective, or managed buffer |
-| `Compilation` | Capture, construction, or a Pipeline | Compile caller | Program transforms with shared workspace and Tensor-binding mappings |
-| Tensor material bindings | Capture, preparation, or caller assignment | Compilation and caller | Replace assignments for later linking; compatible content updates remain live |
-| Backend workspace | Application or execution provider | Backend instance | Replace named non-Tensor handle bindings through a new workspace |
-| Executable or callable specialization | Linking or callable preparation | Application or callable cache | Relink bindings or prepare another input specialization |
+| Captured module | `fhelium.compile.capture` or a compiled call | Compile caller or specialization | Transformed in place by a `Pipeline` |
+| Materials | Objects the source function reads: keys, Tensors, fixed values, process groups | Application | Replace the object with one of the same layout to rebind it on the next call; in-place Tensor updates rerun preparation |
+| Callable specialization | First call with a call signature, or `prepare` | Compiled callable | Released by `clear()`; persistent entries remain |
 | Keys | Application through a data provider or loader | Security/workload policy | Load, broadcast, buffer, or residency operation |
 | Process group | `torch.distributed` launcher/init | Application | Never embedded in a value or engine |
 | CUDA stream/event | Application or PyTorch | Application | Passed by the application to execution helpers |
 | Serialized path | Application | Storage policy | Not remembered by the value |
-| `ArtifactRef` | `ArtifactStore` | Application | Tensor-free; `store.get(ref)` reconstructs the checked generation |
-| CUDA Graph program | Application/program cache | Application | Captures a supported rank-local CUDA callable |
+| `StoredValueRef` | `ValueStore` | Application | Tensor-free; `store.get(ref)` reconstructs the checked generation |
+| Graph segments, output regions | Runner of a compiled specialization | Compiled callable | Captured at the second execution; released by `clear()` |
+| Shared arena and Graph pool | First compiled function on a device | All compiled functions on that device | Grows to the largest requirement; counted as compiled execution memory |
+| Compiled artifact | `fhelium.compile.export` | Application | Loaded with caller keys into a callable |
+| Manual CUDA Graph program | Application | Application | Captures a supported rank-local CUDA callable |
 
 ## Why values are dense and local
 
@@ -121,12 +123,12 @@ This separation enables CPU-to-GPU staging without teaching runtime values about
 
 ## Responsibility relationships
 
-CKKS meaning is expressed by value state and operation semantics; an Eager method applies the corresponding transition immediately. Compile transforms represented operations and specializes their execution conditions. Runtime and distributed mechanisms provide movement, synchronization, and lifetime management. Workload algorithms choose packing, retention, and resource placement. Backend implementations execute numerical operations through their Tensor operands and native or generated calls.
+CKKS meaning is expressed by value state and operation semantics; an Eager method applies the corresponding transition immediately. Compile captures and transforms those operations and specializes their execution per call signature. Runtime and distributed mechanisms provide movement, synchronization, and lifetime management. Workload algorithms choose packing, retention, and resource placement. Backend implementations execute numerical operations through their Tensor operands and native or generated calls.
 
 ## Related pages
 
 - [System overview](system-overview.md)
-- [Open compiler stack](../open-compiler-stack.md)
+- [Compile pipeline](../compile-pipeline.md)
 - [Rank-local SPMD model](../distributed/spmd-model.md)
 - [Residency lifetimes](../execution/residency-lifetimes.md)
-- [Serialization and artifacts](../execution/serialization-and-artifacts.md)
+- [Persistence and artifacts](../execution/serialization-and-artifacts.md)

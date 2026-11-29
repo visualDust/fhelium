@@ -2,23 +2,16 @@
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import os
+import tempfile
 from datetime import timedelta
 from typing import Any
 
 import torch
 
-
-def _environment_rank() -> int:
-    return int(os.environ.get("RANK", "0"))
-
-
-def _environment_world_size() -> int:
-    return int(os.environ.get("WORLD_SIZE", "1"))
-
-
-def _environment_local_rank() -> int:
-    return int(os.environ.get("LOCAL_RANK", "0"))
+from fhelium import knobs
 
 
 def local_device() -> torch.device:
@@ -86,7 +79,7 @@ def init(
             cannot initialize the requested process group.
     """
 
-    local_rank = _environment_local_rank()
+    local_rank = knobs.local_rank
     selected_device: torch.device | None
     if torch.cuda.is_available():
         selected_device = (
@@ -112,13 +105,14 @@ def init(
     if not torch.distributed.is_available():
         raise RuntimeError("torch.distributed is not available")
 
+    # Windows builds of PyTorch provide Gloo without NCCL.
     selected_backend = backend or (
-        "nccl" if torch.cuda.is_available() else "gloo"
+        "nccl"
+        if torch.cuda.is_available() and torch.distributed.is_nccl_available()
+        else "gloo"
     )
-    resolved_rank = _environment_rank() if rank == -1 else rank
-    resolved_world_size = (
-        _environment_world_size() if world_size == -1 else world_size
-    )
+    resolved_rank = knobs.rank if rank == -1 else rank
+    resolved_world_size = knobs.world_size if world_size == -1 else world_size
 
     kwargs: dict[str, Any] = {
         "backend": selected_backend,
@@ -140,9 +134,23 @@ def init(
         # A local store avoids requiring MASTER_ADDR/MASTER_PORT for an
         # ordinary single-process program while still creating a real
         # ProcessGroup and real completed Work objects for async collectives.
-        kwargs["store"] = torch.distributed.HashStore()  # pyright: ignore[reportPrivateImportUsage]
+        # Windows builds of PyTorch have no HashStore; their local store is a
+        # temporary FileStore file, removed at exit when the process group
+        # still holds it.
+        if hasattr(torch.distributed, "HashStore"):
+            kwargs["store"] = torch.distributed.HashStore()  # pyright: ignore[reportPrivateImportUsage]
+        else:
+            descriptor, path = tempfile.mkstemp(prefix="fhelium-store-")
+            os.close(descriptor)
+            atexit.register(_remove_file, path)
+            kwargs["store"] = torch.distributed.FileStore(path, 1)  # pyright: ignore[reportPrivateImportUsage]
 
     torch.distributed.init_process_group(**kwargs)
+
+
+def _remove_file(path: str) -> None:
+    with contextlib.suppress(OSError):
+        os.remove(path)
 
 
 def shutdown(
@@ -159,7 +167,13 @@ def shutdown(
         a direct process before ``init``, is a no-op.  A world-size-one group
         is destroyed in the same way as any other initialized group.  No
         asynchronous :class:`torch.distributed.Work` handle is returned.
+        Compiled schedules bound to the destroyed groups (every group for the
+        default group) first release their group references and captured
+        graphs; they bind their groups again at their next execution.
     """
 
     if torch.distributed.is_available() and torch.distributed.is_initialized():
+        from fhelium.backend.runner import release_groups
+
+        release_groups(None if group is None else group.group_name)
         torch.distributed.destroy_process_group(group)

@@ -1,6 +1,6 @@
 # Security
 
-FHElium implements CKKS encryption, approximate homomorphic arithmetic, and decryption over polynomial residue rings. Its security depends on the configured lattice parameters, random sampling, custody of keys and plaintexts, and the environment that executes the computation. Eager execution and compiled Programs share key relations and registered numerical implementations.
+FHElium implements CKKS encryption, approximate homomorphic arithmetic, and decryption over polynomial residue rings. Its security depends on the configured lattice parameters, random sampling, custody of keys and plaintexts, and the environment that executes the computation. Eager execution and compiled functions share key relations and registered numerical implementations.
 
 ## Presets and custom parameters
 
@@ -16,7 +16,7 @@ $$
 
 The built-in presets use ternary secrets, Gaussian sigma 3.19, and the table's 128-bit classical target category. Their complete QP products fit the corresponding published modulus budgets. These recipes provide ready-to-use parameter choices under that model.
 
-Custom configurations expose the ring dimension, Q/P primes, error parameter, and requested security category. `enforce_security_budget=True` is the default: Engine construction checks the complete QP product and rejects exceeded or unsupported table budgets. Setting `enforce_security_budget=False` allows Engine construction with parameters outside that table policy. Applications preparing resources or Programs directly can invoke `config.validate_security_budget()` when they want the same assessment. The general assessment API also exposes Gaussian-secret table rows.
+Custom configurations expose the ring dimension, Q/P primes, error parameter, and requested security category. `enforce_security_budget=True` is the default: Engine construction checks the complete QP product and rejects exceeded or unsupported table budgets. Setting `enforce_security_budget=False` allows Engine construction with parameters outside that table policy. Applications preparing resources directly can invoke `config.validate_security_budget()` when they want the same assessment. The general assessment API also exposes Gaussian-secret table rows.
 
 Parameter choice remains under programmer control. Attack experiments may deliberately select weak parameters; hybrid security constructions may use assumptions and protection mechanisms that differ from the built-in table model. Such uses can select their own parameters and decide whether to apply the table check. The experiment or application defines its security assumptions, acceptable exposure, and evaluation criteria; disabling the check leaves those choices with its author.
 
@@ -44,19 +44,19 @@ Fixed-weight generation selects the $h$ coefficients with the smallest independe
 
 Homomorphic evaluation permits ciphertext modification. CKKS ciphertexts therefore provide no authentication of the evaluated function, sender, or result. A service that accepts ciphertexts or returns decrypted results needs authenticated requests and a defined output-release policy. In particular, exposing a secret-key decryption endpoint to arbitrary attacker-selected ciphertexts changes the security setting from public-key encryption to an interactive decryption service.
 
-The numerical implementation follows the represented operation schedule. Eager applies operation-specific state transitions; Compile transforms the Program and binds numerical materials; native operators check their execution ABI requirements. Binding a different Tensor under the same material symbol changes the computation. Programs, key assignments, and data provenance must be controlled by the application executing them.
+The numerical implementation follows the represented operation schedule. Eager applies operation-specific state transitions; Compile captures and transforms the computation and binds materials located from the call; native operators check their execution ABI requirements. Binding a different Tensor under the same material symbol changes the computation. Compiled functions, pipelines, key assignments, and data provenance must be controlled by the application executing them.
 
 CKKS decryption is approximate. Encoding roundoff, encryption noise, key switching, and rescale contribute to the output error, while modular wrap can change the recovered message when intermediate coefficients exceed the intended centered range. Record the circuit's input bounds, actual scales, depth schedule, and output precision. Security-table assessment and numerical-error analysis measure different properties of those same parameters. [Encoding and key construction](encoding-randomness-and-keys.md) gives the implemented equations.
 
-## Files and stored Programs
+## Files, artifacts, and the compile cache
 
-FHElium value files and Compilation files store unencrypted safetensors payloads. Typed secret-key serialization requires `allow_secret=True`. Compilation persistence can include selected arbitrary Tensor materials, so the selected symbols must be reviewed for secret keys, plaintexts, and random state before saving. Restoring a saved random state can repeat a cryptographic stream.
+FHElium value files store unencrypted safetensors payloads. Typed secret-key serialization requires `allow_secret=True`. Restoring a saved random state can repeat a cryptographic stream.
 
-ArtifactStore records payload hashes and generation identities. SHA-256 detects accidental corruption; a party able to replace both catalog and payload can also replace the recorded digest. Sensitivity labels describe contents and do not enforce access permissions. Protect stored secrets with filesystem permissions, authenticated encryption where required, and controlled access to backups.
+ValueStore records payload hashes and generation identities. SHA-256 detects accidental corruption; a party able to replace both catalog and payload can also replace the recorded digest. Sensitivity labels describe contents and do not enforce access permissions. Protect stored secrets with filesystem permissions, authenticated encryption where required, and controlled access to backups.
 
-Compilation persistence preserves Program IR and selected numerical data. Linking and executing imported IR can invoke registered implementations and generated code with the process's privileges. Use trusted Program sources and implementation registries, and isolate execution when the submitting party is outside that trust domain. Payload-format validation checks storage extents and metadata, not the behavior of executable code.
+Compiled artifacts written by `fhelium.compile.export` and compile cache entries contain Runner schedules, kernel images (cubin and PTX), link-time constants, and embedded materials, which the loader executes on the device with the process's privileges. Artifacts contain no keys, but they embed the prepared plaintexts and the public Tensors and plaintexts that the function reads, which include encoded application weights. Cache entries contain no material data. The identity check compares library versions and operator schemas; it does not authenticate the file's origin or contents. Load artifacts and use cache directories only from sources as trusted as the installed package, and isolate execution when the producing party is outside that trust domain. Running a pass pipeline or linking a module likewise invokes the passes, registered implementations, and generated code it names. Payload-format validation checks storage extents and metadata, not the behavior of executable code.
 
-See [Compilation persistence](compilation-persistence.md) and [ArtifactStore](artifact-store-v1.md) for the formats, storage-sharing behavior, and publication lifecycle.
+See [The compile cache](compilation-persistence.md), [Compiled artifact format](compiled-artifact-format.md), and [ValueStore format](value-store-v1.md) for the formats, storage-sharing behavior, and publication lifecycle.
 
 ## Host, accelerator, and communication
 
@@ -66,7 +66,7 @@ Distributed ciphertext transport uses PyTorch process groups and their configure
 
 Experimental multiparty CKKS exposes arithmetic for collective keys, shares, and key switching. An application protocol supplies participant authentication, share freshness, transcript binding, error-distribution choices, and authorized output release. The current arithmetic APIs do not implement malicious-party validation of contributed shares. Secret-dependent output operations accept caller-supplied randomness and errors. Output privacy requires an analyzed output-error distribution; FHElium currently supplies no reviewed output-error sampler or supported noise-smudging and precision profile. [Multiparty CKKS](../how-to/use-multiparty-ckks.md) describes the individual protocol steps and their sampling requirements.
 
-Install native extensions and generated-code dependencies from trusted build and package sources. The [binary packaging](binary-packaging-and-release.md) page documents wheel identities, dependency checks, and the artifact publication process.
+Install native extensions and generated-code dependencies from trusted build and package sources. The [binary packaging](binary-packaging-and-release.md) page documents wheel identities, dependency checks, and the publication of release builds.
 
 ## Report a vulnerability
 

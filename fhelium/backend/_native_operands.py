@@ -1,16 +1,18 @@
 """Argument conversion from Backend invocations to whole libfhelium operations.
 
-Whole operations receive their numerical operands as the parallel
-``table_names`` and ``tables`` lists of a named table, and key-switching
-operations receive the flattened fields of the C++ ``KeySwitchOptions``.
+Whole operations receive each table family as one positional ``Tensor?[]``
+list (``fhelium.native.tables``), and key-switching operations receive the
+flattened fields of the C++ ``KeySwitchOptions``.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from typing import TypedDict
+from typing import TypedDict, cast
 
 import torch
+
+from fhelium.native.tables import slot_names, table_slots
 
 from .implementation import InvocationAttributes
 
@@ -28,24 +30,43 @@ class KeySwitchOptions(TypedDict):
     moddown_rounding: str
     input_domain: str
     output_domain: str
-    galois_generator: int
     key_seeds: list[torch.Tensor]
     key_rounds: int
 
 
 def named_tables(
-    names: Sequence[str], values: Sequence[torch.Tensor]
-) -> tuple[list[str], list[torch.Tensor]]:
-    """Return the trailing ``len(names)`` values paired with their names."""
+    family: str,
+    names: Sequence[str],
+    values: Sequence[torch.Tensor],
+    **options: object,
+) -> list[torch.Tensor | None]:
+    """Order the trailing ``len(names)`` values into the slots of ``family``."""
     names = list(names)
-    return names, list(values[len(values) - len(names) :])
+    return table_slots(
+        family,
+        dict(zip(names, values[len(values) - len(names) :], strict=True)),
+        **options,  # type: ignore[arg-type]
+    )
 
 
 def mapping_tables(
-    tensors: Mapping[str, torch.Tensor], prefix: str = ""
-) -> tuple[list[str], list[torch.Tensor]]:
-    """Return the named-table lists of a mapping, with names under ``prefix``."""
-    return [prefix + name for name in tensors], list(tensors.values())
+    family: str, tensors: Mapping[str, torch.Tensor], prefix: str = ""
+) -> list[torch.Tensor | None]:
+    """Order a name-to-Tensor mapping into the slots of ``family``."""
+    return table_slots(
+        family, {prefix + name: value for name, value in tensors.items()}
+    )
+
+
+def galois_operands(
+    inputs: Sequence[torch.Tensor], start: int, count: int
+) -> tuple[list[torch.Tensor | None], int]:
+    """Return the Galois table operands of ``count`` automorphisms at ``start`` and the index after them.
+
+    A whole operation that applies automorphisms receives their tables as operands after its keys and key seeds, three per automorphism in :func:`fhelium.native.tables.galois_tables` order, followed by its key-switch tables.
+    """
+    end = start + count * len(slot_names("galois"))
+    return list(inputs[start:end]), end
 
 
 def flat_digits(digits: Iterable[Iterable[int]]) -> list[int]:
@@ -85,9 +106,32 @@ def key_switch_options(
         ),
         "input_domain": str(get("input_domain", "coefficient")),
         "output_domain": str(get("output_domain", "coefficient")),
-        "galois_generator": int(get("galois_generator", 5)),
         "key_seeds": [],
         "key_rounds": int(attributes.get(prefix + "key_rounds", 0)),
+    }
+
+
+class RotationSumRescale(TypedDict):
+    rescale: bool
+    joint_drop_count: int
+    joint_drop_is_prefix: bool
+
+
+def rotation_sum_rescale(
+    attributes: InvocationAttributes,
+) -> RotationSumRescale:
+    """Return the joint-rescale arguments of a native rotation sum.
+
+    Rescaling rotation sums carry ``joint_drop_count`` and
+    ``joint_drop_is_prefix``; their absence selects the quotient by P alone.
+    """
+    count = attributes.get("joint_drop_count")
+    return {
+        "rescale": count is not None,
+        "joint_drop_count": int(cast(int, count or 0)),
+        "joint_drop_is_prefix": bool(
+            attributes.get("joint_drop_is_prefix", False)
+        ),
     }
 
 
@@ -114,6 +158,7 @@ def seeded_key_operands(
 __all__ = [
     "KeySwitchOptions",
     "flat_digits",
+    "galois_operands",
     "key_switch_options",
     "seeded_key_operands",
     "mapping_tables",

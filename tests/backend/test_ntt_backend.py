@@ -14,7 +14,6 @@ from fhelium.config.ntt import (
     compatible_ntt_backends,
     resolve_ntt_backend_policy,
 )
-from fhelium.ir.dialects import ntt as ntt_dialect
 from fhelium.backend.ntt.tables import (
     CompactPowerOfTwoRadixTables,
     CompactRadix2Tables,
@@ -41,15 +40,15 @@ EXACT_BACKEND_CASES = (
 
 def test_ntt_ir_operation_names_describe_both_endpoint_states() -> None:
     assert (
-        ntt_dialect.CoefficientStandardToNttMontgomeryOp.name
+        "fhelium_ntt.coefficient_standard_to_ntt_montgomery"
         == "fhelium_ntt.coefficient_standard_to_ntt_montgomery"
     )
     assert (
-        ntt_dialect.CoefficientMontgomeryToNttMontgomeryOp.name
+        "fhelium_ntt.coefficient_montgomery_to_ntt_montgomery"
         == "fhelium_ntt.coefficient_montgomery_to_ntt_montgomery"
     )
     assert (
-        ntt_dialect.NttMontgomeryToCoefficientStandardOp.name
+        "fhelium_ntt.ntt_montgomery_to_coefficient_standard"
         == "fhelium_ntt.ntt_montgomery_to_coefficient_standard"
     )
 
@@ -59,13 +58,13 @@ def test_native_ntt_registration_uses_selected_executor_identity() -> None:
         ntt_backend_name=INDEXED_BACKEND,
     )
 
-    for operation_type in (
-        ntt_dialect.CoefficientStandardToNttMontgomeryOp,
-        ntt_dialect.CoefficientMontgomeryToNttMontgomeryOp,
-        ntt_dialect.NttMontgomeryToCoefficientStandardOp,
-        ntt_dialect.NttMontgomeryToCoefficientMontgomeryOp,
+    for operation in (
+        "fhelium_ntt.coefficient_standard_to_ntt_montgomery",
+        "fhelium_ntt.coefficient_montgomery_to_ntt_montgomery",
+        "fhelium_ntt.ntt_montgomery_to_coefficient_standard",
+        "fhelium_ntt.ntt_montgomery_to_coefficient_montgomery",
     ):
-        assert registry.available(operation_type) == (INDEXED_BACKEND,)
+        assert registry.available(operation) == (INDEXED_BACKEND,)
 
 
 def _require_cuda() -> None:

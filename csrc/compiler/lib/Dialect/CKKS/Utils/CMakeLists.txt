@@ -1,0 +1,11 @@
+add_mlir_dialect_library(
+  FHEliumCKKSUtils
+  Utils.cpp
+  DEPENDS
+  FHEliumCKKSIncGen
+  LINK_LIBS
+  PUBLIC
+  FHEliumCKKSDialect
+  MLIRFuncDialect
+  MLIRIR
+  MLIRInferTypeOpInterface)

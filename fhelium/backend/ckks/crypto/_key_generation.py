@@ -28,16 +28,17 @@ from fhelium.errors import (
     ResidueRepresentationError,
     SecretKeyModulusBasisError,
 )
+from fhelium.native.tables import table_slots
 from fhelium.native.wrapper import ckks_ops, rns_ops
 from fhelium.backend.ntt.context import NttContext
 from fhelium.backend.rns.context import RnsContext
 from fhelium.backend.rns.decomposition import _partition_q_digits
+from fhelium.backend.rns.layout import RnsLayout
 from fhelium.values._validation import validate_prime_ids
 from fhelium.backend.random.stream import RandomStream, advance_
 
 _KeySwitchArguments: TypeAlias = tuple[
-    list[str],
-    list[torch.Tensor],
+    list[torch.Tensor | None],
     torch.Tensor,
     torch.Tensor,
     str,
@@ -47,7 +48,7 @@ _KeySwitchArguments: TypeAlias = tuple[
     torch.Tensor | None,
     torch.Tensor | None,
 ]
-"""Native key-generation arguments after the secret-key operands: table names, tables, seed, CDT table, NTT backend, Q rows, digit sizes, P rows, and optional uniform/error samples."""
+"""Native key-generation arguments after the secret-key operands: positional ring tables, seed, CDT table, NTT backend, Q rows, digit sizes, P rows, and optional uniform/error samples."""
 
 
 class _KeySwitchKeyLayout(TypedDict):
@@ -60,6 +61,55 @@ class _KeySwitchKeyLayout(TypedDict):
     residue_representation: ResidueRepresentation
     seed: NotRequired[torch.Tensor]
     seed_spec: NotRequired[SeedSpec]
+
+
+def key_switch_key_layout(
+    config: CkksConfig,
+    rns_layout: RnsLayout,
+    *,
+    source_depth: int = 0,
+    digit_prime_ids: tuple[tuple[int, ...], ...] | None = None,
+    p_prime_ids: tuple[int, ...] | None = None,
+) -> _KeySwitchKeyLayout:
+    """Return the prime rows, digit partition and state of a key-switch key generated at ``source_depth``.
+
+    The rows are the Q basis of ``source_depth`` followed by the auxiliary rows ``p_prime_ids`` (by default the configured P basis). Omitted ``digit_prime_ids`` partitions the Q rows into consecutive digits whose products are below the auxiliary product.
+    """
+    active_q = rns_layout.prime_ids(source_depth)
+    selected_p = (
+        rns_layout.chain.p_prime_ids
+        if p_prime_ids is None
+        else validate_prime_ids(
+            p_prime_ids,
+            value_name="Key auxiliary basis",
+            require_increasing=False,
+        )
+    )
+    if any(i >= config.total_num_primes for i in selected_p) or set(
+        selected_p
+    ).intersection(active_q):
+        raise ValueError(
+            "Key auxiliary rows must be catalog primes outside the source Q basis"
+        )
+    p_moduli = tuple(config.moduli[i] for i in selected_p)
+    if digit_prime_ids is None:
+        digit_prime_ids = _partition_q_digits(
+            active_q,
+            tuple(config.q_moduli[i] for i in active_q),
+            p_moduli,
+        )
+    elif (
+        any(not rows for rows in digit_prime_ids)
+        or tuple(i for rows in digit_prime_ids for i in rows) != active_q
+    ):
+        raise ValueError("Key digits must partition the Q rows in order")
+    return {
+        "prime_ids": (*active_q, *selected_p),
+        "digit_prime_ids": tuple(tuple(rows) for rows in digit_prime_ids),
+        "polynomial_domain": "ntt",
+        "modulus_basis": "QP",
+        "residue_representation": "montgomery",
+    }
 
 
 @dataclass(frozen=True)
@@ -303,8 +353,7 @@ class CkksKeyGenerator:
         }
         data = ckks_ops.convert_secret_key(
             secret_key.data,
-            list(tables),
-            list(tables.values()),
+            table_slots("secret_conversion", tables),
             resources.ntt_backend,
         )
         return SecretKey(data=data, prime_ids=target_ids)
@@ -339,8 +388,7 @@ class CkksKeyGenerator:
         )
         data = ckks_ops.prepare_secret_key(
             coefficients,
-            list(tables),
-            list(tables.values()),
+            table_slots("ring", tables),
             resources.ntt_backend,
         )
         return SecretKey(
@@ -380,8 +428,7 @@ class CkksKeyGenerator:
         )
         data = ckks_ops.create_secret_key(
             n,
-            list(tables),
-            list(tables.values()),
+            table_slots("ring", tables),
             resources.rng.seed,
             resources.ntt_backend,
             hamming_weight,
@@ -448,8 +495,7 @@ class CkksKeyGenerator:
         )
         public_key_data = ckks_ops.create_public_key(
             secret_key.data,
-            list(tables),
-            list(tables.values()),
+            table_slots("ring", tables),
             resources.rng.seed,
             resources.rng.cdt_table,
             resources.ntt_backend,
@@ -480,34 +526,17 @@ class CkksKeyGenerator:
         error_coefficients_by_key_digit: torch.Tensor | None,
     ) -> tuple[_KeySwitchArguments, _KeySwitchKeyLayout]:
         """Select the key rows and digits; return native arguments and metadata."""
-        active_q = resources.rns_context.rns_layout.prime_ids(source_depth)
-        selected_p = (
-            resources.rns_context.rns_chain.p_prime_ids
-            if p_prime_ids is None
-            else validate_prime_ids(
-                p_prime_ids,
-                value_name="Key auxiliary basis",
-                require_increasing=False,
-            )
+        metadata = key_switch_key_layout(
+            resources.config,
+            resources.rns_context.rns_layout,
+            source_depth=source_depth,
+            digit_prime_ids=digit_prime_ids,
+            p_prime_ids=p_prime_ids,
         )
-        if any(
-            i >= resources.config.total_num_primes for i in selected_p
-        ) or set(selected_p).intersection(active_q):
-            raise ValueError(
-                "Key auxiliary rows must be catalog primes outside the source Q basis"
-            )
+        digit_prime_ids = metadata["digit_prime_ids"]
+        active_q = resources.rns_context.rns_layout.prime_ids(source_depth)
+        selected_p = metadata["prime_ids"][len(active_q) :]
         p_moduli = tuple(resources.config.moduli[i] for i in selected_p)
-        if digit_prime_ids is None:
-            digit_prime_ids = _partition_q_digits(
-                active_q,
-                tuple(resources.config.q_moduli[i] for i in active_q),
-                p_moduli,
-            )
-        elif (
-            any(not rows for rows in digit_prime_ids)
-            or tuple(i for rows in digit_prime_ids for i in rows) != active_q
-        ):
-            raise ValueError("Key digits must partition the Q rows in order")
         if (
             error_coefficients_by_key_digit is not None
             and error_coefficients_by_key_digit.shape
@@ -525,8 +554,7 @@ class CkksKeyGenerator:
             ),
         }
         arguments = (
-            list(tables),
-            list(tables.values()),
+            table_slots("ring", tables),
             resources.rng.seed,
             resources.rng.cdt_table,
             resources.ntt_backend,
@@ -536,13 +564,6 @@ class CkksKeyGenerator:
             uniform_component_by_key_digit,
             error_coefficients_by_key_digit,
         )
-        metadata: _KeySwitchKeyLayout = {
-            "prime_ids": (*active_q, *selected_p),
-            "digit_prime_ids": digit_prime_ids,
-            "polynomial_domain": "ntt",
-            "modulus_basis": "QP",
-            "residue_representation": "montgomery",
-        }
         return arguments, metadata
 
     def _key(

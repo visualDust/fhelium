@@ -55,8 +55,9 @@ def test_generated_keys_are_expanded_and_files_store_the_seed(tmp_path) -> None:
     fh.save_value(key, path)
     loaded = fh.load_value(path)
     assert not loaded.is_expanded and loaded.seed_spec == key.seed_spec
-    engine.install_evaluation_key("rotation-key:1", loaded)
-    assert torch.equal(engine.rotation_key(1).data, expanded)
+    runtime = Engine(engine.config, allow_automatic_key_generation=False)
+    runtime.keys.add(loaded)
+    assert torch.equal(runtime.rotation_key(1, device="cpu").data, expanded)
     if torch.cuda.is_available():
         assert torch.equal(
             fh.load_value(path, device="cuda:0").expand().data.cpu(), expanded

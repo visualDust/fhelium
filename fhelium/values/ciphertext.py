@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from copy import copy
-from dataclasses import dataclass
-from typing import Any, Self
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Self
 
 import torch
 
@@ -51,7 +51,36 @@ class Ciphertext(TensorResident):
     in ``_`` mutate this object and are visible through aliases.
 
     In an SPMD program, each rank stores its local ciphertext values and uses collectives to exchange or combine them.
+
+    A ciphertext produced by an :class:`~fhelium.eager.Engine` holds a
+    reference to that Engine, which derived values (operation results,
+    :meth:`clone`, :meth:`~TensorResident.to`, views) keep; a value obtained
+    otherwise, for example by deserialization, is bound with
+    :meth:`Engine.attach <fhelium.eager.Engine.attach>`. The reference is not
+    serialized. While a ciphertext is alive, the Engine it references and that
+    Engine's keys and tables remain allocated. With it, the operators ``+``,
+    ``-``, ``*`` and unary ``-`` (with a ciphertext, a Tensor of slots or a
+    Python scalar on either side), :meth:`roll` and :meth:`sum` evaluate the
+    slot-vector operation through that Engine and leave relinearization,
+    rescaling and scale alignment to FHElium
+    (:mod:`fhelium.eager._operators`). A result of these operators can hold
+    an unapplied rescale; it reports the depth, scale and ``prime_ids`` it has
+    once applied, and access to its other fields applies the rescale in place.
     """
+
+    # Instance attributes outside the dataclass fields: the Engine whose
+    # operators act on this value, the unapplied state of an operator result,
+    # and the decrypted copy recorded by shadow execution.
+    if TYPE_CHECKING:
+        from fhelium.eager import Engine
+        from fhelium.eager._operators import Pending
+
+        _engine: Engine | None = field(default=None, init=False)
+        _pending: Pending | None = field(default=None, init=False)
+        _shadow: torch.Tensor = field(init=False)
+    else:
+        _engine = None
+        _pending = None
 
     data: torch.Tensor
     depth: int
@@ -137,7 +166,10 @@ class Ciphertext(TensorResident):
     def batch_shape(self) -> torch.Size:
         """Logical homogeneous batch dimensions, excluding CKKS axes."""
 
-        return self.data.shape[1:-2]
+        # Pending steps keep the batch shape.
+        pending = self.__dict__.get("_pending")
+        data = self.data if pending is None else pending.raw.data
+        return data.shape[1:-2]
 
     @property
     def batch_size(self) -> int:
@@ -212,6 +244,125 @@ class Ciphertext(TensorResident):
                 )
         return self
 
+    def __getattr__(self, name: str) -> Any:
+        # Reached only for fields that a pending operator result does not
+        # store yet.
+        pending = self.__dict__.get("_pending")
+        if pending is None or name.startswith("__"):
+            raise AttributeError(
+                f"{type(self).__name__!r} object has no attribute {name!r}"
+            )
+        if name in ("depth", "scale", "prime_ids"):
+            return getattr(pending, name)
+        from fhelium.eager._operators import materialize
+
+        materialize(self)
+        return getattr(self, name)
+
+    @property
+    def device(self) -> torch.device:
+        """Device of ``data``."""
+
+        pending = self.__dict__.get("_pending")
+        if pending is not None:
+            return pending.raw.data.device
+        return self.data.device
+
+    def __copy__(self) -> Ciphertext:
+        from fhelium.eager._operators import materialize
+
+        materialize(self)
+        result = object.__new__(type(self))
+        vars(result).update(vars(self))
+        vars(result).pop("_shadow", None)
+        return result
+
+    def __getstate__(self) -> dict[str, Any]:
+        from fhelium.eager._operators import materialize
+
+        materialize(self)
+        state = dict(vars(self))
+        state.pop("_engine", None)
+        state.pop("_shadow", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        vars(self).update(state)
+
+    def __add__(self, other: object) -> Ciphertext:
+        from fhelium.eager import _operators
+
+        return _operators.add(self, other)
+
+    def __radd__(self, other: object) -> Ciphertext:
+        from fhelium.eager import _operators
+
+        return _operators.add(self, other)
+
+    def __sub__(self, other: object) -> Ciphertext:
+        from fhelium.eager import _operators
+
+        return _operators.subtract(self, other)
+
+    def __rsub__(self, other: object) -> Ciphertext:
+        from fhelium.eager import _operators
+
+        return _operators.rsubtract(self, other)
+
+    def __mul__(self, other: object) -> Ciphertext:
+        from fhelium.eager import _operators
+
+        return _operators.multiply(self, other)
+
+    def __rmul__(self, other: object) -> Ciphertext:
+        from fhelium.eager import _operators
+
+        return _operators.multiply(self, other)
+
+    def __neg__(self) -> Ciphertext:
+        from fhelium.eager import _operators
+
+        return _operators.negate(self)
+
+    def roll(self, shifts: int, dims: int | None = None) -> Ciphertext:
+        r"""Rotate the slots as ``torch.roll(message, shifts, dims=-1)`` does.
+
+        Slot $j$ of the result holds slot $(j-\text{shifts}) \bmod S$ of
+        the message; ``dims`` may be omitted or name the slot axis (-1). The
+        rotation key for the normalized step is selected from the Engine's
+        keys, or added to them as the Engine permits.
+        """
+
+        from fhelium.eager import _operators
+
+        _slot_axis(self, dims, "roll")
+        return _operators.roll(self, shifts)
+
+    def sum(self, dim: int | None = None, keepdim: bool = True) -> Ciphertext:
+        r"""Sum the slots of each batch item; the total appears in every slot.
+
+        A torch reference ``t.sum(-1, keepdim=True)`` broadcasts to the same
+        slot vector. The sum adds rotations by $1, 2, \ldots, S/2$ for $S$
+        slots, whose keys come from the Engine's keys. ``dim`` may be omitted
+        or name the slot axis (-1); ``keepdim=False`` is unsupported because
+        the result is a ciphertext of full slot vectors.
+        """
+
+        from fhelium.eager import _operators
+
+        _slot_axis(self, dim, "sum")
+        if not keepdim:
+            raise ValueError("Ciphertext.sum keeps the slot axis")
+        return _operators.slot_sum(self)
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        operation = _TORCH_FUNCTIONS.get(func)
+        if operation is None:
+            return NotImplemented
+        return operation(*args, **kwargs)
+
     def clone(self) -> Ciphertext:
         """Return a metadata-equivalent ciphertext with independent storage."""
 
@@ -223,7 +374,7 @@ class Ciphertext(TensorResident):
         The result shares the supplied ``data`` Tensor.
         """
 
-        return Ciphertext(
+        result = Ciphertext(
             data=data,
             depth=self.depth,
             scale=self.scale,
@@ -232,6 +383,8 @@ class Ciphertext(TensorResident):
             modulus_basis=self.modulus_basis,
             residue_representation=self.residue_representation,
         )
+        result._engine = self._engine
+        return result
 
     @classmethod
     def _from_fields(
@@ -244,10 +397,13 @@ class Ciphertext(TensorResident):
         polynomial_domain: PolynomialDomain,
         modulus_basis: ModulusBasis,
         residue_representation: ResidueRepresentation,
+        engine: Any = None,
     ) -> Self:
         """Assemble fields that an internal caller has already prepared."""
 
         result: Self = object.__new__(cls)
+        if engine is not None:
+            result._engine = engine
         result.data = data
         result.depth = depth
         result.scale = scale
@@ -304,6 +460,9 @@ class Ciphertext(TensorResident):
                 "Ciphertext.stack_batch requires at least one value"
             )
         first = values[0]
+        if not isinstance(first, cls):
+            # Values traced by fhelium.compile record their own stacking.
+            return type(first).stack_batch(values)
         metadata = (
             "depth",
             "scale",
@@ -419,3 +578,53 @@ class Ciphertext(TensorResident):
         )
 
     __repr__ = __str__
+
+
+def _slot_axis(value: Any, dim: int | None, operation: str) -> None:
+    if dim is None and value.is_batched:
+        raise ValueError(
+            f"Ciphertext.{operation} on a batch acts on the slot axis; pass -1"
+        )
+    if dim is not None and dim not in (-1, len(value.batch_shape)):
+        raise ValueError(f"Ciphertext.{operation} acts on the slot axis (-1)")
+
+
+def _torch_roll(input, shifts, dims=None):
+    if isinstance(input, Ciphertext):
+        return input.roll(shifts, dims)
+    return NotImplemented
+
+
+def _torch_sum(input, dim=None, keepdim=True, **kwargs):
+    if isinstance(input, Ciphertext) and not kwargs:
+        return input.sum(dim, keepdim)
+    return NotImplemented
+
+
+def _reflected(name: str):
+    def operation(tensor, other, *args, **kwargs):
+        if args or kwargs or not isinstance(other, Ciphertext):
+            return NotImplemented
+        return getattr(other, name)(tensor)
+
+    return operation
+
+
+_TORCH_FUNCTIONS = {
+    torch.roll: _torch_roll,
+    torch.Tensor.roll: _torch_roll,
+    torch.sum: _torch_sum,
+    torch.neg: lambda value: -value,
+    torch.negative: lambda value: -value,
+    torch.Tensor.__add__: _reflected("__radd__"),
+    torch.Tensor.__radd__: _reflected("__radd__"),
+    torch.Tensor.add: _reflected("__radd__"),
+    torch.add: _reflected("__radd__"),
+    torch.Tensor.__sub__: _reflected("__rsub__"),
+    torch.Tensor.sub: _reflected("__rsub__"),
+    torch.sub: _reflected("__rsub__"),
+    torch.Tensor.__mul__: _reflected("__rmul__"),
+    torch.Tensor.__rmul__: _reflected("__rmul__"),
+    torch.Tensor.mul: _reflected("__rmul__"),
+    torch.mul: _reflected("__rmul__"),
+}

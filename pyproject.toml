@@ -1,6 +1,6 @@
 [project]
 name = "fhelium"
-version = "0.50.0"
+version = "0.60.0"
 description = "A tensor-native CKKS framework with Python and PyTorch for CPU, NVIDIA CUDA, and experimental AMD ROCm source builds."
 authors = [
     { name = "Gavin Gong", email = "gavin@gong.host" },
@@ -12,7 +12,11 @@ maintainers = [
 requires-python = ">=3.12,<3.14"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
-license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
+license-files = [
+  "LICENSE-MIT",
+  "LICENSE-APACHE",
+  "third_party/nlohmann_json/LICENSE.MIT",
+]
 keywords = [
     "ckks",
     "cryptography",
@@ -61,11 +65,12 @@ wheel.packages = ["fhelium"]
 sdist.exclude = ["cloudflare/**", "uv.lock"]
 
 [[tool.dynamic-metadata]]
-provider = { path = "scripts", module = "release_dependencies" }
+provider = { path = "packaging", module = "release_dependencies" }
 field = "dependencies"
 
 [build-system]
 requires = [
+    "nanobind==2.15.0",
     "scikit-build-core==1.0.3",
 ]
 build-backend = "scikit_build_core.build"
@@ -109,6 +114,9 @@ known-first-party = ["fhelium"]
 
 [tool.pyright]
 include = ["fhelium", "scripts"]
+# Generated MLIR Python bindings; their modules are resolved through the
+# extension stubs installed with them.
+exclude = ["fhelium/_mlir"]
 pythonVersion = "3.12"
 typeCheckingMode = "basic"
 reportMissingImports = "error"
@@ -117,6 +125,7 @@ reportMissingTypeStubs = "none"
 [dependency-groups]
 build = [
     "cmake==4.4.2",
+    "nanobind==2.15.0",
     "ninja==1.13.0",
     "scikit-build-core==1.0.3",
 ]
@@ -133,13 +142,14 @@ dev = [
 [tool.uv.extra-build-dependencies]
 fhelium = [
     "cmake==4.4.2",
+    "nanobind==2.15.0",
     "ninja==1.13.0",
-    "torch==2.13.0",
+    "torch==2.15.0",
 ]
 
 [tool.uv]
 # Keep the default developer Torch line aligned with the current configurations
 # in packaging/release_matrix.json. The public dependency range remains wider.
-constraint-dependencies = ["torch==2.13.0"]
+constraint-dependencies = ["torch==2.15.0"]
 default-groups = ["build", "dev"]
 required-version = ">=0.9.17"

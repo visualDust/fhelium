@@ -115,33 +115,24 @@ def select_policy(
 
 
 def select_operation_policy(operation, *, log_n):
-    """Apply NTT constraints recorded on a concrete operation's input and attributes."""
-    from xdsl.dialects.builtin import IntegerAttr, StringAttr
-
-    state = getattr(
-        getattr(operation.operands[0].type, "state", None), "data", {}
-    )
+    """Apply NTT constraints recorded on a fused-region operation's attributes and input placement."""
 
     def text(name):
         value = operation.attributes.get(name)
-        return (
-            value.data
-            if isinstance(value, StringAttr) and value.data != "unknown"
-            else None
-        )
+        return value if isinstance(value, str) and value != "unknown" else None
 
     def integer(name):
         value = operation.attributes.get(name)
-        return int(value.value.data) if isinstance(value, IntegerAttr) else None
+        return value if isinstance(value, int) else None
 
-    device = state.get("device")
+    device = operation.operands[0].state.get("device")
     return select_policy(
         selected=text("ntt_backend"),
         algorithm=text("ntt_algorithm"),
         radix=integer("ntt_radix"),
         tables=text("ntt_table_layout"),
-        device_type=device.data.split(":", 1)[0]
-        if isinstance(device, StringAttr) and device.data != "unknown"
+        device_type=str(device).split(":", 1)[0]
+        if device is not None and device != "unknown"
         else None,
         log_n=log_n,
     )

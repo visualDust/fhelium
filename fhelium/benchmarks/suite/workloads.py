@@ -13,7 +13,13 @@ import torch
 from fhelium.config import CkksConfig
 from fhelium.backend.ntt.context import NttContext
 from fhelium.eager import Engine
-from fhelium.values import Ciphertext, KeySwitchKey, RelinearizationKey, RotationKey, SecretKey
+from fhelium.values import (
+    Ciphertext,
+    KeySwitchKey,
+    RelinearizationKey,
+    RotationKey,
+    SecretKey,
+)
 
 from .specification import PRIMITIVE_WORKLOADS, SEED, SuiteCell
 from .polynomial import COEFFICIENTS, METHODS, POLYNOMIAL
@@ -26,7 +32,9 @@ class PreparedWorkload:
     """A timed callable with its untimed decoding oracle and retained key size."""
 
     evaluate: Callable[[], Ciphertext | tuple[Ciphertext, ...] | torch.Tensor]
-    decode: Callable[[Ciphertext | tuple[Ciphertext, ...] | torch.Tensor], torch.Tensor]
+    decode: Callable[
+        [Ciphertext | tuple[Ciphertext, ...] | torch.Tensor], torch.Tensor
+    ]
     expected: torch.Tensor
     key_bytes: int
     input_scale: float | None
@@ -108,14 +116,19 @@ class WorkloadInputs:
             return self.key_switch(cell)
         if cell.workload.startswith("ntt_"):
             if self.device.type == "cpu" and cell.plan != "radix2_indexed":
-                raise NotImplementedError("Grouped-stage NTT is implemented for CUDA only")
+                raise NotImplementedError(
+                    "Grouped-stage NTT is implemented for CUDA only"
+                )
             return self.ntt(cell)
         rns = self.engine.rns_context(self.device)
         basis = rns.basis_parameters(cell.depth)
         multiply = cell.workload == "rns_multiply"
         lhs, rhs, expected = rns_operands(
-            basis.moduli, 1 << self.config.logN, cell.batch,
-            rns.montgomery_parameters.R, multiply=multiply,
+            basis.moduli,
+            1 << self.config.logN,
+            cell.batch,
+            rns.montgomery_parameters.R,
+            multiply=multiply,
         )
         lhs = lhs.to(device=self.device, dtype=rns.dtype)
         rhs = rhs.to(device=self.device, dtype=rns.dtype)
@@ -124,7 +137,11 @@ class WorkloadInputs:
         return PreparedWorkload(
             lambda: operation(lhs, rhs),
             lambda output: cast(torch.Tensor, output).cpu().remainder(moduli),
-            expected, 0, None, cell.depth, "coefficient",
+            expected,
+            0,
+            None,
+            cell.depth,
+            "coefficient",
         )
 
     def ntt(self, cell: SuiteCell) -> PreparedWorkload:
@@ -139,8 +156,10 @@ class WorkloadInputs:
         basis = rns.basis_parameters(cell.depth)
         rows = list(basis.prime_ids)
         coefficients, transformed = ntt_operands(
-            basis.moduli, rns.montgomery_parameters.R,
-            self._analytic_ntt_rows[0][rows], self._analytic_ntt_rows[1][rows],
+            basis.moduli,
+            rns.montgomery_parameters.R,
+            self._analytic_ntt_rows[0][rows],
+            self._analytic_ntt_rows[1][rows],
             cell.batch,
         )
         forward = cell.workload == "ntt_forward"
@@ -160,7 +179,11 @@ class WorkloadInputs:
         return PreparedWorkload(
             evaluate,
             lambda output: cast(torch.Tensor, output).cpu().remainder(moduli),
-            expected, 0, None, cell.depth, "ntt" if forward else "coefficient",
+            expected,
+            0,
+            None,
+            cell.depth,
+            "ntt" if forward else "coefficient",
         )
 
     def key_switch(self, cell: SuiteCell) -> PreparedWorkload:
@@ -174,14 +197,20 @@ class WorkloadInputs:
         key = cast(KeySwitchKey, self._switch_key)
         index = torch.arange(e.num_slots, dtype=torch.float64)
         members = torch.arange(cell.batch, dtype=torch.float64)[:, None]
-        message = 0.08 * torch.sin(index[None, :] * 0.017 + members * 0.13) + 0.02
-        source = e.encrypt_message(message, self.public, depth=cell.depth, device=self.device)
+        message = (
+            0.08 * torch.sin(index[None, :] * 0.017 + members * 0.13) + 0.02
+        )
+        source = e.encrypt_message(
+            message, self.public, depth=cell.depth, device=self.device
+        )
         return PreparedWorkload(
             lambda: e.switch_key(source, key, output_domain="ntt"),
             lambda output: e.decrypt_message(
                 cast(Ciphertext, output), destination, is_real=True
             ).cpu(),
-            message, key.data.numel() * key.data.element_size(), source.scale,
+            message,
+            key.data.numel() * key.data.element_size(),
+            source.scale,
             cell.depth,
         )
 
@@ -211,7 +240,10 @@ class WorkloadInputs:
             keys = [self.rotation(step) for step in steps]
             evaluate = lambda: tuple(
                 e.rotate_many_with_keys(
-                    source, keys, use_hoisting=cell.workload == "rotate_many", output_domain="ntt"
+                    source,
+                    keys,
+                    use_hoisting=cell.workload == "rotate_many",
+                    output_domain="ntt",
                 )
             )
             expected = torch.stack(
@@ -226,7 +258,9 @@ class WorkloadInputs:
             use_relin = True
             expected = message.square()
         elif cell.workload == "rescale_ct2":
-            product = e.relinearize(e.multiply(ntt, ntt), self.relin, output_domain="ntt")
+            product = e.relinearize(
+                e.multiply(ntt, ntt), self.relin, output_domain="ntt"
+            )
             input_scale = product.scale
             evaluate = lambda: e.rescale_to_next_depth(product)
             expected = message.square()
@@ -241,8 +275,16 @@ class WorkloadInputs:
             evaluate = lambda: e.multiply(ntt, ntt)
             expected = message.square()
         elif cell.workload in ("multiply_ciphertexts", "add"):
-            other_message = 0.07 * torch.cos(index[None, :] * 0.019 + members * 0.11) - 0.01
-            other = e.encrypt_message(other_message, self.public, depth=cell.depth, device=self.device, output_domain="ntt")
+            other_message = (
+                0.07 * torch.cos(index[None, :] * 0.019 + members * 0.11) - 0.01
+            )
+            other = e.encrypt_message(
+                other_message,
+                self.public,
+                depth=cell.depth,
+                device=self.device,
+                output_domain="ntt",
+            )
             if cell.workload == "add":
                 evaluate = lambda: e.add(ntt, other)
                 expected = message + other_message
@@ -251,10 +293,17 @@ class WorkloadInputs:
                 expected = message * other_message
         elif cell.workload == "sum_plaintext_products":
             factors = tuple((i + 1) / 16 for i in range(8))
-            plains = tuple(e.prepare_plaintext_for_multiplication(
-                e.encode(message * factor, depth=cell.depth, device=self.device)
-            ) for factor in factors)
-            evaluate = lambda: e.sum_plaintext_products((ntt,) * len(plains), plains)
+            plains = tuple(
+                e.prepare_plaintext_for_multiplication(
+                    e.encode(
+                        message * factor, depth=cell.depth, device=self.device
+                    )
+                )
+                for factor in factors
+            )
+            evaluate = lambda: e.sum_plaintext_products(
+                (ntt,) * len(plains), plains
+            )
             expected = message.square() * sum(factors)
         elif cell.workload in ("multiply_coefficient", "advance_depth"):
             if cell.workload == "multiply_coefficient":
@@ -278,8 +327,12 @@ class WorkloadInputs:
         e = self.engine
         evaluator = METHODS[cell.plan]
         grid = torch.linspace(-1.0, 1.0, e.num_slots, dtype=torch.float64)
-        message = torch.stack([torch.roll(grid, shifts=i * 17) for i in range(cell.batch)])
-        source = e.encrypt_message(message, self.public, depth=cell.depth, device=self.device)
+        message = torch.stack(
+            [torch.roll(grid, shifts=i * 17) for i in range(cell.batch)]
+        )
+        source = e.encrypt_message(
+            message, self.public, depth=cell.depth, device=self.device
+        )
         key = self.relin
         coordinates = message.numpy().astype(np.longdouble)
         reference = np.zeros_like(coordinates)
@@ -287,8 +340,13 @@ class WorkloadInputs:
             reference = reference * coordinates + np.longdouble(coefficient)
         expected = torch.from_numpy(reference.astype(np.float64))
         return PreparedWorkload(
-            lambda: algorithms_polynomial.evaluate(e, source, POLYNOMIAL, evaluator, keys=key),
-            self.decrypt, expected, self.key_bytes([], relin=True), source.scale,
+            lambda: algorithms_polynomial.evaluate(
+                e, source, POLYNOMIAL, evaluator, keys=key
+            ),
+            self.decrypt,
+            expected,
+            self.key_bytes([], relin=True),
+            source.scale,
             cell.depth + evaluator.required_depths(POLYNOMIAL),
         )
 
@@ -395,7 +453,9 @@ class WorkloadInputs:
             assert result is not None
             return result
 
-        def decode(output: Ciphertext | tuple[Ciphertext, ...] | torch.Tensor) -> torch.Tensor:
+        def decode(
+            output: Ciphertext | tuple[Ciphertext, ...] | torch.Tensor,
+        ) -> torch.Tensor:
             values = self.decrypt(output).reshape(
                 cell.batch, ciphertext_groups, columns_per_ciphertext, 2, size
             )

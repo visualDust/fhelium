@@ -1,141 +1,109 @@
-# Compile and reuse a callable
+# Compile a callable
 
-`fc.compile` creates a reusable function interface over Python capture, Program transformation, linking and execution. The first call with a new input specialization prepares it and then executes it; compatible calls reuse the resident executable. Execution stays on the prepared route by default; CUDA Graph replay is opt-in.
+`fc.compile` turns a Python function, bound method, or callable object over Eager CKKS values into a `CompiledCallable`. The first call with a new call signature captures the Engine operations of the call, runs the pass pipeline, lowers and links the result against the Backend, and executes it; later calls with the same signature run the planned schedule directly. On CUDA, a specialization executes through CUDA Graphs of its capture-safe segments by default. [Choose compile boundaries](choose-compile-boundaries.md) explains what to put inside a compiled function; this page lists the options and the methods of the compiled callable.
 
 ## Prerequisites
 
-Have a working calculation and representative inputs. For CKKS, prepare the configuration, ciphertexts, and required keys as in [Evaluate CKKS data](evaluate-ckks-data.md). For a calculation described directly as IR, start with [Build and transform a Program](build-program-pipeline.md); that Program is also accepted by `fc.compile`.
+Have a calculation that runs in Eager mode and representative inputs: the configuration, an Engine, ciphertexts, and the keys the calculation uses, as in the [basic CKKS workflow](../tutorial/basic-ckks-workflow.md).
 
 ## 1. Wrap the calculation
 
-This self-contained CPU example compiles ordinary public Tensor arithmetic:
-
 ```python
-import torch
 from fhelium import compile as fc
 
 @fc.compile
-def affine(x: torch.Tensor, gain: float = 2.0) -> torch.Tensor:
-    return x * gain + x
+def rotated_square(x):
+    mixed = engine.add(x, engine.rotate_with_key(x, rotation_key))
+    ntt = engine.coefficient_domain_to_ntt_domain(mixed)
+    return engine.relinearize(engine.multiply(ntt, ntt), relinearization_key, rescale=True)
 
-x = torch.arange(8, dtype=torch.float64, device="cpu")
-y = affine(x)
-print(y)
+result = rotated_square(x)
 ```
 
-For encrypted inputs, wrap the Eager operations that express their CKKS transitions:
+A compiled function takes at least one Ciphertext argument and returns ciphertexts or plaintexts, alone or in tuples and lists. Ciphertext arguments become the arguments of the compiled function. Keys, Tensors, and fixed values that the function reads, from its arguments or from its closure, globals, defaults, and bound instance, become its materials. Python scalars and Python control flow are evaluated during capture. Create keys and run randomized encryption outside the compiled function.
+
+`@fc.compile` uses default options, and `@fc.compile(graph=False, cache=False)` configures the decorator. `fc.compile(function, ...)` wraps an existing function; `compiled.reference` returns the original Python callable. As a method decorator, `@fc.compile` compiles the bound method of each instance separately.
+
+## 2. Options
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `engine` | `None` | The Engine whose operations are compiled. `None` selects the one Engine among the arguments and the objects reachable from the source. |
+| `graph` | `"auto"` | CUDA Graph policy for CUDA specializations: `"auto"` keeps each segment's Graph only when its replays are faster than direct execution, `True` keeps every Graph, `False` runs every call directly. |
+| `cache` | `True` | Persistent cache: `True` uses the `mlir` directory under the cache root that [`FHELIUM_CACHE_DIR`](../api/environment-variables.md#runtime) selects. A path selects a directory, `False` keeps only in-process specializations. |
+| `on_miss` | `"compile"` | `"error"` raises `SpecializationMiss` for a call whose signature matches no prepared specialization. |
+| `pipeline` | `None` | A `Pipeline`, or a function from `CallSignature` to `Pipeline`, run on the captured module before preparation outlining and Backend lowering; `None` selects `default_pipeline()`. |
+| `lowering` | `None` | A `Pipeline`, or a function from `CallSignature` to `Pipeline`, run on the entry and its callees after preparation outlining and before linking; `None` selects `default_lowering(signature)`, which hoists rotations, lowers CKKS operations including key switches to RNS/NTT operations, and, on devices with a registered fusion implementation (Triton on CUDA), fuses them into generated kernels. |
+| `backend` | `None` | An `OperationBackend` whose implementation registry links the lowered operations; `None` selects the registry of the Engine's Backend. |
+| `material_names` | `None` | Material symbols for objects the function reads, as a mapping from symbol to object. Exported artifacts declare the materials under these symbols. |
+
+Keys and tables need no option: the function's dataflow names the keys it uses, and the Backend builds the NTT, RNS, and key-switching tables from the Engine's configuration.
+
+## 3. Prepare specializations
 
 ```python
-@fc.compile
-def encrypted_sum(left, right):
-    return engine.add(left, right)
-
-result = encrypted_sum(cx, cy)
+prepared = rotated_square.prepare(x)
+print(prepared.timings)
+print(len(rotated_square.specializations))
 ```
 
-The second block uses the `engine`, `cx`, and `cy` from the CKKS guide. Ordinary Tensor inputs retain their public numerical role; a ciphertext argument does not encrypt the other arguments. Capture retains the actual fixed Tensor operands, including supplied key data. Prepare keys before capture and keep randomized encryption outside the repeated evaluator.
+`prepare` compiles a missing call without running the function and returns the `Specialization`. Its arguments may read keys declared with `engine.declare_key(...)`, which have a key layout and no key data; a later call with generated keys of the same role and layout on the execution device reuses the specialization and binds them, and a call that would run on declared keys raises `ValueError`. A call with new ciphertext contents and the same depth, scale, prime ids, domain, residue representation, component count, and payload layout reuses the specialization. Python scalars are specialized by value, so a new value prepares another specialization.
 
-Python callable instances and bound methods use the same interface. Object configuration is read during capture; Tensor members become live materials when used. Capture rejects assignment to bound object attributes. Clear or recreate the compiled callable after changing captured Python configuration.
+For a service that must not compile during requests, construct the callable with `on_miss="error"` and prepare the admitted inputs at startup:
 
 ```python
-class Affine:
-    def __init__(self, weight):
-        self.weight = weight
-
-    def __call__(self, x):
-        return x * self.weight
-
-operation = Affine(torch.ones_like(x))
-compiled_operation = fc.compile(operation)
-object_result = compiled_operation(x)
+strict = fc.compile(rotated_square.reference, on_miss="error")
+strict.prepare(x)
+strict(x)  # a ciphertext at another depth raises SpecializationMiss
 ```
 
-Prepared library computations follow this model as well: `prepared = bootstrap.prepare(ciphertext, evaluation_keys=keys)` supplies the complete refresh callable, and `fc.compile(prepared)` expands its numerical body through the ordinary pipeline. Prepare encoded constants and keys before capture.
+## 4. Replace materials
 
-## 2. Separate preparation from execution
+Each call locates the materials of its specialization again: by path in the call arguments, among the keys the Engine selects from `engine.keys`, or in the objects reachable from the source. An object that replaced a material and has the same layout is rebound before the call runs. An object of another layout, such as a key with another digit partition, prepares a new specialization.
+
+A function that encodes plaintexts from Tensors has a preparation function, which runs the encoding and the Tensor arithmetic that precedes it. It runs once per specialization and runs again when a Tensor it reads is replaced or modified in place, as PyTorch version counters report; lowering, linking, and kernel compilation are not repeated. `refresh_materials(*args, **kwargs)` reruns it after changes that version counters do not record. `stats()["specializations"][i]["unlocated"]` lists materials that cannot be located, which stay bound as captured.
+
+## 5. Reuse across processes
+
+With `cache` enabled, a specialization is stored as an artifact entry with the planned schedule, kernel images, and table recipes, and the MLIR bytecode of its pipelined module. Material contents never enter the cache: a hit binds the current process's keys and weights. Two keys find an entry. The trace key digests the captured module and is computed after capture; a hit skips the pass pipeline, lowering, linking, and planning. The source key digests the function's Python source and the static values it reads; a hit also skips capture. A source key exists when the source lies within the statically checked subset of Python and every material is located from the arguments, the function, or the Engine. Both keys record the GPU architecture and model and write the call's execution device as a relative device, so a call on another GPU of the same model, such as another `torchrun` rank, finds the entry; a source that names a device index, such as `"cuda:1"`, keeps absolute devices in its source key. `stats()["specializations"][i]["path"]` reports `"compiled"`, `"trace"`, or `"source"`, and `stats()["cache"]` gives the reason when a source is not identified before capture. `stats()["specializations"][i]["categories"]` divides the preparation seconds into compile, data, environment, compute, and guard time; [`FHELIUM_LOG=compile`](../api/environment-variables.md#runtime) logs these values and the cache layer when each specialization becomes ready, and [`FHELIUM_COMPILE_DISABLE=1`](../api/environment-variables.md#runtime) runs compiled callables as their Eager source functions.
+
+## 6. CUDA Graphs and results
+
+A CUDA specialization runs its schedule directly on its first execution, captures its Graph segments on the second, and replays them afterwards. `stats()["graphs"]` holds one record per specialization; each record lists its segments with their `choice` (`"graph"`, `"direct"`, or `"measuring"` before the `"auto"` decision) and gives a `fallback_reason` when the specialization runs without Graphs.
+
+A Graph result is returned in the specialization's output storage without a copy. A result the caller still references when the next execution of the same specialization would overwrite that storage is first moved to newly allocated memory, so its data pointer changes; a result released before the next call costs nothing. A result passed to another compiled callable on the same device is read in place. [Use CUDA Graphs](use-cuda-graphs.md) shows the statistics in use.
+
+## 7. Inspect and clear
 
 ```python
-prepared = affine.prepare(x, gain=2.0)
-print(len(affine.specializations))
-print(prepared.compilation.program.to_text())
-y2 = affine(x + 1, gain=2.0)
-print(y2)
+stats = rotated_square.stats()
+print(stats["prepare_seconds"], stats["executions"], stats["resident_cache_hits"])
+for record in stats["specializations"]:
+    print(record["path"], record["timings"], record["rebinds"], record["preparations"])
 ```
 
-`prepare` captures or loads the Program, transforms it when needed, binds materials, links execution and warms supported CUDA kernels without executing it. A call that misses performs the same work before executing, and preparation errors propagate to the caller.
+| Key | Content |
+| --- | --- |
+| `specializations` | One record per call signature: `signature`, `path`, host seconds of each preparation stage (`timings`), `executions`, `rebinds`, `preparations` (preparation-function reruns), `materials`, `located`, and `unlocated`. |
+| `resident_cache_hits` | Calls served by an in-process specialization. |
+| `prepare_seconds`, `graph_capture_seconds` | Total preparation and Graph capture host time. |
+| `executions`, `execute_seconds`, `timing` | Execution counts and timings; steady-state timing excludes each specialization's first two calls. |
+| `graphs` | Graph records and segment choices. |
+| `cache` | Reasons a source is not identified before capture. |
 
-Changing Tensor contents while preserving the input conditions reuses the specialization. An immutable scalar such as `gain` participates in specialization, so a new value can require preparation. Record first-call latency, which includes preparation, separately from warmed execution. When enabled, automatic Graph capture follows the first prepared execution; `.prepare()` alone does not capture a Graph.
+`clear()` releases the specializations, their Graphs, and their statistics; call it after changing Python constants that the function reads, so the next call captures their new values. Persistent cache entries remain.
 
-For a serving application that must reject unprepared conditions, construct with `on_miss="error"` and prepare the admitted inputs during setup:
-
-```python
-strict_affine = fc.compile(affine.reference, on_miss="error")
-strict_affine.prepare(x, gain=2.0)
-strict_result = strict_affine(x, gain=2.0)
-```
-
-## 3. Choose cache and output ownership
-
-Reuse proceeds from a matching resident executable to an eligible optimized Program for the input specialization; another input specialization, such as a new depth, is captured and prepared. The directory is `FHELIUM_CACHE_DIR` when set, otherwise `$XDG_CACHE_HOME/fhelium/compile` or `~/.cache/fhelium/compile`. Pass `cache=False` to disable disk persistence, or a path to choose the directory:
-
-```python
-local = fc.compile(affine.reference, cache=".compile-cache")
-transient = fc.compile(affine.reference, cache=False)
-```
-
-`cache=False` disables disk persistence and retains resident specializations.
-
-Reuse without capture requires a supported ordinary Python function and capture-time configuration, the default pipeline, Backend and workspace, and no supplied `inputs`, `resources` or `keys` overrides. Bound methods, callable objects and unsupported source patterns are captured in each process; an identical captured Program reuses the persisted optimized Program and linked executable. Custom compilation configurations use ordinary compilation. Identity includes source/configuration, execution-environment facts and the input conditions relevant to each reuse level. Material Tensor contents are excluded. Reuse binds the current process’s materials; compatible fresh key data can use a Program when the declared key layout is unchanged. The caller supplies keys with the required cryptographic relation.
-
-
-`graph=False` is the default and retains prepared execution. Set `graph="auto"` or `graph=True` to enable automatic capture: a CUDA specialization first executes its prepared function, then attempts capture on its next call. Graphs share a device-local pool within the callable. CPU inputs, autograd outputs and capture failures retain prepared execution, with the reason in `stats()["graphs"]`.
-
-```python
-owned = fc.compile(affine.reference, graph="auto", copy_output=True)
-borrowed = fc.compile(affine.reference, graph="auto", copy_output=False)
-```
-
-`copy_output=True` returns owned Graph outputs and includes their copy cost in execution. With `False`, a Graph result borrows retained storage until that Graph replays or the callable is cleared. Consume or clone it before either event. These options affect Graph results; ordinary prepared results retain their normal Tensor ownership.
-
-Call `compiled.clear()` after changing captured Python constants. Clearing closes Graphs before their pools, and releases resident specializations and statistics. Disk entries remain available. Keep captured material owners alive until preparation and execution have finished.
-
-## 4. Select a pipeline or Backend when needed
+## 8. Select a pipeline or Backend
 
 ```python
 from fhelium.backend import OperationBackend
 
-backend = OperationBackend()
-recipe = fc.default_lower_and_fuse_pipeline(backend)
-controlled = fc.compile(affine.reference, backend=backend, pipeline=recipe)
-controlled.prepare(x)
+pipeline = fc.Pipeline((*fc.default_pipeline().passes, "func.func(canonicalize)"))
+controlled = fc.compile(rotated_square.reference, backend=OperationBackend(), pipeline=pipeline)
 ```
 
-An omitted pipeline uses the default lowering-and-fusion recipe. A supplied `Pipeline` replaces the whole recipe. A function from `CallSignature` to `Pipeline` can choose a recipe for each signature. Inspect `recipe.names` and compose passes with `before`, `after`, `replace`, or `then`. For CKKS arithmetic that needs additional rescale or relinearization scheduling, insert the corresponding passes before depth and scale assignment; the default recipe preserves the source transitions.
+A supplied `Pipeline` replaces the default CKKS pipeline. Rotation hoisting, CKKS-to-RNS/NTT lowering, and fusion follow it in every specialization. [Compose a pass pipeline](compose-pass-pipeline.md) describes pass composition and Python passes.
 
-`compiled.with_backend(other_backend)` creates a callable with the other Backend and a snapshot of transformed variants for fresh linking. Clear a callable after changing captured Python constants. Construct a new callable after changing its source Program or pass policy. Binding dictionaries are copied at callable construction, but their Tensor storage remains shared with the caller.
+## Verify the outcome
 
-## 5. Inspect preparation and execution
-
-Compare public results with the original function and encrypted results with a clear-message oracle. Inspect the specialization's Program, Backend, and pass reports when a timing or representation changes. `examples/12_compile_jit.py` supplies CKKS weighted-product and matrix workloads with first-call and warmed measurements. [Diagnose Compile preparation](diagnose-compile-preparation.md) separates capture, transformation, binding, and execution failures; [Prepared host execution](../developer/prepared-host-execution.md) explains specialization and linking.
-
-
-```python
-print(affine.stats())
-for variant in affine.specializations:
-    for report in variant.compilation.reports:
-        print(report.name, report.seconds, report.stats)
-```
-
-Statistics separate preparation-stage host costs from execution counts and timings. Inspect resident hits, optimized-instance cache status, Graph state and fallback reasons before interpreting latency. `PassReport.seconds` records each pass’s host duration. [Prepared host execution](../developer/prepared-host-execution.md) defines timing scope.
-
-## Prepare plaintext materials separately
-
-Mixed callables evaluate Tensor packing and plaintext encoding in a preparation Program. Ciphertext operations consume its outputs through typed material references. The default resident mode reuses prepared materials while the source Tensor objects and their PyTorch version counters remain unchanged. Compatible replacement weights or ordinary in-place weight updates execute the preparation Program again and rebind materials without repeating ciphertext lowering, implementation selection, or kernel preparation. CUDA Graphs associated with the previous material pointers are released.
-
-Preparation records proven Tensor views as an owner material plus shape, strides, and an element offset. Persistent recipes retain these descriptors; a weight refresh reconstructs the views from the new owner allocation. Triton kernels share the owner pointer and compute view addresses without copying ciphertext banks. `sum_plaintext_products` is captured as one weighted-sum operation whose structure declares the ordered term axis. A batched plaintext remains one operand whose leading axis holds the terms. When the plaintexts share one layout, a Triton region evaluates the terms in a runtime loop in their original accumulation order and advances through the plaintext rows by their stride. Compile lowers and fuses every captured operation, so a BSGS baby-step accumulation written as a Python loop of `multiply_plaintext` and `add` produces a Program proportional to its term count; expressing each group with `sum_plaintext_products` keeps one operation per group and reduces pass and kernel compilation work.
-
-The workspace options `binding_time_split`, `merge_plaintext_encodings`, and `plaintext_preparation_mode` control this behavior. Their defaults are `True`, `True`, and `"resident"`. The encoding merge requires the same source leaves, packing and slice expressions, encoding parameters, and represented plaintext state. It shares one rounding result across equivalent uses. Set `merge_plaintext_encodings=False` to preserve independent encoding events. Select `plaintext_preparation_mode="per_call"` to execute preparation on every invocation and release its material bindings after execution; this mode uses prepared execution without CUDA Graph capture.
-
-`compiled.refresh_materials(*args, **kwargs)` forces preparation after changes that Tensor version counters do not expose. Inference tensors have no version counter and are refreshed conservatively. Preparation statistics report execution and rebinding time, material bytes before and after encoding merging, resident bytes, and the current binding generation. Persistent entries contain both Programs and source locators, without numerical weight or encoded-material payloads. A preparation recipe belongs to one input specialization; a changed input state prepares another specialization.
-
-Preparation supports ordered writes to newly allocated local buffers. Plaintext memoization may store real Tensor or plaintext values in ordinary dictionaries; the preparation Program refreshes those values with its material generation. Captured ciphertext/proxy values cannot escape into bound dictionaries. Recipes retaining such live memoization targets remain in-process and report their persistent-cache restriction.
+Compare encrypted results with Eager execution of `compiled.reference` and with a clear-message oracle. Results agree with Eager residue for residue, except where rotation hoisting groups the rotations of one ciphertext, which changes the rounding order of key switching. Inspect `stats()` to confirm that repeated calls hit a resident specialization and that the Graph segments have the expected choices. [Diagnose Compile failures](diagnose-compile-failures.md) lists capture, specialization, and export errors.

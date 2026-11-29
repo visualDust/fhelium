@@ -6,21 +6,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from math import prod
-import json
 from typing import cast
 
-from xdsl.dialects.builtin import (
-    IntegerAttr,
-    StringAttr,
-    UnrealizedConversionCastOp,
-)
-from xdsl.ir import Operation, SSAValue
-
-from fhelium.ir._operation_structure import (
+from fhelium.backend.fusion import FusedRegion, RegionOperation, RegionValue
+from fhelium.ir._operations import (
     ComponentBody,
     OperationStructure,
 )
-from fhelium.ir.dialects import ckks, core, fusion
 
 from ._layout import generated_structure, result_layout
 
@@ -74,7 +66,7 @@ class ValueExpr:
 
 @dataclass(frozen=True)
 class Anchor:
-    operation: Operation
+    operation: RegionOperation
     source: ValueExpr
     result: ValueExpr
     table_indices: tuple[int, ...]
@@ -112,116 +104,63 @@ class BoundGraph:
         return frozenset(found)
 
 
-_COMPONENT_AXES: dict[int, tuple[object, bool]] = {}
-
-
-def component_axis(value_type: object) -> bool:
-    """Report whether storage of ``value_type`` has a leading component axis; cached by type identity."""
-    entry = _COMPONENT_AXES.get(id(value_type))
-    if entry is not None and entry[0] is value_type:
-        return entry[1]
-    if isinstance(value_type, ckks.CiphertextType):
-        result = True
-    else:
-        state = getattr(getattr(value_type, "state", None), "data", {})
-        count = state.get("component_count", state.get("components"))
-        result = isinstance(count, IntegerAttr)
-    _COMPONENT_AXES[id(value_type)] = (value_type, result)
-    return result
-
-
-def _uncast(value: SSAValue) -> SSAValue:
-    while type(value.owner) is UnrealizedConversionCastOp:
-        op = value.owner
-        if len(op.inputs) != 1 or len(op.outputs) != 1:
-            break
-        value = op.inputs[0]
-    return value
-
-
-def material_view_owners(
-    operation: fusion.FusedOp, data_indices: tuple[int, ...]
-) -> tuple[tuple[int, int, int], ...]:
-    """Group fusion data inputs that view one prepared material owner."""
-
-    owners: dict[str, tuple[int, int]] = {}
-    views = {}
-    for number, index in enumerate(data_indices):
-        source = _uncast(operation.inputs[index]).owner
-        attribute = getattr(source, "attributes", {}).get(
-            "fhelium.material_view"
-        )
-        if isinstance(attribute, StringAttr):
-            views[number] = json.loads(attribute.data)
-        elif (
-            isinstance(source, core.MaterialRefOp) and source.symbol is not None
-        ):
-            views[number] = source.symbol.data
-    # An owner material that is itself an input joins its views' allocation.
-    named = {view["owner"] for view in views.values() if type(view) is dict}
-    result = []
-    for number, view in views.items():
-        if type(view) is str:
-            if view not in named:
-                continue
-            view = {"owner": view, "offset": 0}
-        owner, origin = owners.setdefault(
-            view["owner"], (number, view["offset"])
-        )
-        result.append((number, owner, view["offset"] - origin))
-    return tuple(result)
+def component_axis(value: RegionValue) -> bool:
+    """Report whether storage of ``value`` has a leading component axis."""
+    return value.component_axis
 
 
 @dataclass
 class ExpressionGraph:
-    """Represent a region's SSA dependencies and input layouts for code generation."""
+    """Represent a region's dependencies and input layouts for code generation."""
 
-    operation: fusion.FusedOp
-
-    @cached_property
-    def nodes(self) -> tuple[Operation, ...]:
-        return tuple(self.operation.body.block.ops)
+    region: FusedRegion
 
     @cached_property
-    def table_arguments(self) -> tuple[SSAValue, ...]:
-        arguments = set(self.operation.body.block.args)
-        used: set[SSAValue] = set()
+    def nodes(self) -> tuple[RegionOperation, ...]:
+        return self.region.operations
+
+    @cached_property
+    def table_arguments(self) -> tuple[RegionValue, ...]:
+        used: set[int] = set()
         for node in self.nodes:
             structure = generated_structure(node)
             if structure is not None:
                 used.update(
-                    node.operands[i]
+                    id(node.operands[i])
                     for i in structure.operands(
                         "parameters", "table", "key", "seed"
                     )
                 )
+        return tuple(arg for arg in self.region.inputs if id(arg) in used)
+
+    @cached_property
+    def _tables(self) -> dict[int, int]:
+        return {id(arg): i for i, arg in enumerate(self.table_arguments)}
+
+    def table_index(self, value: RegionValue) -> int:
+        return self._tables[id(value)]
+
+    @cached_property
+    def data_arguments(self) -> tuple[RegionValue, ...]:
         return tuple(
-            arg
-            for arg in self.operation.body.block.args
-            if arg in arguments & used
+            arg for arg in self.region.inputs if id(arg) not in self._tables
         )
 
     @cached_property
-    def tensor_types(self) -> tuple[object, ...]:
-        return tuple(
-            arg.type
-            for arg in self.operation.body.block.args
-            if arg not in self.table_arguments
-        )
+    def tensor_types(self) -> tuple[RegionValue, ...]:
+        return self.data_arguments
 
     @cached_property
     def input_indices(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
-        tensors = tuple(self.operation.body.block.args)
+        tensors = self.region.inputs
         return (
             tuple(
                 i
                 for i, arg in enumerate(tensors)
-                if arg not in self.table_arguments
+                if id(arg) not in self._tables
             ),
             tuple(
-                i
-                for i, arg in enumerate(tensors)
-                if arg in self.table_arguments
+                i for i, arg in enumerate(tensors) if id(arg) in self._tables
             ),
         )
 
@@ -231,7 +170,7 @@ class ExpressionGraph:
             structure = generated_structure(node)
             if structure is not None and structure.layout != "transform":
                 for index in structure.operands("parameters"):
-                    return self.table_arguments.index(node.operands[index])
+                    return self.table_index(node.operands[index])
         raise ValueError("Pointwise fusion has no RNS parameter operand")
 
     @cached_property
@@ -246,17 +185,18 @@ class ExpressionGraph:
             if structure is None:
                 continue
             seeds = structure.operands("seed")
+            facts = cast(Mapping[str, int], node.attributes)
             for index in structure.operands("key"):
                 inputs.append(
                     (
-                        self.table_arguments.index(node.operands[index]),
-                        _integer_attribute(node, "key_digit_index"),
-                        _integer_attribute(node, "key_row_start"),
-                        _integer_attribute(node, "key_p_row_start"),
-                        self.table_arguments.index(node.operands[seeds[0]])
+                        self.table_index(node.operands[index]),
+                        facts["key_digit_index"],
+                        facts["key_row_start"],
+                        facts["key_p_row_start"],
+                        self.table_index(node.operands[seeds[0]])
                         if seeds
                         else -1,
-                        _integer_attribute(node, "key_rounds") if seeds else 0,
+                        facts["key_rounds"] if seeds else 0,
                     )
                 )
         return tuple(inputs)
@@ -266,46 +206,24 @@ class ExpressionGraph:
         return sum(entry[4] >= 0 for entry in self.key_inputs)
 
     @cached_property
-    def view_owners(self) -> tuple[tuple[int, int, int], ...]:
-        """Return ``(input, owner input, relative offset)`` for preparation-proven views.
-
-        The first data input that views an owner identifies that owner; offsets are relative to that input's offset.
-        """
-        return material_view_owners(self.operation, self.input_indices[0])
-
-    def _owner_layouts(self, layouts):
-        """Use preparation-proven view owners; runtime data addresses are not evidence."""
-        result = list(layouts)
-        for number, owner, offset in self.view_owners:
-            result[number] = replace(
-                layouts[number], owner=owner, offset=offset
-            )
-        return tuple(result)
-
-    @cached_property
     def stacked_inputs(self) -> tuple[int, ...]:
         """Return the region inputs whose leading axis enumerates reduction terms."""
-        arguments: list[SSAValue] = [
-            arg
-            for arg in self.operation.body.block.args
-            if arg not in self.table_arguments
-        ]
+        arguments = [id(arg) for arg in self.data_arguments]
         stacked = []
         for node in self.nodes:
             structure = generated_structure(node)
             reduction = structure.reduction if structure is not None else None
             if reduction is None or reduction.stacked is None:
                 continue
-            value = _uncast(node.operands[reduction.stacked])
-            if value not in arguments:
+            value = node.operands[reduction.stacked]
+            if id(value) not in arguments:
                 raise ValueError(
                     "A stacked reduction operand must be a fusion region input"
                 )
-            stacked.append(arguments.index(value))
+            stacked.append(arguments.index(id(value)))
         return tuple(stacked)
 
     def bind(self, layouts: tuple[InputLayout, ...]) -> BoundGraph:
-        layouts = self._owner_layouts(layouts)
         # A stacked input binds as its first term row; iterations advance by
         # the stride of the removed leading axis.
         steps = {}
@@ -321,13 +239,11 @@ class ExpressionGraph:
                     strides=layout.strides[:axis] + layout.strides[axis + 1 :],
                 )
             layouts = tuple(rows)
-        values: dict[SSAValue, ValueExpr] = {}
+        values: dict[RegionValue, ValueExpr] = {}
         roots: dict[int, ValueExpr] = {}
         anchors: list[Anchor] = []
         input_index = 0
-        for arg in self.operation.body.block.args:
-            if arg in self.table_arguments:
-                continue
+        for arg in self.data_arguments:
             layout = layouts[input_index]
             value = ValueExpr(
                 tuple(
@@ -351,15 +267,8 @@ class ExpressionGraph:
         # Seed rows follow all key views, in key order.
         next_seed_input = input_index + len(self.key_inputs)
         key_entries = iter(self.key_inputs)
-        outputs: tuple[ValueExpr, ...] = ()
         for ordinal, operation in enumerate(self.nodes):
             node = operation
-            if isinstance(operation, fusion.YieldOp):
-                outputs = tuple(values[v] for v in node.operands)
-                continue
-            if isinstance(operation, UnrealizedConversionCastOp):
-                values[node.results[0]] = values[node.operands[0]]
-                continue
             structure = generated_structure(operation)
             if structure is None or not structure.accepted:
                 raise ValueError(
@@ -398,7 +307,7 @@ class ExpressionGraph:
                         first,
                         result,
                         tuple(
-                            self.table_arguments.index(node.operands[i])
+                            self.table_index(node.operands[i])
                             for i in structure.operands("parameters", "table")
                         ),
                     )
@@ -438,13 +347,13 @@ class ExpressionGraph:
                     )
                 next_key_input += 1
             result = structured_value(
-                structure, data, ordinal, type(operation), keys, steps
+                structure, data, ordinal, operation.name, keys, steps
             )
             values[node.results[0]] = result
             roots[result.root] = result
         return BoundGraph(
             layouts,
-            outputs,
+            tuple(values[v] for v in self.region.outputs),
             roots,
             tuple(anchors),
         )
@@ -454,7 +363,7 @@ def structured_value(
     structure: OperationStructure,
     data: Mapping[int, ValueExpr],
     root: int,
-    operation_type: type[Operation],
+    operation: str,
     keys: Mapping[int, tuple[Expr, ...]] | None = None,
     steps: Mapping[int, int] | None = None,
 ) -> ValueExpr:
@@ -464,7 +373,7 @@ def structured_value(
     """
     if not structure.accepted:
         raise ValueError(
-            f"Selected Triton expression code generation cannot implement {operation_type.name}"
+            f"Selected Triton expression code generation cannot implement {operation}"
         )
     reduction = structure.reduction
     if reduction is not None and reduction.stacked is not None:
@@ -483,7 +392,7 @@ def structured_value(
             reduction.term,
             {0: data[reduction.terms[0][0]], 1: stacked},
             root,
-            operation_type,
+            operation,
         )
         if len(reduction.terms) == 1:
             return initial
@@ -501,7 +410,7 @@ def structured_value(
                 components=tuple(advance(e) for e in stacked.components),
             ),
         }
-        term = structured_value(reduction.term, selected, root, operation_type)
+        term = structured_value(reduction.term, selected, root, operation)
         return replace(
             initial,
             components=tuple(
@@ -525,7 +434,7 @@ def structured_value(
                 reduction.term,
                 {k: data[i] for k, i in enumerate(reduction.terms[0])},
                 root,
-                operation_type,
+                operation,
             )
             selected = {
                 k: replace(
@@ -540,9 +449,7 @@ def structured_value(
                 )
                 for k, column in enumerate(columns)
             }
-            term = structured_value(
-                reduction.term, selected, root, operation_type
-            )
+            term = structured_value(reduction.term, selected, root, operation)
             return replace(
                 initial,
                 components=tuple(
@@ -937,7 +844,3 @@ class Emitter:
                 "    " + line for line in (*child.lines, f"{result} = {value}")
             )
         return result
-
-
-def _integer_attribute(operation: Operation, name: str) -> int:
-    return int(cast(IntegerAttr, operation.attributes[name]).value.data)

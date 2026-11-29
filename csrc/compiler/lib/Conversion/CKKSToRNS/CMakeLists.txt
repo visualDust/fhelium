@@ -1,0 +1,16 @@
+add_mlir_conversion_library(
+  FHEliumCKKSToRNS
+  CKKSToRNS.cpp
+  DEPENDS
+  FHEliumCKKSIncGen
+  FHEliumNTTIncGen
+  FHEliumRNSIncGen
+  FHEliumConversionPassIncGen
+  LINK_LIBS
+  PUBLIC
+  FHEliumCKKSDialect
+  FHEliumRNSDialect
+  FHEliumNTTDialect
+  MLIRFuncDialect
+  MLIRIR
+  MLIRPass)

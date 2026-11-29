@@ -62,7 +62,8 @@ def test_inventory_retains_object_identity_and_role_views():
     assert len(inventory) == 0 and inventory.rotation_keys == ()
     assert selected[1] is rotation
     with pytest.raises(
-        TypeError, match='rotation, relinearization, conjugation and encapsulation'
+        TypeError,
+        match='rotation, relinearization, conjugation and encapsulation',
     ):
         inventory.add(key(KeySwitchKey))
 
@@ -169,7 +170,9 @@ def test_selected_keys_serve_interval_basis_in_default_chain(source_depth):
     from fhelium.eager import Engine
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    engine = Engine(CkksConfig.parse(Preset.slots16384_scale40_depth16), rng_seed=17)
+    engine = Engine(
+        CkksConfig.parse(Preset.slots16384_scale40_depth16), rng_seed=17
+    )
     depth = 3
     assert engine.config.q_bases[depth] == tuple(range(4, 23))
     secret = engine.create_secret_key(device=device)

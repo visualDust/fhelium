@@ -1,0 +1,16 @@
+add_mlir_dialect_library(
+  FHEliumRNSTransforms
+  FuseRns.cpp
+  DEPENDS
+  FHEliumCKKSIncGen
+  FHEliumNTTIncGen
+  FHEliumRNSIncGen
+  FHEliumRNSPassIncGen
+  LINK_LIBS
+  PUBLIC
+  FHEliumRNSDialect
+  FHEliumNTTDialect
+  FHEliumCKKSDialect
+  MLIRFuncDialect
+  MLIRIR
+  MLIRPass)

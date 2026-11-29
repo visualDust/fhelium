@@ -1,0 +1,2 @@
+add_subdirectory(LogicalToCKKS)
+add_subdirectory(CKKSToRNS)

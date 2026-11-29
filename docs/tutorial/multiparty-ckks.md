@@ -1,6 +1,6 @@
 # Multiparty CKKS
 
-**Example source:** [`examples/26_experimental_multiparty.py`](https://github.com/VisualDust/fhelium/blob/main/examples/26_experimental_multiparty.py)
+**Example source:** [`examples/24_experimental_multiparty.py`](https://github.com/VisualDust/fhelium/blob/main/examples/24_experimental_multiparty.py)
 
 This example holds two in-process party records representing two cryptographic parties, constructs collective public and evaluation keys, runs CKKS evaluation, and executes secret-dependent output operations. The tutorial follows its application-owned protocol state in execution order.
 
@@ -29,7 +29,7 @@ Here, `N` is the ring dimension and `D` is the stable hybrid key-digit count. Th
 Run the example from the repository root:
 
 ```bash
-python examples/26_experimental_multiparty.py --preset slots8192-scale40-depth7
+python examples/24_experimental_multiparty.py --preset slots8192-scale40-depth7
 ```
 
 ## Follow the application-owned states
@@ -240,12 +240,12 @@ The fixed ternary ephemerals and opposite component errors are correctness fixtu
 The example reports maximum and root-mean-square (RMS) error for the collective transform and the public-key-switched `message**2` result, then moves its application label to `CLOSED`. Closing rejects later requests in the application workflow; it does not erase key tensors, and best-effort Python deletion does not guarantee device-memory zeroization.
 
 ::: details Source
-<<< @/../examples/26_experimental_multiparty.py
+<<< @/../examples/24_experimental_multiparty.py
 :::
 
 ## Continue with the complete operational guide
 
 - [Use multiparty CKKS](../how-to/use-multiparty-ckks.md) covers epoch descriptors, message envelopes, cache-before-send, duplicate detection, retry and abort, freshness lifetimes, and mapping this local tuple to independent processes.
 - [Multiparty CKKS API](../api/fhelium/experimental/mpc.md) provides signatures and value requirements.
-- [Key material lifecycle](key-materials.md) explains core key state and storage after aggregation.
+- [Evaluation keys](key-materials.md) shows how keys enter `engine.keys` and are selected after aggregation.
 - [Evaluator operation transitions](../concepts/ckks/evaluator-operation-transitions.md) explains coefficient/NTT and standard/Montgomery evaluator states.

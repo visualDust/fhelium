@@ -1,0 +1,9 @@
+add_mlir_dialect_library(
+  FHEliumMemoryDialect
+  MemoryDialect.cpp
+  DEPENDS
+  FHEliumMemoryIncGen
+  LINK_LIBS
+  PUBLIC
+  MLIRIR
+  MLIRSideEffectInterfaces)

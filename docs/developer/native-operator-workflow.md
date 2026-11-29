@@ -97,7 +97,7 @@ python -m pip install \
   --editable . --verbose --no-build-isolation --no-cache-dir
 ```
 
-Set `CMAKE_ARGS=-DFHELIUM_NATIVE_BACKENDS=CPU` or `CPU+CUDA` in the current shell before either command when backend coverage matters. Set `CMAKE_BUILD_PARALLEL_LEVEL` to control build parallelism. Contributors who install `just` may use the corresponding optional shortcuts:
+Set `CMAKE_ARGS=-DFHELIUM_NATIVE_BACKENDS=CPU` or `CPU+CUDA` in the current shell before either command when backend coverage matters. Set `CMAKE_BUILD_PARALLEL_LEVEL` to control build parallelism; [Environment variables](../api/environment-variables.md#build) lists the build variables and options. Contributors who install `just` may use the corresponding optional shortcuts:
 
 ```bash
 just NATIVE_BACKENDS=CPU build-uv

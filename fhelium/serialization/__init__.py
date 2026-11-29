@@ -1,6 +1,4 @@
-"""Typed value files and Program files with optional Tensor bindings."""
-
-from .compilation import inspect_compilation, load_compilation, save_compilation
+"""Files of CKKS values, keys and Tensors, and the envelope encoding that stores their metadata and tensors."""
 
 from fhelium.serialization.safetensors import (
     FILE_FORMAT,
@@ -24,9 +22,6 @@ __all__ = [
     "VALUE_SCHEMA_VERSION",
     "ValueEnvelope",
     "ValueFileMetadata",
-    "inspect_compilation",
-    "load_compilation",
-    "save_compilation",
     "inspect_value",
     "load_value",
     "save_value",

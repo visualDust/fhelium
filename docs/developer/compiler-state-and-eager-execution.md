@@ -1,6 +1,6 @@
 # Values, operation semantics, and Eager dispatch
 
-Eager evaluates individual CKKS operations over public values. An `Engine` owns a CKKS configuration and lazily prepared device services; its methods calculate result metadata and dispatch Tensor payloads without constructing a Program. This page traces the value-state and direct-call mechanism. The [architecture overview](engine-native-stack.md) places it alongside manual and callable Compile execution.
+Eager evaluates individual CKKS operations over public values. An `Engine` owns a CKKS configuration and lazily prepared device services; its methods calculate result metadata and dispatch Tensor payloads without constructing an IR. This page traces the value-state and direct-call mechanism. The [architecture overview](engine-native-stack.md) places it alongside compiled execution.
 
 ## What gives a Tensor its CKKS meaning?
 
@@ -45,16 +45,16 @@ An in-place Engine method computes the new state, performs arithmetic, then upda
 
 Factories follow PyTorch defaults unless a device is supplied. An Engine has no default-device ownership. Operations on materialized values follow operand placement and select the corresponding lazy device services. Public conversion methods with a device argument may perform their documented transfer; ordinary arithmetic requires compatible operand placement.
 
-`eager/_key_inventory.py` retains supplied evaluation keys and resolves the requested key kind or rotation step. Cross-device key replication is opt-in. A direct dispatch cache retains prepared implementation and handle objects.
+`Engine._evaluation_key` (`eager/_engine.py`) selects a key of the requested role, rotation step, Q rows and device from `engine.keys`, caches the selection per set version, and otherwise replicates (opt-in) or generates one and adds it to the set; each key is validated once when it enters use. `eager/_operators.py` implements Ciphertext operators: the pending state, the materialization of pending values and scale alignment. A direct dispatch cache retains prepared implementation and handle objects.
 
 ## How does capture reuse these semantics?
 
-`compile/frontend/_eager_capture.py` substitutes symbolic adapters for supported Engine calls. `compile/frontend/_eager_values.py` constructs typed SSA values from the same metadata transitions while preserving each input's independent state. Numerical kernels are not run for those symbolic CKKS calls. The result is a Compilation that can be inspected or transformed manually, or prepared through a compiled callable.
+While `fhelium.compile.mlir.capture` runs a function, the Engine's capture hook routes its value operations on the capturing thread to handlers in `compile/mlir/_capture.py`, which append `fhelium_ckks` operations instead of running kernels. Each operation's result type is inferred natively from the operand types with the same state equations as `ir/ckks_state.py`, so a traced value reports the depth, scale, and representation that Eager would assign. An Engine operation without a handler runs its Eager definition on the traced values and is captured through the operations it calls.
 
-This shared mathematical code keeps immediate execution and capture aligned. Graph scheduling remains a Compile responsibility: Eager executes the rescale, relinearization, and representation transitions requested by the caller. See [IR and capture](compiler-stack-internals.md) for capture scope and [Compilation and passes](compilation-and-passes.md) for graph transformations.
+This shared mathematical model keeps immediate execution and capture aligned. Graph scheduling remains a Compile responsibility: Eager executes the rescale, relinearization, and representation transitions requested by the caller. See [Dialects, capture, and passes](ir-capture-and-passes.md) for capture scope and pass pipelines.
 
 ## Extending a public operation
 
-Define the input/output equations and storage behavior in the public method and dialect operation. Reuse an existing metadata transition when the mathematics matches, or add the corresponding operation-specific rule in `ir/ckks_state.py`. Connect Tensor execution through the owning Backend family. For capture support, implement the symbolic adaptation of the same public arguments and result state; do not run the Eager kernel to infer those results.
+Define the input/output equations and storage behavior in the public method and in the dialect operation with its type inference. Reuse an existing metadata transition when the mathematics matches, or add the corresponding operation-specific rule in `ir/ckks_state.py` and the native inference. Connect Tensor execution through the owning Backend family. For capture support, add a handler that records the operation from the same public arguments; capture does not run the Eager kernel to infer results.
 
 Check the public result state and numerical payload together, including functional versus in-place behavior.

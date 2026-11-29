@@ -27,7 +27,9 @@ def _small_engine() -> Engine:
 
 def _message(engine: Engine) -> torch.Tensor:
     generator = torch.Generator().manual_seed(0)
-    real, imag = torch.rand(2, engine.num_slots, generator=generator, dtype=torch.float64)
+    real, imag = torch.rand(
+        2, engine.num_slots, generator=generator, dtype=torch.float64
+    )
     return ((2 * real - 1) + 1j * (2 * imag - 1)) / 16
 
 
@@ -38,7 +40,9 @@ def test_encapsulated_bootstrap_refreshes_message() -> None:
     plan = bootstrap.plan(engine, intermediate_weight=16)
     keys = bootstrap.create_evaluation_keys(engine, plan, secret_key)
     values = _message(engine)
-    ciphertext = engine.encrypt_message(values, public_key, depth=plan.source_depth)
+    ciphertext = engine.encrypt_message(
+        values, public_key, depth=plan.source_depth
+    )
 
     refreshed = bootstrap.bootstrap(engine, ciphertext, plan, keys=keys)
     prepared = bootstrap.prepare(engine, plan, ciphertext, keys=keys)
@@ -69,8 +73,10 @@ class _SeedAndDoubleAngle:
     def __init__(self) -> None:
         bound, steps = self.input_bound, 2**self.iterations
         self.seed = polynomial.chebyshev_fit(
-            lambda x: math.pi ** (-1 / steps)
-            * np.cos(math.pi * bound * x / steps - math.pi / (2 * steps)),
+            lambda x: (
+                math.pi ** (-1 / steps)
+                * np.cos(math.pi * bound * x / steps - math.pi / (2 * steps))
+            ),
             38,
         )
         self.seed_plan = polynomial.BlockedChebyshevPlan(baby_step=8)
@@ -93,7 +99,10 @@ class _SeedAndDoubleAngle:
 
     def evaluate(self, arithmetic, ciphertext, *, relinearization_key):
         z = self.seed_plan.evaluate(
-            arithmetic, ciphertext, self.seed, relinearization_key=relinearization_key
+            arithmetic,
+            ciphertext,
+            self.seed,
+            relinearization_key=relinearization_key,
         )
         for constant in self._constants():
             z = arithmetic.multiply_relinearize_rescale(
@@ -109,16 +118,26 @@ def test_custom_eval_mod_replaces_builtin_component() -> None:
     public_key = engine.create_public_key(secret_key)
     eval_mod = _SeedAndDoubleAngle()
     grid = np.linspace(-1, 1, 4097)
-    assert np.abs(eval_mod.reference(grid) - np.sin(math.pi * 33 * grid) / math.pi).max() < 1e-6
+    assert (
+        np.abs(
+            eval_mod.reference(grid) - np.sin(math.pi * 33 * grid) / math.pi
+        ).max()
+        < 1e-6
+    )
     plan = bootstrap.plan(engine, intermediate_weight=16, eval_mod=eval_mod)
     keys = bootstrap.create_evaluation_keys(engine, plan, secret_key)
     values = _message(engine)
-    ciphertext = engine.encrypt_message(values, public_key, depth=plan.source_depth)
+    ciphertext = engine.encrypt_message(
+        values, public_key, depth=plan.source_depth
+    )
 
     refreshed = bootstrap.bootstrap(engine, ciphertext, plan, keys=keys)
 
     eval_mod_stage = next(s for s in plan.stages() if s.name == "eval_mod")
-    assert eval_mod_stage.output_depth - eval_mod_stage.input_depth == eval_mod.required_depths
+    assert (
+        eval_mod_stage.output_depth - eval_mod_stage.input_depth
+        == eval_mod.required_depths
+    )
     assert refreshed.depth == plan.output_depth
     error = (engine.decrypt_message(refreshed, secret_key) - values).abs().max()
     assert error < 2e-4

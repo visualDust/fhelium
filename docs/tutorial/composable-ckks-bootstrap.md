@@ -26,10 +26,9 @@ import fhelium as fh
 from fhelium import bootstrap
 from fhelium.eager import Engine
 
-torch.set_default_device("cuda:0")
 config = fh.CkksConfig.parse(fh.Preset.slots32768_scale40_depth29_boot13)
 engine = Engine(config, allow_automatic_key_generation=False)
-secret_key = engine.create_secret_key()
+secret_key = engine.create_secret_key(device="cuda:0")
 public_key = engine.create_public_key(secret_key)
 
 plan = bootstrap.plan(engine, intermediate_weight=48)
@@ -78,7 +77,7 @@ The default rotation-key strategy is `all_required`. The available strategies ar
 
 ```python
 generator = torch.Generator(device="cpu").manual_seed(0)
-real, imag = torch.rand(2, engine.num_slots, generator=generator, dtype=torch.float64, device="cpu")
+real, imag = torch.rand(2, engine.num_slots, generator=generator, dtype=torch.float64).to("cuda:0")
 values = (2 * real - 1) + 1j * (2 * imag - 1)
 ciphertext = engine.encrypt_message(values, public_key, depth=plan.source_depth)
 

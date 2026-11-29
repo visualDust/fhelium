@@ -1,6 +1,6 @@
 """Register and resolve operation implementations contributed by Backend components.
 
-Implementation classes declare the operations they support and a stable name. The registry stores supplied implementation objects, rejects duplicate identities, and resolves operation-class and name selections.
+Implementation classes declare the operation names they support and a stable implementation name. The registry stores supplied implementation objects, rejects duplicate identities, and resolves an operation name with an optional implementation selection.
 """
 
 from __future__ import annotations
@@ -8,46 +8,28 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Protocol, TypeAlias, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, runtime_checkable
 
 import torch
-from xdsl.dialects.builtin import ArrayAttr, FloatAttr, IntegerAttr, StringAttr
-from xdsl.ir import Operation
 
-from fhelium.ir import (
-    DEFAULT_OPERATION_SPECS,
-    EXECUTION_IMPLEMENTATION_ATTRIBUTE,
-    OperationEffect,
-    OperationSpecRegistry,
-)
-from fhelium.ir.dialects import core
+from fhelium.ir._operations import OPERATIONS, OperationEffect, OperationInfo
 
 from .resources import BoundResource, ResourceRequirement
+
+if TYPE_CHECKING:
+    from .fusion import FusedRegion
+    from .lowering import ExecBuilder
 
 
 InvocationAttributes: TypeAlias = Mapping[str, Any]
 """Invocation attribute values keyed by name; each operation definition determines the value types."""
 
 
-def _attribute_value(attribute: object) -> object:
-    """Convert one builtin IR attribute while linking an invocation."""
-
-    if isinstance(attribute, StringAttr):
-        return attribute.data
-    if isinstance(attribute, IntegerAttr):
-        return attribute.value.data
-    if isinstance(attribute, FloatAttr):
-        return attribute.value.data
-    if isinstance(attribute, ArrayAttr):
-        return tuple(_attribute_value(item) for item in attribute)
-    return attribute
-
-
 @dataclass(frozen=True)
 class OperationInvocation:
-    """Describe an operation class, operand/result counts, attributes, and represented value metadata."""
+    """Describe one operation call: its name, operand/result counts, attributes and represented value metadata."""
 
-    operation_type: type[Operation]
+    operation: str
     operand_count: int
     result_count: int
     attributes: InvocationAttributes = field(default_factory=dict)
@@ -55,20 +37,22 @@ class OperationInvocation:
     operand_bases: tuple[str | None, ...] = ()
     operand_components: tuple[int | None, ...] = ()
     result_prime_ids: tuple[tuple[int, ...] | None, ...] = ()
+    in_place: bool = False
 
     @classmethod
     def _from_eager(
         cls,
-        operation_type: type[Operation],
+        operation: str,
         operand_count: int,
         result_count: int,
         attributes: InvocationAttributes,
         operand_bases: tuple[str | None, ...] = (),
+        in_place: bool = False,
     ) -> OperationInvocation:
         """Construct a descriptor from Engine-owned typed call metadata."""
 
         invocation = object.__new__(cls)
-        object.__setattr__(invocation, "operation_type", operation_type)
+        object.__setattr__(invocation, "operation", operation)
         object.__setattr__(invocation, "operand_count", operand_count)
         object.__setattr__(invocation, "result_count", result_count)
         object.__setattr__(invocation, "attributes", attributes)
@@ -80,13 +64,12 @@ class OperationInvocation:
         )
         object.__setattr__(invocation, "operand_components", ())
         object.__setattr__(invocation, "result_prime_ids", ())
+        object.__setattr__(invocation, "in_place", in_place)
         return invocation
 
     def __post_init__(self) -> None:
-        if not isinstance(self.operation_type, type) or not issubclass(
-            self.operation_type, Operation
-        ):
-            raise TypeError("Backend invocation requires an Operation class")
+        if not isinstance(self.operation, str) or not self.operation:
+            raise TypeError("Backend invocation requires an operation name")
         if type(self.operand_count) is not int or self.operand_count < 0:
             raise ValueError(
                 "Backend invocation operand_count must be nonnegative"
@@ -129,76 +112,11 @@ class OperationInvocation:
             )
 
 
-_PRIME_IDS: dict[tuple[int, ...], tuple[int, ...]] = {}
-
-
-def _prime_ids(values: object | None) -> tuple[int, ...] | None:
-    # One shared tuple per prime set lets artifact pickling memoize it.
-    if values is None:
-        return None
-    key = tuple(int(value) for value in values)  # type: ignore[union-attr]
-    return _PRIME_IDS.setdefault(key, key)
-
-
-def operation_invocation(operation: Operation) -> OperationInvocation:
-    """Convert one linked IR operation to its runtime invocation descriptor."""
-
-    def optional_field(value_type: object, name: str) -> object | None:
-        state = getattr(value_type, "state", None)
-        data = getattr(state, "data", None)
-        if not isinstance(data, Mapping) or name not in data:
-            return None
-        value = _attribute_value(data[name])
-        return None if value == "unknown" else value
-
-    value_operands = tuple(
-        operand
-        for operand in operation.operands
-        if not isinstance(operand.owner, core.ResourceRefOp)
-    )
-    prime_ids: list[tuple[int, ...] | None] = []
-    bases: list[str | None] = []
-    components: list[int | None] = []
-    for operand in value_operands:
-        value_type = operand.type
-        prime_ids.append(_prime_ids(optional_field(value_type, "prime_ids")))
-        represented_basis = optional_field(value_type, "basis")
-        bases.append(
-            None if represented_basis is None else str(represented_basis)
-        )
-        represented_components = optional_field(value_type, "components")
-        if represented_components is None:
-            represented_components = optional_field(
-                value_type, "component_count"
-            )
-        components.append(
-            None
-            if represented_components is None
-            else int(represented_components)  # type: ignore[arg-type]
-        )
-    result_prime_ids = []
-    for result in operation.results:
-        result_prime_ids.append(
-            _prime_ids(optional_field(result.type, "prime_ids"))
-        )
-    return OperationInvocation(
-        operation_type=type(operation),
-        operand_count=len(value_operands),
-        result_count=len(operation.results),
-        attributes={
-            name: _attribute_value(attribute)
-            for name, attribute in operation.attributes.items()
-        },
-        operand_prime_ids=tuple(prime_ids),
-        operand_bases=tuple(bases),
-        operand_components=tuple(components),
-        result_prime_ids=tuple(result_prime_ids),
-    )
-
-
 @runtime_checkable
 class OperationImplementation(Protocol):
-    """Execute one or more registered operations on Tensor payloads.
+    """Lower one or more registered operations to an exec schedule.
+
+    ``lower`` runs once per operation and operand layout. It receives the Tensor operands as placeholders with static layouts and expresses the operation with PyTorch and native operator calls on them; ``builder`` records those calls and supplies kernel launches, Python calls and mutable resource state. Placeholder data is unavailable while lowering, so each decision depends only on the invocation, the layouts and the bound resources. With ``invocation.in_place``, the first operand is the result's storage.
 
     An implementation may define ``requires_request = True``. Such an implementation is selected only when an operation names it or a fusion region requests it; default resolution of an unannotated operation skips it.
     """
@@ -207,7 +125,7 @@ class OperationImplementation(Protocol):
     def name(self) -> str: ...
 
     @property
-    def operation_types(self) -> tuple[type[Operation], ...]: ...
+    def operations(self) -> tuple[str, ...]: ...
 
     @property
     def supports_in_place(self) -> bool: ...
@@ -216,107 +134,42 @@ class OperationImplementation(Protocol):
         self, invocation: OperationInvocation
     ) -> tuple[ResourceRequirement, ...]: ...
 
-    def execute(
+    def lower(
         self,
         invocation: OperationInvocation,
         inputs: tuple[torch.Tensor, ...],
         resources: tuple[BoundResource, ...],
+        builder: ExecBuilder,
         /,
-        *,
-        in_place: bool,
     ) -> tuple[torch.Tensor, ...]: ...
 
 
 RegionCallable = Callable[[tuple[torch.Tensor, ...]], tuple[torch.Tensor, ...]]
 
 
-class FusionMatcher(Protocol):
-    """Maintain candidate facts while a scheduler reads an unchanged SSA graph."""
-
-    def probe(self, operation: Operation) -> int | None:
-        """Match an extension without committing it to the current region."""
-        ...
-
-    def append(self, operation: Operation) -> None:
-        """Commit a selected extension, even if this implementation rejects it."""
-        ...
-
-    def reset(self) -> None:
-        """Discard region facts before considering a new region."""
-        ...
-
-
 class FusionImplementation(OperationImplementation, Protocol):
-    """Describe region support supplied by one joint-execution implementation.
+    """Implement ``fhelium_rns.fused`` regions with generated code.
 
-    Implementations may provide ``new_fusion_matcher() -> FusionMatcher`` to
-    analyze successive candidates incrementally during one scheduling window.
-    Other implementations use ``match_fusion`` for each complete candidate.
+    ``match_fusion`` inspects a complete region description; ``prepare_region`` returns the implementation that lowers the ``fhelium_rns.fused`` call of that region. ``device_types`` names the Torch device types of the region Tensors that its generated code reads.
     """
 
-    def match_fusion(self, operations: Sequence[Operation]) -> int | None:
-        """Return a computational-op count for an eligible fusion candidate.
+    @property
+    def device_types(self) -> tuple[str, ...]: ...
 
-        Zero denotes plumbing; None denotes an unsupported or ineligible
-        candidate. Unknown facts may remain unresolved until execution binding.
-        The count records computational operations.
+    def match_fusion(self, region: FusedRegion) -> int | None:
+        """Return the region's computational-operation count, or None when the region is unsupported.
+
+        Zero denotes a region of data movement only.
         """
         ...
 
-
-@runtime_checkable
-class PreparingOperationImplementation(OperationImplementation, Protocol):
-    """Prepare one represented operation for direct Tensor execution.
-
-    Code-generating implementations consume the operation and its regions once
-    during Backend resolution. The returned implementation executes the complete
-    operation without interpreting its nested operations at runtime.
-    """
-
-    def prepare_operation(
-        self, operation: Operation
+    def prepare_region(
+        self, region: FusedRegion
     ) -> OperationImplementation: ...
 
 
-@runtime_checkable
-class RegionOperationImplementation(OperationImplementation, Protocol):
-    """Execute an operation whose regions contain callable Tensor programs."""
-
-    def execute_regions(
-        self,
-        invocation: OperationInvocation,
-        inputs: tuple[torch.Tensor, ...],
-        resources: tuple[BoundResource, ...],
-        regions: tuple[RegionCallable, ...],
-        /,
-        *,
-        in_place: bool,
-    ) -> tuple[torch.Tensor, ...]: ...
-
-
-def requested_implementation(
-    operation: Operation,
-    caller_selection: str | None = None,
-) -> str | None:
-    """Return the implementation recorded in IR or selected by the caller.
-
-    An assignment written by a Compile pass is a hard constraint. A caller may
-    select an unassigned operation, but it may not contradict the Program.
-    """
-
-    attribute = operation.attributes.get(EXECUTION_IMPLEMENTATION_ATTRIBUTE)
-    recorded = attribute.data if isinstance(attribute, StringAttr) else None
-    if recorded is not None and caller_selection not in {None, recorded}:
-        raise ValueError(
-            f"Operation {operation.name!r} records implementation "
-            f"{recorded!r}, which conflicts with caller selection "
-            f"{caller_selection!r}"
-        )
-    return recorded if recorded is not None else caller_selection
-
-
 class ImplementationRegistry[ImplementationT: OperationImplementation]:
-    """Store implementations by supported operation class and stable name.
+    """Store implementations by supported operation name and stable implementation name.
 
     Backend assembly supplies the implementation objects and their declarations. Resolution selects among those registered candidates.
     """
@@ -331,54 +184,50 @@ class ImplementationRegistry[ImplementationT: OperationImplementation]:
             raise ValueError(
                 "Implementation registry category must be non-empty"
             )
-        entries: dict[tuple[type[Operation], str], ImplementationT] = {}
-        available: dict[type[Operation], list[str]] = {}
-        operation_types: list[type[Operation]] = []
-        seen_operation_types: set[type[Operation]] = set()
+        entries: dict[tuple[str, str], ImplementationT] = {}
+        available: dict[str, list[str]] = {}
+        operations: list[str] = []
+        seen_operations: set[str] = set()
         for implementation in implementations:
             name = implementation.name
-            supported = implementation.operation_types
+            supported = implementation.operations
             if not isinstance(name, str) or not name:
                 raise ValueError(
                     f"{category} implementation name must be non-empty"
                 )
             if not isinstance(supported, tuple) or not supported:
                 raise ValueError(
-                    f"{category} implementation must declare operation types"
+                    f"{category} implementation must declare operation names"
                 )
-            if any(
-                not isinstance(operation_type, type)
-                or not issubclass(operation_type, Operation)
-                for operation_type in supported
-            ):
+            if any(not isinstance(operation, str) for operation in supported):
                 raise TypeError(
-                    f"{category} operation types must be Operation classes"
+                    f"{category} operations must be operation names"
                 )
-            for operation_type in supported:
-                identity = (operation_type, name)
+            for operation in supported:
+                identity = (operation, name)
                 if identity in entries:
                     raise ValueError(
                         f"{category} implementation is registered twice: "
-                        f"{operation_type.name}/{name}"
+                        f"{operation}/{name}"
                     )
                 entries[identity] = implementation
-                available.setdefault(operation_type, []).append(name)
-                if operation_type not in seen_operation_types:
-                    seen_operation_types.add(operation_type)
-                    operation_types.append(operation_type)
+                available.setdefault(operation, []).append(name)
+                if operation not in seen_operations:
+                    seen_operations.add(operation)
+                    operations.append(operation)
         self._category = category
         self._implementations = tuple(implementations)
         self._entries = MappingProxyType(entries)
         self._available = MappingProxyType(
             {identity: tuple(names) for identity, names in available.items()}
         )
-        self._operation_types = tuple(operation_types)
+        self._operations = tuple(operations)
 
     @property
-    def operation_types(self) -> tuple[type[Operation], ...]:
+    def operations(self) -> tuple[str, ...]:
         """Return operation classes in first declaration order."""
 
-        return self._operation_types
+        return self._operations
 
     @property
     def implementations(self) -> tuple[ImplementationT, ...]:
@@ -386,26 +235,26 @@ class ImplementationRegistry[ImplementationT: OperationImplementation]:
 
         return self._implementations
 
-    def available(self, operation_type: type[Operation]) -> tuple[str, ...]:
+    def available(self, operation: str) -> tuple[str, ...]:
         """Return implementation names in declaration order."""
 
-        return self._available.get(operation_type, ())
+        return self._available.get(operation, ())
 
     def supports(
         self,
-        operation_type: type[Operation],
+        operation: str,
         *,
         name: str | None = None,
     ) -> bool:
         """Return whether at least one matching implementation is registered."""
 
         if name is None:
-            return bool(self.available(operation_type))
-        return (operation_type, name) in self._entries
+            return bool(self.available(operation))
+        return (operation, name) in self._entries
 
     def resolve(
         self,
-        operation_type: type[Operation],
+        operation: str,
         *,
         requested: str | None,
     ) -> ImplementationT:
@@ -414,60 +263,70 @@ class ImplementationRegistry[ImplementationT: OperationImplementation]:
         An unrequested operation resolves to its only implementation that does not set ``requires_request``. An implementation with ``requires_request = True`` is selected only when the operation names it or a fusion region requests it.
         """
 
-        choices = self.available(operation_type)
+        choices = self.available(operation)
         selected = requested
         if selected is None:
             choices = tuple(
                 name
                 for name in choices
                 if not getattr(
-                    self._entries[(operation_type, name)],
+                    self._entries[(operation, name)],
                     "requires_request",
                     False,
                 )
             )
             if len(choices) != 1:
                 raise ValueError(
-                    f"{self._category} operation {operation_type.name!r} has "
+                    f"{self._category} operation {operation!r} has "
                     f"{len(choices)} available implementations; "
                     f"selection is required: {choices}"
                 )
             selected = choices[0]
         try:
-            return self._entries[(operation_type, selected)]
+            return self._entries[(operation, selected)]
         except KeyError:
             raise KeyError(
-                f"{self._category} operation {operation_type.name!r} has no "
+                f"{self._category} operation {operation!r} has no "
                 f"implementation {selected!r}; available={choices}"
             ) from None
 
 
 class OperationImplementationRegistry:
-    """Resolve implementations by operation class and identity."""
+    """Resolve implementations by operation name and implementation name.
+
+    ``catalog`` maps every operation name an implementation declares to its :class:`OperationInfo`; it defaults to the first-party operations, and an extension that adds operations supplies a catalog that includes them.
+    """
 
     def __init__(
         self,
         implementations: Sequence[OperationImplementation] = (),
         *,
-        operation_specs: OperationSpecRegistry = DEFAULT_OPERATION_SPECS,
+        catalog: Mapping[str, OperationInfo] = OPERATIONS,
     ) -> None:
-        if not isinstance(operation_specs, OperationSpecRegistry):
-            raise TypeError("operation_specs must be OperationSpecRegistry")
         for implementation in implementations:
             if not isinstance(implementation, OperationImplementation):
                 raise TypeError(
                     "Operation implementation does not satisfy its protocol"
                 )
-            for operation_type in implementation.operation_types:
-                operation_specs.require(operation_type.name)
+            for operation in implementation.operations:
+                if operation not in catalog:
+                    raise KeyError(
+                        f"Implementation {implementation.name!r} declares operation {operation!r}, which the catalog does not define"
+                    )
         self._implementations = ImplementationRegistry(
             tuple(implementations), category="Operation"
         )
-        self._operation_specs = operation_specs
+        self._catalog = catalog
 
     @property
-    def operation_types(self) -> tuple[type[Operation], ...]:
-        return self._implementations.operation_types
+    def operations(self) -> tuple[str, ...]:
+        """Return operation names in first declaration order."""
+
+        return self._implementations.operations
+
+    @property
+    def catalog(self) -> Mapping[str, OperationInfo]:
+        return self._catalog
 
     @property
     def implementations(self) -> tuple[OperationImplementation, ...]:
@@ -478,49 +337,35 @@ class OperationImplementationRegistry:
     def with_implementations(
         self,
         implementations: Sequence[OperationImplementation],
+        *,
+        catalog: Mapping[str, OperationInfo] | None = None,
     ) -> OperationImplementationRegistry:
-        """Return this registry extended by caller-supplied contributions."""
+        """Return this registry extended by caller-supplied contributions and, optionally, operations."""
 
         return OperationImplementationRegistry(
             (*self.implementations, *implementations),
-            operation_specs=self._operation_specs,
+            catalog=self._catalog
+            if catalog is None
+            else {**self._catalog, **catalog},
         )
 
-    def available(self, operation_type: type[Operation]) -> tuple[str, ...]:
-        return self._implementations.available(operation_type)
+    def available(self, operation: str) -> tuple[str, ...]:
+        return self._implementations.available(operation)
 
     def supports(
-        self,
-        operation: Operation,
-        *,
-        implementation: str | None = None,
+        self, operation: str, *, implementation: str | None = None
     ) -> bool:
-        return self._implementations.supports(
-            type(operation), name=implementation
-        )
+        return self._implementations.supports(operation, name=implementation)
 
     def resolve(
         self,
-        operation: Operation,
-        *,
-        requested: str | None,
-        in_place: bool = False,
-    ) -> OperationImplementation:
-        return self.resolve_type(
-            type(operation),
-            requested=requested,
-            in_place=in_place,
-        )
-
-    def resolve_type(
-        self,
-        operation_type: type[Operation],
+        operation: str,
         *,
         requested: str | None,
         in_place: bool = False,
     ) -> OperationImplementation:
         implementation = self._implementations.resolve(
-            operation_type, requested=requested
+            operation, requested=requested
         )
         if in_place and not implementation.supports_in_place:
             raise ValueError(
@@ -529,22 +374,17 @@ class OperationImplementationRegistry:
             )
         return implementation
 
-    def effect(self, operation_type: type[Operation]) -> OperationEffect:
-        """Return the registered effect of one operation class."""
+    def effect(self, operation: str) -> OperationEffect:
+        """Return the catalog effect of operation ``operation``."""
 
-        return self._operation_specs.require(operation_type.name).effect
+        return self._catalog[operation].effect
 
 
 __all__ = [
     "FusionImplementation",
-    "FusionMatcher",
     "ImplementationRegistry",
     "OperationImplementation",
     "OperationImplementationRegistry",
     "OperationInvocation",
-    "PreparingOperationImplementation",
     "RegionCallable",
-    "RegionOperationImplementation",
-    "operation_invocation",
-    "requested_implementation",
 ]

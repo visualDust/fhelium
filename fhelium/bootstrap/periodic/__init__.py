@@ -14,6 +14,9 @@ A reduction object, built-in or custom, provides:
   axes and the scale of ``arithmetic.target_scales`` at that depth.
 """
 
-from fhelium.bootstrap.periodic._cosine import CosineDoubleAngle, CosineExpansion
+from fhelium.bootstrap.periodic._cosine import (
+    CosineDoubleAngle,
+    CosineExpansion,
+)
 
 __all__ = ["CosineDoubleAngle", "CosineExpansion"]

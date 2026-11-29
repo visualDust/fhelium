@@ -3,7 +3,7 @@ r"""Normalized Bootstrap execution and bound prepared-core materials."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -152,13 +152,18 @@ class _CoreAlgorithm:
         if not prepare:
             return materials.conjugation_keys[value.depth]
         assert keys is not None
-        key = keys.select_conjugation(
-            q_prime_ids=value.prime_ids,
-            p_prime_ids=None,
-            ring_dimension=self.engine.config.N,
-            dtype=value.data.dtype,
-            device=value.device,
-        )
+        if keys is self.engine.keys:
+            key = self.engine._evaluation_key(
+                ConjugationKey, None, value.prime_ids, value.device
+            )
+        else:
+            key = keys.select_conjugation(
+                q_prime_ids=value.prime_ids,
+                p_prime_ids=None,
+                ring_dimension=self.engine.config.N,
+                dtype=value.data.dtype,
+                device=value.device,
+            )
         if key is None:
             raise ValueError(
                 f"Missing conjugation key covering depth {value.depth}"
@@ -187,16 +192,11 @@ class _CoreAlgorithm:
         if imaginary is None:
             return reduce(ops, real, relinearization_key=relinearization), None
         if self.plan.batch_branches:
-            branches = real.with_data(
-                torch.stack((real.data, imaginary.data), dim=1)
-            )
+            branches = Ciphertext.stack_batch((real, imaginary))
             del real, imaginary
             reduced = reduce(ops, branches, relinearization_key=relinearization)
             del branches
-            return (
-                reduced.with_data(reduced.data[:, 0]),
-                reduced.with_data(reduced.data[:, 1]),
-            )
+            return reduced.select_batch(0), reduced.select_batch(1)
         return (
             reduce(ops, real, relinearization_key=relinearization),
             reduce(ops, imaginary, relinearization_key=relinearization),
@@ -224,7 +224,9 @@ class _CoreAlgorithm:
             key = self._conjugation_key(result, keys, materials, prepare)
             result = self.engine.add(
                 result,
-                self.engine.conjugate(result, key, basis_conversion=ops.basis_conversion),
+                self.engine.conjugate(
+                    result, key, basis_conversion=ops.basis_conversion
+                ),
             )
         return result
 
@@ -342,6 +344,11 @@ class PreparedBootstrap:
         algorithm, materials = self._algorithm, self._materials
         if algorithm is None or materials is None:
             raise RuntimeError("Prepared bootstrap is closed")
+        # Capture records one ``fhelium_ckks.bootstrap`` whose callee is
+        # :meth:`refresh`.
+        captured = algorithm.engine.captured("bootstrap", self, value)
+        if captured is not NotImplemented:
+            return cast(Ciphertext, captured)
         expected = self.input_signature
         data = dict(expected.tensors)["data"]
         if (
@@ -353,6 +360,12 @@ class PreparedBootstrap:
             raise ValueError(
                 "Bootstrap input differs from its prepared signature or device"
             )
+        return self.refresh(value)
+
+    def refresh(self, value: Ciphertext) -> Ciphertext:
+        """Refresh ``value`` without the signature check: entry to the source depth and input scale, the core algorithm, and restoration of the entry ratio."""
+        algorithm, materials = self._algorithm, self._materials
+        assert algorithm is not None and materials is not None
         engine = algorithm.engine
         coordinate, ratio = _entry(engine, algorithm.plan, value)
         output = algorithm.evaluate(

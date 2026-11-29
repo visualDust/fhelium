@@ -1,4 +1,4 @@
-"""Describe input conditions used to reuse a prepared computation."""
+"""Describe the call conditions under which a compiled specialization is reused."""
 
 from __future__ import annotations
 
@@ -16,7 +16,29 @@ from fhelium.values import (
     RotationKey,
 )
 
-from .frontend._eager_values import value_state
+_STATE_FIELDS = (
+    "depth",
+    "scale",
+    "prime_ids",
+    "polynomial_domain",
+    "residue_representation",
+    "modulus_basis",
+    "representation",
+    "component_count",
+    "batch_shape",
+    "compression_layout",
+    "unique_count",
+)
+_MISSING = object()
+
+
+def value_state(value: object) -> dict[str, object]:
+    """The CKKS state fields of a Ciphertext, Plaintext or CompressedPlaintext."""
+    return {
+        name: item
+        for name in _STATE_FIELDS
+        if (item := getattr(value, name, _MISSING)) is not _MISSING
+    }
 
 
 @dataclass(frozen=True)
@@ -24,8 +46,8 @@ class ArgumentSignature:
     """Record one argument's type, layout, and represented value state.
 
     Tensor contents and storage addresses are excluded. Immutable Python scalar
-    values are included because capture may use them to construct the Program.
-    Reuse requires equality of all recorded fields.
+    values are included because capture records them as constants of the
+    captured function. Reuse requires equality of all recorded fields.
     """
 
     name: str
@@ -42,7 +64,10 @@ class ArgumentSignature:
 
 @dataclass(frozen=True)
 class CallSignature:
-    """Collect the conditions for one flat callable or Program invocation."""
+    """Collect the conditions of one call.
+
+    ``arguments`` describes the argument leaves in order: tuples, lists and dictionaries of arguments are flattened. ``context`` holds the Torch execution modes and the argument structure.
+    """
 
     arguments: tuple[ArgumentSignature, ...]
     context: tuple[object, ...] = ()
@@ -116,17 +141,46 @@ def describe_argument(name: str, value: object) -> ArgumentSignature:
         return ArgumentSignature(
             name, type(value).__name__, (("value", _scalar_key(value)),)
         )
+    from fhelium.eager import Engine
+
+    if type(value) is Engine:
+        return ArgumentSignature(name, "Engine", (("identity", id(value)),))
     raise TypeError(
         f"Compiled argument {name!r} has unsupported type {type(value).__name__}; "
-        "use flat Tensor/CKKS arguments or immutable scalar parameters, and "
-        "supply execution resources through Backend"
+        "arguments are CKKS values, keys, Tensors, Engines, Python scalars "
+        "and tuples, lists or dictionaries of them"
     )
 
 
 def describe_call(arguments: Mapping[str, object]) -> CallSignature:
+    """The signature of a call; a declared key argument (data on the ``meta`` device) matches keys on the device of the first Ciphertext argument."""
+    described = tuple(
+        describe_argument(name, value) for name, value in arguments.items()
+    )
+    device = next(
+        (
+            str(value.data.device)
+            for value in arguments.values()
+            if isinstance(value, Ciphertext)
+        ),
+        None,
+    )
     return CallSignature(
         tuple(
-            describe_argument(name, value) for name, value in arguments.items()
+            ArgumentSignature(
+                argument.name,
+                argument.kind,
+                tuple(
+                    (field, device)
+                    if field == "device" and value == "meta"
+                    else (field, value)
+                    for field, value in argument.properties
+                ),
+            )
+            if isinstance(arguments[argument.name], KeySwitchKey)
+            and device is not None
+            else argument
+            for argument in described
         )
     )
 
@@ -144,7 +198,7 @@ def prepare_match(
     """
     namespace: dict[str, object] = {}
     terms: list[str] = []
-    fields = {"basis": "modulus_basis", "components": "component_count"}
+    fields = {"basis": "modulus_basis"}
     tensor_fields = {"shape", "strides", "dtype", "device", "requires_grad"}
     for index, (argument, expected_type) in enumerate(
         zip(signature.arguments, argument_types, strict=True)
@@ -177,6 +231,8 @@ def prepare_match(
                     if expected_type is complex
                     else value
                 )
+            elif field == "identity":
+                expression = f"id({value})"
             elif field in tensor_fields or field.startswith("implicit_"):
                 active_payload = (
                     value + ".implicit_data"
@@ -197,10 +253,6 @@ def prepare_match(
                     )
                 elif field == "device":
                     expected = torch.device(str(expected))
-            elif field == "ring_dimension" and issubclass(
-                expected_type, Plaintext
-            ):
-                expression = f"{payload}.size(-1)"
             else:
                 expression = f"{value}.{fields.get(field, field)}"
             namespace[symbol] = expected

@@ -8,17 +8,19 @@ This directory contains the commands used by the manually dispatched release wor
 - CUDA configurations declare native cubin targets separately from the selected PTX target; the same declaration drives Linux and Windows compiler flags, native manifests, and wheel image checks.
 - `release_matrix.schema.json` validates the JSON structure.
 - `matrix.py` validates cross-field rules and projects the documentation install catalog.
-- `manylinux_2_28*.Dockerfile` define the three Linux build environments.
+- `manylinux_2_28*.Dockerfile` define the three Linux build environments. Each image contains the LLVM/MLIR installation of `build_mlir.py` in a build stage that the three images share.
 
 ```bash
 python -I packaging/matrix.py validate
 python -I packaging/matrix.py cells
-python -I packaging/matrix.py show torch213-cu130
+python -I packaging/matrix.py show torch215-cu132
 python -m pytest packaging/test_release_repository.py
 ```
 
 ## Wheel construction
 
+- `build_mlir.py` builds the pinned LLVM/MLIR 23.1.6 installation that the compiler extension `fhelium._mlir` links. The Linux images build it in their shared stage; the Linux verification job and the Windows builder keep it in the runner tool cache between runs.
+- `release_dependencies.py` is the scikit-build-core metadata provider of the runtime dependencies. Wheel builders pin the Torch requirement and add configuration-specific runtime requirements through `FHELIUM_RELEASE_TORCH_REQUIREMENT` and `FHELIUM_RELEASE_RUNTIME_REQUIREMENTS`.
 - `build_wheel.py` is the workflow entry point for one declared cell. It orchestrates the platform builder and installed-wheel verification, including target-host CUDA execution for Linux CUDA cells.
 - `linux_wheel.py` builds one manylinux wheel inside its selected container.
 - `linux_wheel_check.py` checks Linux wheel metadata, ELF dependencies, native manifest, RPATH, and CUDA image declarations.

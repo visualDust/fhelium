@@ -19,7 +19,7 @@ graph TB
     PG --> GPU
 ```
 
-`fhelium.distributed.init()` calls `torch.distributed.init_process_group`. Under `torchrun`, standard `RANK`, `WORLD_SIZE`, and `LOCAL_RANK` environment values supply the default process identity. CUDA initialization selects `cuda:LOCAL_RANK`; CPU execution defaults to Gloo. A direct world-size-one launch uses a local `HashStore` when no rendezvous is supplied, but still creates an ordinary PyTorch `ProcessGroup`.
+`fhelium.distributed.init()` calls `torch.distributed.init_process_group`. Under `torchrun`, the [`RANK`, `WORLD_SIZE`, and `LOCAL_RANK`](../api/environment-variables.md#distributed) environment values supply the default process identity. CUDA initialization selects `cuda:LOCAL_RANK`; CPU execution defaults to Gloo. A direct world-size-one launch uses a local `HashStore` when no rendezvous is supplied, but still creates an ordinary PyTorch `ProcessGroup`.
 
 The package also re-exports selected `torch.distributed` APIs. Raw tensor calls retain their PyTorch signatures, mutation behavior, group semantics, and `Work` handles. FHElium-specific names such as `broadcast_ciphertext` and `all_reduce_ciphertext` identify operations that require value metadata or CKKS arithmetic.
 
@@ -47,44 +47,27 @@ graph LR
     RANK --> GROUP
 ```
 
-## Rank-local distributed IR
+## Collectives in compiled functions
 
-A Compile `Program` represents one rank. A distributed pass receives a participating-device count and emits a rank-local graph that may read its group rank at launch. An SPMD launcher binds the same graph template, or a rank-specialized derivative, to one process-group member per rank. Process-group creation and destruction remain outside the Program.
+A compiled function represents one rank. `fhelium_dist.all_reduce_add_ciphertext` (`csrc/compiler/include/fhelium-compiler/Dialect/Dist/IR/DistOps.td`) sums a ciphertext across a process group: every rank contributes its local ciphertext \(v_k\) of one type, and the residues of each component and prime row are summed modulo that row's prime,
 
-The registered distributed vocabulary is:
+\[
+r = \sum_k v_k \bmod q_i,
+\]
 
-| Operator | Rank-local meaning |
-| --- | --- |
-| `fhelium_dist.rank` | Read the current process-group-relative rank. |
-| `fhelium_dist.group_size` | Read the number of participating group ranks. |
-| `fhelium_dist.broadcast` | Functionally broadcast one local Tensor value from a group-relative root. |
-| `fhelium_dist.all_reduce` | Reduce local Tensor values using a visible two-argument combine region. |
-| `fhelium_dist.all_reduce_add_ciphertext` | Preserve ciphertext-add reduction intent for a whole-operation implementation or later lowering. |
-| `fhelium_dist.yield` | Return one result from a generic combine region. |
+which is CKKS addition of the partials; depth, actual scale, domain, and residue form are those of the operand. With the attribute `root`, a group rank, only that rank's result holds the sum and other ranks receive zeros. The group is a material of type `!fhelium_dist.group` bound to the `ProcessGroup` that the source passes to the collective, or to the default group. `fhelium_memory.transfer` copies a value's payload to a device and memory space.
 
-`!fhelium_dist.group` is a launch-bound resource type. Its live binding is a `ProcessGroupExecutionResource`. The application initializes and destroys the PyTorch `ProcessGroup`. Rank and group size are distinct from the local CUDA device index. A separate `!fhelium_memory.device` resource selects transfer destinations.
+Capture records `all_reduce_ciphertext` and `reduce_ciphertext` as this operation; for `reduce_ciphertext`, the destination global rank becomes the group rank `root`. The result replaces the reduced ciphertext, as the Eager collective updates its argument in place. `broadcast_ciphertext` is not captured. Python control flow that reads the rank runs at capture time, so each rank captures its own local arithmetic around the same collectives. FHElium does not verify that ranks issue matching collective sequences; a mismatch deadlocks in the process group as it does in Eager.
 
-The IR also loads xDSL `arith` and structured control flow (`scf`). A rank may therefore select its local loop interval without embedding one multi-rank module:
-
-```text
-group rank -> rank-local loop bounds -> local arithmetic -> collective
-```
-
-Compile transformations recurse into `scf.for`, `scf.if`, and generic all-reduce combine regions. Unknown vendor region owners stay opaque. Current Backend execution supports scalar index arithmetic, one-block `scf.for` and `scf.if` regions, and registered Tensor implementations inside those regions. Prepared host control-flow emission is shared by directly linked Programs and compiled callables; see [linking and prepared host execution](prepared-host-execution.md).
-
-Distributed IR is permissive. Structural verification checks local operand, result, attribute, and region shape only. It does not prove that predicates or loop trip counts are uniform, that ranks execute matching collective sequences, that a combine function is associative, or that execution is deadlock-free. Caller-selected analysis passes may diagnose those properties; Backend and launch do not silently add handshakes, barriers, or corrective collectives.
-
-`LowerSpecializedCollectivesPass` may replace `fhelium_dist.all_reduce_add_ciphertext` with generic `fhelium_dist.all_reduce`. The generated combine region contains a visible `fhelium_ckks.add`. Callers may instead preserve the specialized operator and bind a whole-operation implementation. Both representations use the same operation registry and arithmetic resources.
-
-The generic implementation all-gathers equal-layout local Tensor payloads and folds them in process-group rank order through the compiled combine region.
+`torch-ciphertext-all-reduce` in `backend/distributed/operations.py` lowers the operation into Runner `collective` instructions of the rank's exec schedule. Over more than two ranks, or with `root`, each rank receives the integer sum of its row block of every rank's payload by reduce-scatter, reduces it modulo the rows' primes, and all-gathers the reduced blocks, or gathers them on `root`. Over at most two ranks without `root`, and for an int64 payload whose integer sum over the ranks could exceed the int64 range, the ranks all-gather their payloads and add them modulo the primes in group rank order; over two ranks this moves the same bytes with one collective. The integer sum does not depend on the summation order and the gathered payloads are folded in one order, so every rank holds the same bits. Rank and group size are `group_query` instructions read from the bound process group when the schedule runs. A schedule records each process group by symbol and the group size it was linked for, so collectives are planned into CUDA Graph segments like other device work, with direct execution of a segment whose process group cannot be captured, and exported artifacts bind their groups at load with `fc.load(..., groups=...)` or `fhelium::Artifact::bind_group`. The default group is recorded as `world` and binds to the `torch.distributed` WORLD group automatically. The schedule depends on the rank only when the source reads the rank during capture or its reads cannot be identified; the cache key and the artifact's `rank` field then record the rank, and `fc.load` rejects another rank. A function that closes over a `ProcessGroup` is source-key cacheable: the group enters the source identity by its c10d registry name and global ranks, a stored specialization records the registry name of each captured group, and a cache hit binds the live group registered under that name. Registry names follow group creation order, so a process that reuses the cache creates its groups in the same order. Live CUDA Graphs that hold captured NCCL work would make process-group destruction hang; `fhelium.distributed.shutdown(group)` therefore first releases the compiled schedules and loaded artifacts bound to the destroyed group (all of them for the default group), whose Runners drop their captured Graphs and group references, and an `atexit` handler does the same at interpreter exit. A released compiled callable binds its groups again at its next execution; a loaded artifact is loaded again with `fc.load(..., groups=...)`. A direct `torch.distributed.destroy_process_group()` call does not release them.
 
 ## Rank-local transfer IR
 
-`fhelium_memory.transfer` is the placement-changing operation for an existing SSA value. It consumes a value and a launch-bound `!fhelium_memory.device` resource and produces the same IR value type. Ordinary arithmetic operations do not receive a generic device attribute.
+`fhelium_memory.transfer` copies the payload of a value to the device named by its `device` attribute, a PyTorch device string, in the memory space of its `memory_space` attribute: `default`, `pageable_host`, or `pinned_host`, where the host spaces require a CPU device. The residues and value state are unchanged, so the result type equals the operand type. Ordinary arithmetic operations carry no device attribute; they run on the device of their operands. Capture records `to(device)`, `cpu()`, and `pin_memory()` on a traced ciphertext as this operation, and `to` the value's current device without `copy=True` records nothing.
 
-The first implementation is synchronous and functional. Its `memory_space` attribute accepts `default`, `pageable_host`, or `pinned_host`; CPU and concrete-index CUDA targets are runtime resources. A same-device transfer may return the input storage. Cross-device movement delegates to PyTorch. Async copy tokens, streams, fixed-buffer allocation, and Residency integration are not part of this slice.
+A same-device transfer may return the input storage, and cross-device movement delegates to PyTorch through `torch-memory-transfer` (`backend/memory/operations.py`). In a linked schedule, transfer planning can issue host-device transfers on copy streams ([Lowering, linking, and the Runner](linking-and-runner.md#transfer-and-cpu-task-planning)); Residency placement stays outside the operation.
 
-The Backend transfer ABI consumes one Tensor payload. Public Ciphertext, Plaintext, and key objects remain public boundaries whose adapters decompose and reconstruct Tensor leaves.
+The Backend transfer implementation consumes one Tensor payload; public Ciphertext, Plaintext, and key objects are decomposed into their Tensor leaves and reconstructed around it.
 
 ## Descriptor and payload phases
 
@@ -179,14 +162,11 @@ These typed reductions are synchronous composite operations. They do not return 
 | Modular ciphertext reduce/all-reduce | `fhelium/distributed/_ciphertext_reduction.py` |
 | Private public-API aggregation | `fhelium/distributed/_typed_collectives.py` |
 | Public PyTorch-compatible facade | `fhelium/distributed/__init__.py` |
-| Distributed IR declarations | `fhelium/ir/dialects/distributed.py` |
-| Memory-transfer IR declaration | `fhelium/ir/dialects/memory.py` |
-| Structured Compile traversal | `fhelium/compile/passes/_operation_transforms.py` |
-| Specialized collective lowering | `fhelium/compile/passes/distributed/_lower_specialized_collectives.py` |
+| Collective and transfer operation definitions | `csrc/compiler/include/fhelium-compiler/Dialect/Dist/IR/DistOps.td`, `csrc/compiler/include/fhelium-compiler/Dialect/Memory/IR/MemoryOps.td` |
+| Collective and transfer capture | `fhelium/compile/mlir/_capture.py` |
 | Process-group resource binding | `fhelium/backend/distributed/resources.py` |
 | Registered collective implementations | `fhelium/backend/distributed/operations.py` |
 | Registered Tensor transfer implementation | `fhelium/backend/memory/operations.py` |
-| Structured Program execution | `fhelium/backend/execution.py` |
 
 ## Validation
 
@@ -207,7 +187,7 @@ IR-specific behavior coverage additionally checks:
 - CKKS lowering and implementation assignment inside known structured regions;
 - specialized-to-generic collective lowering;
 - CPU/CUDA transfer and pinned-host allocation;
-- rank query, `scf` execution, broadcast, and visible combine-region execution;
+- compiled all-reduce over two ranks and over more than two ranks, with and without `root`;
 - Gloo and NCCL operation execution through the selected Backend bindings.
 
 The focused implementation suite starts at `tests/distributed/test_distributed_transfer.py`. Public multi-rank examples and benchmark workers provide workload-level validation after the protocol tests.

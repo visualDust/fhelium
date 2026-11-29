@@ -1,6 +1,6 @@
 # Concepts
 
-Concepts explain the mental models that remain useful across APIs and implementations. FHElium's foundation consists of two use models, shared CKKS value and operation semantics, and a Backend execution interface. Eager evaluates one requested operation at a time. Compile represents and transforms a Program before linking it for execution. Manual Program/Compilation/Pipeline execution and callable specialization are equally supported paths through that Compile machinery.
+Concepts explain the mental models that remain useful across APIs and implementations. FHElium's foundation consists of two usage models, shared CKKS value and operation semantics, and registered implementations. Eager evaluates one requested operation at a time. Compile captures the Engine operations of a Python function as an MLIR module, transforms it with a pass pipeline, and links it into an exec schedule that a native Runner executes.
 
 ## Core model
 
@@ -16,42 +16,49 @@ graph TB
     end
 
     subgraph Compile
-        MANUAL[Manual Compilation and Pipeline]
-        CALLABLE[Callable capture and specialization]
-        PROGRAM[Partially specified Program]
-        MANUAL --> PROGRAM
-        CALLABLE --> PROGRAM
-        PASSES[Analysis and transformation passes]
-        LINK[Implementation and resource linking]
-        EXEC[ProgramExecutable]
-        PROGRAM --> PASSES --> LINK --> EXEC
+        CALLABLE[Compiled callable<br/>and call signature]
+        CACHE[(Specializations<br/>resident or on disk)]
+        MODULE[Captured MLIR module]
+        PASSES[Caller pipeline<br/>and preparation outlining]
+        LOWER[RNS/NTT lowering<br/>and fusion]
+        LINK[Linking]
+        SCHED[Exec schedule]
+        CALLABLE --> CACHE
+        CACHE -->|miss| MODULE
+        MODULE --> PASSES --> LOWER --> LINK --> SCHED
+        SCHED -. store .-> CACHE
     end
 
-    BACKEND[Registered Backend implementation]
-    NATIVE[Whole or lower-level native execution]
-    GENERATED[Selected generated kernels]
-    RUNTIME[Runtime observation and execution mechanisms]
-    DIST[Application-controlled SPMD]
-    STORAGE[Artifacts and live Residency]
+    subgraph EXEC[Execution]
+        BACKEND[Registered Backend implementation]
+        RUNNER[libfhelium Runner<br/>arena, Graph segments, transfer overlap]
+    end
 
-    APP --> ENGINE
-    APP --> MANUAL
-    APP --> CALLABLE
-    VALUES --> ENGINE
-    VALUES --> EXEC
+    subgraph KERNELS[Kernels]
+        NATIVE[Whole or lower-level native execution]
+        GENERATED[Selected generated kernels]
+    end
+
+    subgraph COMPOSE[Application composition]
+        RUNTIME[Runtime buffers<br/>and DoubleBuffer]
+        DIST[Application-controlled SPMD<br/>and compiled collectives]
+        STORAGE[Artifacts and<br/>live Residency]
+    end
+
+    APP --> Eager
+    APP --> Compile
+    VALUES --> Eager
+    VALUES --> Compile
     TRANSITION --> BACKEND
-    EXEC --> BACKEND
-    BACKEND --> NATIVE
-    BACKEND --> GENERATED
-    APP --> RUNTIME
-    APP --> DIST
-    APP --> STORAGE
-    RUNTIME -. supplies observations and mechanisms .-> BACKEND
-    DIST -. composes rank-local work .-> BACKEND
-    STORAGE -. supplies live values and resources .-> BACKEND
+    CACHE -->|hit| RUNNER
+    SCHED --> RUNNER
+    BACKEND --> KERNELS
+    RUNNER --> KERNELS
+    APP --> COMPOSE
+    COMPOSE -. supplies inputs, groups, and schedules .-> EXEC
 ```
 
-Eager and Compile differ in when CKKS state and scheduling decisions are made. They converge on registered implementations that consume Tensor operands and non-Tensor execution handles. A Compilation keeps one live material-binding dictionary alongside its Program, workspace, and pass reports; linking prepares host calls to selected native or generated implementations. Runtime, distributed execution, persistence, and Residency compose with these paths without becoming hidden properties of a ciphertext or Program.
+Eager and Compile differ in when CKKS state and scheduling decisions are made. Eager calls a registered implementation per operation; Compile lowers the same implementations into an exec schedule, and the Runner issues their operator calls and launches generated kernels. A compiled callable stores the schedule of each call signature in its specialization cache, so later calls with that signature skip capture and compilation. The same schedule can be exported to an artifact for another Python or C++ process, serve requests whose keys arrive as call arguments, or run on each rank with compiled collectives. Runtime buffers, persistence, and Residency compose with these paths between calls.
 
 ## Choose a starting point
 
@@ -63,18 +70,18 @@ Eager and Compile differ in when CKKS state and scheduling decisions are made. T
   />
   <DocCard
     title="Reason about CKKS values"
-    description="Start from value identity, represented state, operation transitions, and the scale-depth lifecycle."
+    description="Start from value identity, value-state axes, and the scale and depth effects of each operation."
     href="/concepts/ckks/value-model-and-identity"
   />
   <DocCard
-    title="Understand a Program"
-    description="Learn how mixed-level SSA, partial CKKS state, symbolic references, and structural validity coexist in one neutral representation."
-    href="/concepts/neutral-ir-programs"
+    title="Read the compiler IR"
+    description="Learn the FHElium MLIR dialects, typed CKKS value state, materials, preparation functions, and bootstrap callees."
+    href="/concepts/compiler-ir"
   />
   <DocCard
-    title="Compose a Compile pipeline"
-    description="Understand manual and callable Compile, shared transformation state, Tensor materials, implementation selection, linking, and specialization."
-    href="/concepts/open-compiler-stack"
+    title="Follow the Compile pipeline"
+    description="Trace capture, caller pipelines, preparation outlining, lowering, linking, specialization reuse, and the persistent cache."
+    href="/concepts/compile-pipeline"
   />
   <DocCard
     title="Trace system ownership"
@@ -109,8 +116,8 @@ Eager and Compile differ in when CKKS state and scheduling decisions are made. T
 | --- | --- |
 | [Architecture](architecture/system-overview.md) | How do Eager, Compile, shared operation semantics, Backend implementations, runtime mechanisms, and native execution fit together? |
 | [CKKS semantics](ckks/value-model-and-identity.md) | What mathematical and representational state does a value carry, and how does each operation change it? |
-| [Program representation](neutral-ir-programs.md) | What can a partially specified, mixed-level Program represent before it is executable? |
-| [Compile pipelines](open-compiler-stack.md) | How do source capture, caller-composed passes, Backend linking, and runtime specialization remain separable? |
+| [Compiler IR](compiler-ir.md) | Which dialects, value types, and materials represent a compiled function? |
+| [Compile pipeline](compile-pipeline.md) | How do capture, caller-composed passes, Backend lowering and linking, and specialization reuse produce an executable schedule? |
 | [Distributed execution](distributed/spmd-model.md) | How do rank-local values and collective order define a multi-process computation? |
 | [Execution and lifecycle](execution/signatures-and-buffers.md) | How are repeated execution, buffers, CUDA Graphs, persistence, and live-value retention modeled? |
 | [Performance](performance/cost-model.md) | Which arithmetic, memory, launch, and communication costs determine a useful optimization? |
@@ -124,19 +131,19 @@ For immediate evaluator work:
 ```text
 Architecture
 → Value model and identity
+→ Value-state transitions
 → Evaluator operation transitions
-→ Scale and depth lifecycle
 → Key lifecycle
 ```
 
-For Program transformation and execution:
+For compiled execution:
 
 ```text
 Architecture
-→ Neutral IR programs
-→ Open compiler stack
-→ State transitions and orthogonality
-→ System ownership
+→ Compiler IR
+→ Compile pipeline
+→ Compiled execution
+→ Value-state transitions
 ```
 
 For runtime and multi-device work:

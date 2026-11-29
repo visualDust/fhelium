@@ -60,9 +60,7 @@ class BinaryChebyshevPlan:
         """
 
         if polynomial.basis != 'chebyshev':
-            raise ValueError(
-                'BinaryChebyshevPlan requires Chebyshev basis'
-            )
+            raise ValueError('BinaryChebyshevPlan requires Chebyshev basis')
         degrees = [
             index
             for index, coefficient in enumerate(polynomial.coefficients)
@@ -112,9 +110,7 @@ class BinaryChebyshevPlan:
             coefficient_rescales=len(term_depths),
         )
 
-    def operation_inventory(
-        self, polynomial: Polynomial
-    ) -> dict[str, int]:
+    def operation_inventory(self, polynomial: Polynomial) -> dict[str, int]:
         """Return multiplying operations in the shared basis schedule."""
         return self._schedule(polynomial)[1]
 
@@ -155,9 +151,7 @@ class BinaryChebyshevPlan:
         """
 
         if polynomial.basis != 'chebyshev':
-            raise ValueError(
-                'BinaryChebyshevPlan requires Chebyshev basis'
-            )
+            raise ValueError('BinaryChebyshevPlan requires Chebyshev basis')
         engine = arithmetic.engine
         ops = arithmetic
         basis_ops = arithmetic.for_input(

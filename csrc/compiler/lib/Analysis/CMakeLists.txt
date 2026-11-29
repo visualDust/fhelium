@@ -1,0 +1,16 @@
+add_mlir_library(
+  FHEliumAnalysis
+  KeyRequirements.cpp
+  LinkPlan.cpp
+  DEPENDS
+  FHEliumCKKSIncGen
+  FHEliumLogicalIncGen
+  FHEliumRNSIncGen
+  LINK_LIBS
+  PUBLIC
+  FHEliumCKKSDialect
+  FHEliumCKKSUtils
+  FHEliumLogicalDialect
+  FHEliumRNSDialect
+  MLIRFuncDialect
+  MLIRIR)

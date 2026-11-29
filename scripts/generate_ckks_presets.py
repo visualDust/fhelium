@@ -2,15 +2,16 @@
 r"""Generate the built-in CKKS parameter presets of libfhelium.
 
 Every preset uses NTT primes below $2^{30}$ drawn from two pools: main primes
-taken downward from $2^{30}$ and terminal primes taken around $2^{25}$, using the terminal count among 2, 4,
-6 and 8 that yields the greatest depth. The Q
+taken downward from $2^{30}$ and terminal primes taken around $2^{25}$, using
+the terminal count among 2, 4, 6 and 8 that yields the greatest depth. The Q
 order is ``reverse(terminal) ++ main``. Depth state $(m, t)$ selects the first
-$m$ main and first $t$ terminal primes. The maximum-depth basis is the smallest state with at least
-``scale + 9.5`` bits. Each earlier depth adds the state whose rescale ratio
-$D/R$ is nearest to $2^{\mathrm{scale}}$, preferring fewer rows; the depth-0
-basis is the union of all Q primes when its first ratio lies between the
-scale target and 12 bits above it. Every later ratio stays within one bit of the target (1.5 bits for
-$N=2^{17}$, whose NTT primes below $2^{30}$ are sparser). The P primes are
+$m$ main and first $t$ terminal primes. The maximum-depth basis is the smallest
+state with at least ``scale + 9.5`` bits. Each earlier depth adds the state
+whose rescale ratio $D/R$ is nearest to $2^{\mathrm{scale}}$, preferring fewer
+rows; the depth-0 basis is the union of all Q primes when its first ratio lies
+between the scale target and 12 bits above it. Every later ratio stays within
+one bit of the target (1.5 bits for $N=2^{17}$, whose NTT primes below $2^{30}$
+are sparser). The P primes are
 the next primes below $2^{30}$ outside Q. The default scale of the maximum
 depth is $2^{\mathrm{scale}}$, and every earlier depth uses
 $\Delta_d=\sqrt{\Delta_{d+1}\rho_d}$ for the rescale ratio $\rho_d$. The largest

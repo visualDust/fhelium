@@ -1,189 +1,42 @@
-"""Capture, transform, specialize, and link computations for reusable execution.
+"""Compile Python functions over Eager CKKS values into linked Backend schedules.
 
-A ``Compilation`` carries a Program, Tensor material bindings, a shared ``CompileWorkspace``, and ordered pass reports. ``Pipeline`` composes analyses and transformations; Backend linking prepares the result for execution. The ``compile`` entry point creates a ``CompiledCallable`` with a cache of input specializations.
+:func:`compile` wraps a function, method or callable object as a :class:`CompiledCallable`. A call with a new :class:`CallSignature` captures the Engine operations the function applies to its Ciphertext arguments as an MLIR ``fhelium_ckks`` function, runs the CKKS :class:`Pipeline`, moves the ciphertext-independent work into a preparation function, lowers the entry to RNS/NTT operations, fuses them into generated kernels, links it against the Backend and plans its Runner schedule, optionally with CUDA Graph segments. :func:`export` stores specializations as an artifact that :func:`load` and the C++ artifact loader run.
 """
 
+from . import mlir
 from ._callable import CompiledCallable
-from ._compilation import Compilation
 from ._driver import compile
-from ._errors import (
-    CaptureError,
-    CompileError,
-    CompileInputError,
-    PlanningError,
-)
-from ._lower_and_fuse import default_lower_and_fuse_pipeline
-from ._materials import prepare_material_bindings
-from ._pipeline import (
-    DecisionRecord,
-    Pass,
-    PassReport,
-    PassResult,
-    PassStats,
-    Pipeline,
-    TransformError,
-)
-from ._preparation import Specialization
+from ._errors import CaptureError, CompileError
+from ._export import ArtifactMaterial, ExportError, LoadedFunction, export, load
+from ._source import CacheIneligible
 from ._specialization import (
     ArgumentSignature,
     CallSignature,
     SpecializationMiss,
 )
-from ._workspace import CompileWorkspace
-from .codegen import (
-    BackendPythonSource,
-    EagerPythonSource,
-    GeneratedPythonSource,
-    PythonCodegenError,
-)
-from .frontend._capture import capture
-from .frontend._captured_callable import CapturedCallable
-from .frontend._eager_capture import capture_eager
-from .frontend._specs import (
-    BatchMode,
-    InputSpec,
-    SlotExtent,
-    StaticValue,
-    encrypted,
-    message,
-    plaintext,
-    static,
-)
-from .passes import (
-    AggregateRotationSumsPass,
-    ResolveMaterialRequirementsPass,
-    AssignCkksDepthsPass,
-    AssignCkksScalesPass,
-    AssignImplementationsPass,
-    AssignNttImplementationPass,
-    EliminateDeadValuesPass,
-    EmitBackendPythonPass,
-    EmitEagerPythonPass,
-    FuseOperationsPass,
-    RotationHoistingPass,
-    InitializeResourceBindingsPass,
-    InsertMultiplyNttTransitionsPass,
-    InsertPlaintextPreparationPass,
-    InsertRelinearizationPass,
-    InsertRescalePass,
-    LateRelinearizationPass,
-    LateRescalePass,
-    LinkProgramPass,
-    LowerCkksToRnsNttPass,
-    LowerLogicalToCkksPass,
-    LowerMessagePlaintextPreparationPass,
-    LowerSemanticToLogicalPass,
-    MaterializeResourcesPass,
-    ResolveBackendOperationsPass,
-    ResolveRotationKeyOperandsPass,
-    ResolveTensorPlaceholdersPass,
-    ReuseIntermediatesPass,
-    SelectExecutionLoweringsPass,
-    SelectNttImplementationsPass,
-    SvgGraphDirection,
-    SvgGraphError,
-    SvgGraphField,
-    SvgGraphOutput,
-    SvgGraphPresentation,
-    SvgGraphTheme,
-    SvgGraphVisualizationPass,
-    SvgNodeSection,
-    SvgOperationContext,
-    ValidateExecutionRepresentationsPass,
-    backend_linking_pipeline,
-    default_svg_operation_color_key,
-)
-from .passes.lowering import (
-    DEFAULT_CKKS_LOWERINGS,
-    CkksLoweringDefinition,
-    CkksLoweringRegistry,
-    LoweredCkksOperation,
-    lower_ckks_program,
-)
-
+from .mlir._capture import CapturedFunction, capture
+from .mlir._compile import Specialization, default_lowering
+from .mlir._pipeline import Pipeline, default_pipeline
 
 __all__ = [
-    'AggregateRotationSumsPass',
-    'ArgumentSignature',
-    'AssignCkksDepthsPass',
-    'AssignCkksScalesPass',
-    'AssignImplementationsPass',
-    'AssignNttImplementationPass',
-    'BackendPythonSource',
-    'BatchMode',
-    'CallSignature',
-    'CaptureError',
-    'CapturedCallable',
-    'CkksLoweringDefinition',
-    'CkksLoweringRegistry',
-    'Compilation',
-    'CompileError',
-    'CompileInputError',
-    'CompileWorkspace',
-    'CompiledCallable',
-    'DEFAULT_CKKS_LOWERINGS',
-    'DecisionRecord',
-    'EagerPythonSource',
-    'EliminateDeadValuesPass',
-    'EmitBackendPythonPass',
-    'EmitEagerPythonPass',
-    'FuseOperationsPass',
-    'GeneratedPythonSource',
-    'InitializeResourceBindingsPass',
-    'InputSpec',
-    'InsertMultiplyNttTransitionsPass',
-    'InsertPlaintextPreparationPass',
-    'InsertRelinearizationPass',
-    'InsertRescalePass',
-    'LateRelinearizationPass',
-    'LateRescalePass',
-    'LinkProgramPass',
-    'LowerCkksToRnsNttPass',
-    'LowerLogicalToCkksPass',
-    'LowerMessagePlaintextPreparationPass',
-    'LowerSemanticToLogicalPass',
-    'LoweredCkksOperation',
-    'MaterializeResourcesPass',
-    'Pass',
-    'PassReport',
-    'PassResult',
-    'PassStats',
-    'Pipeline',
-    'PlanningError',
-    'ResolveMaterialRequirementsPass',
-    'PythonCodegenError',
-    'ResolveBackendOperationsPass',
-    'ResolveRotationKeyOperandsPass',
-    'ResolveTensorPlaceholdersPass',
-    'ReuseIntermediatesPass',
-    'RotationHoistingPass',
-    'SelectExecutionLoweringsPass',
-    'SelectNttImplementationsPass',
-    'SlotExtent',
-    'Specialization',
-    'SpecializationMiss',
-    'StaticValue',
-    'SvgGraphDirection',
-    'SvgGraphError',
-    'SvgGraphField',
-    'SvgGraphOutput',
-    'SvgGraphPresentation',
-    'SvgGraphTheme',
-    'SvgGraphVisualizationPass',
-    'SvgNodeSection',
-    'SvgOperationContext',
-    'TransformError',
-    'ValidateExecutionRepresentationsPass',
-    'backend_linking_pipeline',
-    'capture',
-    'capture_eager',
-    'compile',
-    'default_lower_and_fuse_pipeline',
-    'default_svg_operation_color_key',
-    'encrypted',
-    'lower_ckks_program',
-    'message',
-    'plaintext',
-    'prepare_material_bindings',
-    'static',
+    "ArgumentSignature",
+    "ArtifactMaterial",
+    "CacheIneligible",
+    "CallSignature",
+    "CapturedFunction",
+    "CaptureError",
+    "CompileError",
+    "CompiledCallable",
+    "ExportError",
+    "LoadedFunction",
+    "Pipeline",
+    "Specialization",
+    "SpecializationMiss",
+    "capture",
+    "compile",
+    "default_lowering",
+    "default_pipeline",
+    "export",
+    "load",
+    "mlir",
 ]

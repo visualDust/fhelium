@@ -51,6 +51,7 @@ class ReleaseConfiguration(Protocol):
 
 class ReleaseMatrix(Protocol):
     scikit_build_core_version: str
+    nanobind_version: str
 
     def configuration(self, configuration_id: str) -> ReleaseConfiguration: ...
 
@@ -268,6 +269,7 @@ def main() -> None:
         "pip",
         "install",
         f"scikit-build-core=={release_matrix.scikit_build_core_version}",
+        f"nanobind=={release_matrix.nanobind_version}",
     )
     if not args.use_installed_torch:
         run(
@@ -361,14 +363,16 @@ def main() -> None:
             "safetensors==0.8.0",
             "--force-reinstall",
         )
+        # The compile check imports the NumPy and mpmath dependencies; the
+        # installed Torch satisfies the pinned Torch requirement.
         run(
             str(python),
             "-m",
             "pip",
             "install",
-            "--force-reinstall",
-            "--no-deps",
             str(repaired_wheels[0]),
+            "--extra-index-url",
+            configuration.torch_index_url,
         )
         verification_code = """
 import importlib
@@ -387,6 +391,19 @@ parameters[0, 0] = 34
 actual = torch.ops.fhelium_rns_ops.add_standard(lhs, lhs, parameters)
 expected = torch.tensor([[[2, 4, 6, 8]]], dtype=torch.int64)
 assert torch.equal(actual, expected)
+import linecache
+from fhelium import compile as fc
+from fhelium.eager import Engine
+engine = Engine(fhelium.Preset.slots8192_scale40_depth7, rng_seed=24, rng_nonce=7)
+secret = engine.create_secret_key()
+message = torch.linspace(-0.02, 0.03, engine.num_slots, dtype=torch.float64)
+ciphertext = engine.encrypt_message(message, engine.create_public_key(secret))
+source = "def product(x):\\n    ntt = engine.coefficient_domain_to_ntt_domain(x)\\n    return engine.ntt_domain_to_coefficient_domain(engine.multiply(ntt, ntt))\\n"
+linecache.cache["<fhelium-wheel-product>"] = (len(source), None, source.splitlines(True), "<fhelium-wheel-product>")
+namespace = {"engine": engine}
+exec(compile(source, "<fhelium-wheel-product>", "exec"), namespace)
+product = namespace["product"]
+assert torch.equal(fc.compile(product)(ciphertext).data, product(ciphertext).data)
 print(fhelium.__file__, status)
 """
         smoke_environment = os.environ.copy()

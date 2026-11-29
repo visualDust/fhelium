@@ -5,12 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import cast
 import torch
-from xdsl.ir import Operation
 
 from fhelium.backend.implementation import OperationInvocation
 from fhelium.backend.resources import BoundResource, ResourceRequirement
-from fhelium.ir.dialects import rns
 from fhelium.native.wrapper import ckks_ops, rns_ops
+from fhelium.backend.lowering import ExecBuilder
 
 
 class _TensorOperandImplementation:
@@ -29,45 +28,44 @@ class NativeRnsLinearImplementation(_TensorOperandImplementation):
 
     name: str = "native-rns-linear"
     supports_in_place: bool = True
-    operation_types: tuple[type[Operation], ...] = (
-        rns.AddStandardOp,
-        rns.SubtractStandardOp,
-        rns.NegateStandardOp,
+    operations: tuple[str, ...] = (
+        "fhelium_rns.add_standard",
+        "fhelium_rns.subtract_standard",
+        "fhelium_rns.negate_standard",
     )
 
-    def execute(
+    def lower(
         self,
         invocation: OperationInvocation,
         values: tuple[torch.Tensor, ...],
         resources: tuple[BoundResource, ...],
-        *,
-        in_place: bool,
+        builder: ExecBuilder,
+        /,
     ) -> tuple[torch.Tensor, ...]:
         del resources
         lhs, parameters = values[0], values[-1]
-        if invocation.operation_type is rns.NegateStandardOp:
-            result = lhs if in_place else lhs.clone()
-            moduli = parameters[0] // 2
-            result.neg_().remainder_(
-                moduli.view(*([1] * (result.ndim - 2)), -1, 1)
-            )
-            return (result,)
+        if invocation.operation == "fhelium_rns.negate_standard":
+            if invocation.in_place:
+                rns_ops.negate_standard_(lhs, parameters)
+                return (lhs,)
+            return (rns_ops.negate_standard(lhs, parameters),)
         rhs = values[1]
         operation = (
             rns_ops.add_standard
-            if invocation.operation_type is rns.AddStandardOp
+            if invocation.operation == "fhelium_rns.add_standard"
             else rns_ops.sub_standard
         )
         mutate = (
             rns_ops.add_standard_
-            if invocation.operation_type is rns.AddStandardOp
+            if invocation.operation == "fhelium_rns.add_standard"
             else rns_ops.sub_standard_
         )
         try:
             lhs.view(-1, lhs.size(-2), lhs.size(-1))
             rhs.view(-1, rhs.size(-2), rhs.size(-1))
-        except RuntimeError:
-            if in_place:
+        except (RuntimeError, ValueError):
+            # Placeholder Tensors raise ValueError for a non-viewable layout.
+            if invocation.in_place:
                 for index in range(lhs.size(0)):
                     mutate(lhs[index], rhs[index], parameters)
                 return (lhs,)
@@ -79,7 +77,7 @@ class NativeRnsLinearImplementation(_TensorOperandImplementation):
                     )
                 ),
             )
-        if in_place:
+        if invocation.in_place:
             mutate(lhs, rhs, parameters)
             return (lhs,)
         return (operation(lhs, rhs, parameters),)
@@ -91,17 +89,17 @@ class NativeBatchSumImplementation(_TensorOperandImplementation):
 
     name: str = "native-batch-sum"
     supports_in_place: bool = False
-    operation_types: tuple[type[Operation], ...] = (rns.SumStandardBatchOp,)
+    operations: tuple[str, ...] = ("fhelium_rns.sum_standard_batch",)
 
-    def execute(
+    def lower(
         self,
         invocation: OperationInvocation,
         values: tuple[torch.Tensor, ...],
         resources: tuple[BoundResource, ...],
-        *,
-        in_place: bool,
+        builder: ExecBuilder,
+        /,
     ) -> tuple[torch.Tensor, ...]:
-        del resources, in_place
+        del resources
         source, parameters = values
         dim = cast(int, invocation.attributes["dim"])
         return (rns_ops.sum_standard_batch(source, dim, parameters),)
@@ -113,34 +111,34 @@ class NativeRnsTransitionImplementation(_TensorOperandImplementation):
 
     name: str = "native-rns-transition"
     supports_in_place: bool = True
-    operation_types: tuple[type[Operation], ...] = (
-        rns.StandardToMontgomeryOp,
-        rns.MontgomeryToStandardOp,
-        rns.RestrictDepthOp,
-        rns.ReinterpretScaleOp,
+    operations: tuple[str, ...] = (
+        "fhelium_rns.standard_to_montgomery",
+        "fhelium_rns.montgomery_to_standard",
+        "fhelium_rns.restrict_depth",
+        "fhelium_rns.reinterpret_scale",
     )
 
-    def execute(
+    def lower(
         self,
         invocation: OperationInvocation,
         values: tuple[torch.Tensor, ...],
         resources: tuple[BoundResource, ...],
-        *,
-        in_place: bool,
+        builder: ExecBuilder,
+        /,
     ) -> tuple[torch.Tensor, ...]:
         source = values[0]
-        if invocation.operation_type in {
-            rns.StandardToMontgomeryOp,
-            rns.MontgomeryToStandardOp,
+        if invocation.operation in {
+            "fhelium_rns.standard_to_montgomery",
+            "fhelium_rns.montgomery_to_standard",
         }:
             parameters = values[1]
-            data = source if in_place else source.clone()
-            if invocation.operation_type is rns.StandardToMontgomeryOp:
+            data = source if invocation.in_place else source.clone()
+            if invocation.operation == "fhelium_rns.standard_to_montgomery":
                 rns_ops.to_montgomery_(data, parameters)
             else:
                 rns_ops.from_montgomery_(data, parameters)
             return (data,)
-        if invocation.operation_type is rns.RestrictDepthOp:
+        if invocation.operation == "fhelium_rns.restrict_depth":
             expected_prime_ids = invocation.result_prime_ids[0]
             if expected_prime_ids is None:
                 raise ValueError(
@@ -164,21 +162,27 @@ class NativeRnsTransitionImplementation(_TensorOperandImplementation):
                 )
             else:
                 start = source_ids.index(expected_prime_ids[0])
-                if source_ids[start : start + result_rows] == expected_prime_ids:
+                if (
+                    source_ids[start : start + result_rows]
+                    == expected_prime_ids
+                ):
                     selected = source.narrow(-2, start, result_rows)
                 else:
                     return (
                         source.index_select(
                             -2,
                             torch.tensor(
-                                [source_ids.index(i) for i in expected_prime_ids],
+                                [
+                                    source_ids.index(i)
+                                    for i in expected_prime_ids
+                                ],
                                 device=source.device,
                             ),
                         ),
                     )
-            data = selected if in_place else selected.clone()
+            data = selected if invocation.in_place else selected.clone()
             return (data,)
-        return (source if in_place else source.clone(),)
+        return (source if invocation.in_place else source.clone(),)
 
 
 @dataclass(frozen=True)
@@ -187,22 +191,22 @@ class NativePlaintextArithmeticImplementation(_TensorOperandImplementation):
 
     name: str = "native-plaintext-arithmetic"
     supports_in_place: bool = True
-    operation_types: tuple[type[Operation], ...] = (
-        rns.AddPlaintextOp,
-        rns.MultiplyPlaintextOp,
+    operations: tuple[str, ...] = (
+        "fhelium_rns.add_plaintext",
+        "fhelium_rns.multiply_plaintext",
     )
 
-    def execute(
+    def lower(
         self,
         invocation: OperationInvocation,
         values: tuple[torch.Tensor, ...],
         resources: tuple[BoundResource, ...],
-        *,
-        in_place: bool,
+        builder: ExecBuilder,
+        /,
     ) -> tuple[torch.Tensor, ...]:
         del resources
         ciphertext, plaintext, parameters = values
-        if invocation.operation_type is rns.AddPlaintextOp:
+        if invocation.operation == "fhelium_rns.add_plaintext":
             if (
                 invocation.attributes.get("polynomial_domain", "coefficient")
                 == "ntt"
@@ -210,10 +214,10 @@ class NativePlaintextArithmeticImplementation(_TensorOperandImplementation):
                 component = rns_ops.add_lazy(
                     ciphertext[0], plaintext, parameters
                 )
-                if in_place:
+                if invocation.in_place:
                     ciphertext[0].copy_(component)
                     return (ciphertext,)
-            elif in_place:
+            elif invocation.in_place:
                 ckks_ops.add_prepared_plaintext_component_(
                     ciphertext[0], plaintext, parameters
                 )
@@ -225,14 +229,10 @@ class NativePlaintextArithmeticImplementation(_TensorOperandImplementation):
             return (torch.cat((component.unsqueeze(0), ciphertext[1:]), dim=0),)
         if plaintext.shape[:-2].numel() == 1:
             return (rns_ops.montgomery_mul(ciphertext, plaintext, parameters),)
-        return (
-            torch.stack(
-                tuple(
-                    rns_ops.montgomery_mul(component, plaintext, parameters)
-                    for component in ciphertext
-                )
-            ),
-        )
+        result = torch.empty_like(ciphertext)
+        for component, out in zip(ciphertext, result, strict=True):
+            rns_ops.montgomery_mul_out(component, plaintext, parameters, out)
+        return (result,)
 
 
 def weighted_sum_operands(invocation, values):
@@ -265,20 +265,20 @@ class NativeMontgomeryWeightedSumImplementation(_TensorOperandImplementation):
 
     name: str = "native-montgomery-weighted-sum"
     supports_in_place: bool = False
-    operation_types: tuple[type[Operation], ...] = (
-        rns.MontgomeryWeightedSumOp,
-        rns.MontgomeryWeightedSumsOp,
+    operations: tuple[str, ...] = (
+        "fhelium_rns.montgomery_weighted_sum",
+        "fhelium_rns.montgomery_weighted_sums",
     )
 
-    def execute(
+    def lower(
         self,
         invocation: OperationInvocation,
         values: tuple[torch.Tensor, ...],
         resources: tuple[BoundResource, ...],
-        *,
-        in_place: bool,
+        builder: ExecBuilder,
+        /,
     ) -> tuple[torch.Tensor, ...]:
-        del resources, in_place
+        del resources
         count = cast(int, invocation.attributes["term_count"])
         ciphertexts, represented, parameters = weighted_sum_operands(
             invocation, values
@@ -288,7 +288,6 @@ class NativeMontgomeryWeightedSumImplementation(_TensorOperandImplementation):
             from fhelium.backend.ckks.arithmetic import (
                 NativeCompressedPlaintextImplementation,
             )
-            from fhelium.ir.dialects import ckks
 
             compact = NativeCompressedPlaintextImplementation()
             dense = NativePlaintextArithmeticImplementation()
@@ -303,9 +302,9 @@ class NativeMontgomeryWeightedSumImplementation(_TensorOperandImplementation):
                         operands += (implicit.unsqueeze(-1),)
                     operands += (parameters,)
                     op_type = (
-                        rns.MultiplyPlaintextOp
+                        "fhelium_rns.multiply_plaintext"
                         if layout == "dense"
-                        else ckks.MultiplyCompressedPlaintextOp
+                        else "fhelium_rns.multiply_compressed_plaintext"
                     )
                     call = OperationInvocation._from_eager(
                         op_type,
@@ -318,8 +317,8 @@ class NativeMontgomeryWeightedSumImplementation(_TensorOperandImplementation):
                         if layout != "dense"
                         else {},
                     )
-                    term = (dense if layout == "dense" else compact).execute(
-                        call, operands, (), in_place=False
+                    term = (dense if layout == "dense" else compact).lower(
+                        call, operands, (), builder
                     )[0]
                     if total is None:
                         total = term
@@ -328,10 +327,11 @@ class NativeMontgomeryWeightedSumImplementation(_TensorOperandImplementation):
                 outputs.append(total)
             return (
                 torch.stack(outputs, dim=1)
-                if invocation.operation_type is rns.MontgomeryWeightedSumsOp
+                if invocation.operation
+                == "fhelium_rns.montgomery_weighted_sums"
                 else outputs[0],
             )
-        if invocation.operation_type is rns.MontgomeryWeightedSumsOp:
+        if invocation.operation == "fhelium_rns.montgomery_weighted_sums":
             return (
                 rns_ops.montgomery_weighted_sums(
                     list(ciphertexts),
@@ -353,17 +353,17 @@ class NativeMontgomeryMultiplyImplementation(_TensorOperandImplementation):
 
     name: str = "native-montgomery-multiply"
     supports_in_place: bool = False
-    operation_types: tuple[type[Operation], ...] = (rns.MontgomeryMultiplyOp,)
+    operations: tuple[str, ...] = ("fhelium_rns.montgomery_multiply",)
 
-    def execute(
+    def lower(
         self,
         invocation: OperationInvocation,
         values: tuple[torch.Tensor, ...],
         resources: tuple[BoundResource, ...],
-        *,
-        in_place: bool,
+        builder: ExecBuilder,
+        /,
     ) -> tuple[torch.Tensor, ...]:
-        del invocation, resources, in_place
+        del invocation, resources
         lhs, rhs, parameters = values
         return (rns_ops.montgomery_mul(lhs, rhs, parameters),)
 
@@ -374,17 +374,17 @@ class NativeTensorProductImplementation(_TensorOperandImplementation):
 
     name: str = "native-tensor-product"
     supports_in_place: bool = False
-    operation_types: tuple[type[Operation], ...] = (rns.TensorProductOp,)
+    operations: tuple[str, ...] = ("fhelium_rns.tensor_product",)
 
-    def execute(
+    def lower(
         self,
         invocation: OperationInvocation,
         values: tuple[torch.Tensor, ...],
         resources: tuple[BoundResource, ...],
-        *,
-        in_place: bool,
+        builder: ExecBuilder,
+        /,
     ) -> tuple[torch.Tensor, ...]:
-        del invocation, resources, in_place
+        del invocation, resources
         lhs, rhs, parameters = values
         cross = rns_ops.add_lazy(
             rns_ops.montgomery_mul(lhs[0], rhs[1], parameters),
@@ -408,26 +408,25 @@ class NativeRnsStructureImplementation(_TensorOperandImplementation):
 
     name: str = "native-rns-structure"
     supports_in_place: bool = False
-    operation_types: tuple[type[Operation], ...] = (
-        rns.ExtractComponentOp,
-        rns.PackTwoComponentsOp,
-        rns.PackThreeComponentsOp,
-        rns.ScaleAndPadRowsOp,
-        rns.SliceRowsOp,
+    operations: tuple[str, ...] = (
+        "fhelium_rns.extract_component",
+        "fhelium_rns.pack_two_components",
+        "fhelium_rns.pack_three_components",
+        "fhelium_rns.scale_and_pad_rows",
+        "fhelium_rns.slice_rows",
     )
 
-    def execute(
+    def lower(
         self,
         invocation: OperationInvocation,
         values: tuple[torch.Tensor, ...],
         resources: tuple[BoundResource, ...],
-        *,
-        in_place: bool,
+        builder: ExecBuilder,
+        /,
     ) -> tuple[torch.Tensor, ...]:
-        del in_place
         if resources:
             raise ValueError("RNS structural operations accept no resources")
-        if invocation.operation_type is rns.SliceRowsOp:
+        if invocation.operation == "fhelium_rns.slice_rows":
             return (
                 values[0].narrow(
                     -2,
@@ -435,7 +434,7 @@ class NativeRnsStructureImplementation(_TensorOperandImplementation):
                     cast(int, invocation.attributes["count"]),
                 ),
             )
-        if invocation.operation_type is rns.ScaleAndPadRowsOp:
+        if invocation.operation == "fhelium_rns.scale_and_pad_rows":
             source, scalars, parameters = values
             result = source.clone()
             rns_ops.montgomery_mul_row_scalars_(result, scalars, parameters)
@@ -447,7 +446,7 @@ class NativeRnsStructureImplementation(_TensorOperandImplementation):
                 )
             )
             return (torch.cat((result, zero), dim=-2),)
-        if invocation.operation_type is rns.ExtractComponentOp:
+        if invocation.operation == "fhelium_rns.extract_component":
             if len(values) != 1:
                 raise ValueError("RNS component extraction requires one value")
             source = values[0]
@@ -459,7 +458,9 @@ class NativeRnsStructureImplementation(_TensorOperandImplementation):
                 )
             return (source[component],)
         expected_count = (
-            3 if invocation.operation_type is rns.PackThreeComponentsOp else 2
+            3
+            if invocation.operation == "fhelium_rns.pack_three_components"
+            else 2
         )
         if len(values) != expected_count:
             raise ValueError(
@@ -474,17 +475,17 @@ class NativeMontgomeryAccumulateImplementation(_TensorOperandImplementation):
 
     name: str = "native-montgomery-accumulate"
     supports_in_place: bool = False
-    operation_types: tuple[type[Operation], ...] = (rns.AddMontgomeryLazyOp,)
+    operations: tuple[str, ...] = ("fhelium_rns.add_montgomery_lazy",)
 
-    def execute(
+    def lower(
         self,
         invocation: OperationInvocation,
         values: tuple[torch.Tensor, ...],
         resources: tuple[BoundResource, ...],
-        *,
-        in_place: bool,
+        builder: ExecBuilder,
+        /,
     ) -> tuple[torch.Tensor, ...]:
-        del invocation, resources, in_place
+        del invocation, resources
         lhs, rhs, parameters = values
         return (rns_ops.add_lazy(lhs, rhs, parameters),)
 

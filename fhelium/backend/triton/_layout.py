@@ -5,13 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from math import prod
 
-from xdsl.dialects.builtin import ArrayAttr, IntegerAttr
-
-from fhelium.ir._operation_structure import (
-    OperationStructure,
-    operation_structure,
-)
-from fhelium.ir.dialects import ckks, rns
+from fhelium.ir._operations import OperationStructure
 
 Shape = tuple[int, ...] | None
 
@@ -22,44 +16,28 @@ GENERATED_LAYOUTS = frozenset(
 
 
 def generated_structure(operation) -> OperationStructure | None:
-    """Return the registered structure of ``operation`` when its layout is in :data:`GENERATED_LAYOUTS`."""
-    structure = operation_structure(operation)
+    """Return the registered structure of a region operation when its layout is in :data:`GENERATED_LAYOUTS`."""
+    structure = operation.structure
     if structure is None or structure.layout not in GENERATED_LAYOUTS:
         return None
     return structure
 
 
-def polynomial_shape(value_type: object) -> ArrayAttr[IntegerAttr] | None:
+def polynomial_shape(state) -> tuple[int, ...] | None:
     """Recover polynomial storage extents from represented value state.
 
-    Ciphertexts and RNS bundles store ``[component?, *batch, prime, coefficient]``.
-    Prime identities determine the row extent; component_count (or components)
-    determines whether storage has a component axis. Missing batch or ring
-    facts leave the shape unresolved.
+    Polynomial bundles store ``[component?, *batch, prime, coefficient]``: prime identities determine the row extent and ``components`` the leading component axis. Missing batch, prime or ring facts leave the shape unresolved.
     """
-    if not isinstance(value_type, (ckks.CiphertextType, rns.RnsBundleType)):
-        return None
-    state = value_type.state.data
     batch, primes = state.get("batch_shape"), state.get("prime_ids")
     ring = state.get("ring_dimension")
-    components = state.get("component_count", state.get("components"))
-    if not (
-        isinstance(batch, ArrayAttr)
-        and isinstance(primes, ArrayAttr)
-        and isinstance(ring, IntegerAttr)
-    ):
+    if batch is None or primes is None or not isinstance(ring, int):
         return None
-    if isinstance(value_type, ckks.CiphertextType) and not isinstance(
-        components, IntegerAttr
-    ):
-        return None
-    return ArrayAttr(
-        (
-            *((components,) if isinstance(components, IntegerAttr) else ()),
-            *batch,
-            IntegerAttr(len(primes), 64),
-            ring,
-        )
+    components = state.get("components")
+    return (
+        *((components,) if isinstance(components, int) else ()),
+        *batch,
+        len(primes),
+        ring,
     )
 
 
@@ -75,7 +53,9 @@ def result_layout(
     reduction = structure.reduction
     if reduction is not None and reduction.stacked is not None:
         # The leading term axis of a stacked operand is reduced away.
-        position = structure.operands("data", "compact").index(reduction.stacked)
+        position = structure.operands("data", "compact").index(
+            reduction.stacked
+        )
         stacked = shapes[position]
         shapes = list(shapes)
         shapes[position] = None if stacked is None else stacked[1:]

@@ -5,11 +5,9 @@ from __future__ import annotations
 _INTERPRETER = r'''
 import sys
 import torch
-from xdsl.dialects.builtin import ArrayAttr, IntegerAttr, StringAttr
-from xdsl.ir import Block
 sys.meta_path[:] = [f for f in sys.meta_path if "editable" not in type(f).__module__]
 sys.path.insert(0, sys.argv[1])
-from fhelium.ir.dialects import fusion, ntt, rns
+from fhelium.backend.fusion import FusedRegion, RegionValue
 from fhelium.backend.ntt._stages import NttStages
 from fhelium.backend.triton._expressions import ExpressionGraph, InputLayout
 from fhelium.backend.triton._ntt import _Endpoint, _Step, _source, _plan_steps
@@ -22,38 +20,36 @@ n, groups, terms = 16, 8, 24
 def bundle(components=None, domain="ntt", rows=None):
     shape = (*((components,) if components is not None else ()), *((rows,) if rows is not None else ()), 1, n)
     state = {
-        "shape": ArrayAttr(IntegerAttr(v, 64) for v in shape),
-        "ring_dimension": IntegerAttr(n, 64),
-        "dtype": StringAttr("torch.int64"),
-        "device": StringAttr("cuda:0"),
-        "polynomial_domain": StringAttr(domain),
-        "residue_representation": StringAttr("montgomery" if domain == "ntt" else "standard"),
+        "shape": shape,
+        "ring_dimension": n,
+        "dtype": "torch.int64",
+        "device": "cuda:0",
+        "polynomial_domain": domain,
+        "residue_representation": "montgomery" if domain == "ntt" else "standard",
     }
     if components is not None:
-        state["components"] = IntegerAttr(components, 64)
-    return rns.RnsBundleType(state)
+        state["components"] = components
+    return state
 
 ct, plain, output = bundle(2), bundle(), bundle(2, "coefficient")
-block = Block(arg_types=(ct, *((ct,) * groups), *((plain,) * (groups * terms)),
-                        rns.RnsParametersType(), plain))
-shared = block.args[0]
-parameters, twiddle = block.args[-2:]
-results = []
-for g in range(groups):
-    value = block.args[1 + g]
-    for j in range(terms):
-        weight = block.args[1 + groups + g * terms + j]
-        product = rns.MultiplyPlaintextOp(shared, weight, parameters, ct)
-        total = rns.AddStandardOp(value, product, parameters, ct)
-        block.add_ops((product, total))
-        value = total.result
-    inverse = ntt.NttMontgomeryToCoefficientStandardOp(value, parameters, output, tables=(twiddle,))
-    block.add_op(inverse)
-    results.append(inverse.result)
-block.add_op(fusion.YieldOp(results))
-outer = Block(arg_types=tuple(v.type for v in block.args))
-region = fusion.FusedOp(outer.args, (output,) * groups, block)
-pointwise_region = region.clone()
+
+def region(inverse):
+    arguments = [RegionValue("polynomial", t) for t in (ct, *((ct,) * groups), *((plain,) * (groups * terms)))]
+    parameters, twiddle = RegionValue("parameters", {}), RegionValue("table", plain)
+    fused = FusedRegion((*arguments, parameters, twiddle), (), (), "triton-ntt-fused")
+    shared = arguments[0]
+    results = []
+    for g in range(groups):
+        value = arguments[1 + g]
+        for j in range(terms):
+            weight = arguments[1 + groups + g * terms + j]
+            (product,) = fused.add("fhelium_rns.multiply_plaintext", (shared, weight, parameters), [("polynomial", ct)], {}).results
+            (value,) = fused.add("fhelium_rns.add_standard", (value, product, parameters), [("polynomial", ct)], {}).results
+        if inverse:
+            (value,) = fused.add("fhelium_ntt.ntt_montgomery_to_coefficient_standard", (value, parameters, twiddle), [("polynomial", output)], {}).results
+        results.append(value)
+    fused.outputs = tuple(results)
+    return fused
 
 q, radix = 97, 1 << 62
 k = (-pow(q, -1, radix)) % radix
@@ -68,7 +64,7 @@ operands += [torch.randint(0, q, (1, n), dtype=torch.int64, generator=generator)
 operands += [parameters_data, twiddle_data]
 
 # Splitting endpoints under a smaller kernel budget preserves every output.
-expression = ExpressionGraph(region)
+expression = ExpressionGraph(region(True))
 data_indices, _ = expression.input_indices
 data = tuple(operands[i] for i in data_indices)
 layouts = tuple(InputLayout(tuple(t.shape), tuple(t.stride()), i <= groups) for i,t in zip(data_indices,data,strict=True))
@@ -76,16 +72,16 @@ graph = expression.bind(layouts)
 step = _Step(tuple(_Endpoint(i, 0, 4, True, True, True) for i in range(groups)))
 schedules = (NttStages(None, ((0, 4, True),)),) * groups
 stores = tuple((value,) for value in graph.outputs)
-kernel = _source(graph, schedules, step, stores, ())
+kernel = _source(graph, schedules, step, stores, (), 2)
 outputs = tuple(torch.empty((2,1,n),dtype=torch.int64) for _ in range(groups))
 arguments = [*(data[i] for i in kernel.inputs), *outputs]
 for _ in range(groups):
     arguments.extend((twiddle_data, *twiddle_data.stride()))
 arguments.extend((parameters_data, *parameters_data.stride(), 62, n, 128, *kernel.scalars))
 compile_endpoint(kernel.source)[(1,1,1)](*arguments, num_warps=4)
-unchanged = _plan_steps(graph, schedules, (step,), stores, graph.outputs, kernel_cost(kernel.source))
+unchanged = _plan_steps(graph, schedules, (step,), stores, graph.outputs, kernel_cost(kernel.source), 2)
 assert unchanged[0] == (step,) and unchanged[4][0].source == kernel.source
-steps, writes, required, prior, kernels = _plan_steps(graph, schedules, (step,), stores, graph.outputs, (256, 1536, 12000))
+steps, writes, required, prior, kernels = _plan_steps(graph, schedules, (step,), stores, graph.outputs, (256, 1536, 12000), 2)
 assert len(steps) > 1 and not any(writes) and not any(prior)
 bounded = tuple(torch.empty_like(t) for t in outputs)
 for part, emitted in zip(steps, kernels, strict=True):
@@ -96,11 +92,7 @@ for part, emitted in zip(steps, kernels, strict=True):
     compile_endpoint(emitted.source)[(1,1,1)](*arguments, num_warps=4)
 assert all(torch.equal(a,b) for a,b in zip(outputs,bounded,strict=True))
 # Pointwise partitions retain complete ordered reductions and every output.
-for op in tuple(pointwise_region.body.block.ops):
-    if isinstance(op, ntt.NttMontgomeryToCoefficientStandardOp):
-        op.result.replace_all_uses_with(op.operands[0])
-        pointwise_region.body.block.erase_op(op)
-expression = ExpressionGraph(pointwise_region)
+expression = ExpressionGraph(region(False))
 data_indices, _ = expression.input_indices
 data = tuple(operands[i] for i in data_indices)
 layouts = tuple(InputLayout(tuple(t.shape), tuple(t.stride()), i <= groups) for i,t in zip(data_indices,data,strict=True))
@@ -133,35 +125,26 @@ assert all(torch.equal(a,b) for a,b in zip(*results,strict=True))
 import inspect
 def weighted(loop, inverse=False):
     plains = (bundle(rows=terms),) if loop == "stacked" else (plain,) * terms
-    arguments = (*((ct,) * terms), *plains, rns.RnsParametersType(), *((plain,) if inverse else ()))
-    block = Block(arg_types=arguments)
-    params = block.args[terms + len(plains)]
+    arguments = [RegionValue("polynomial", t) for t in (*((ct,) * terms), *plains)]
+    params = RegionValue("parameters", {})
+    tables = (RegionValue("table", plain),) if inverse else ()
+    fused = FusedRegion((*arguments, params, *tables), (), (), "triton-ntt-fused")
     if loop == "stacked":
-        value = rns.MontgomeryWeightedSumOp(params, block.args[:terms], (block.args[terms],), ct, plaintext_term_axis=0)
-        block.add_op(value)
-        value = value.result
+        (value,) = fused.add("fhelium_rns.montgomery_weighted_sum", (*arguments, params), [("polynomial", ct)], {"term_count": terms, "plaintext_term_axis": 0}).results
     elif loop:
-        value = rns.MontgomeryWeightedSumOp(params, block.args[:terms], block.args[terms:2 * terms], ct)
-        block.add_op(value)
-        value = value.result
+        (value,) = fused.add("fhelium_rns.montgomery_weighted_sum", (*arguments, params), [("polynomial", ct)], {"term_count": terms}).results
     else:
         value = None
         for j in range(terms):
-            product = rns.MultiplyPlaintextOp(block.args[j], block.args[terms + j], params, ct)
-            block.add_op(product)
+            (product,) = fused.add("fhelium_rns.multiply_plaintext", (arguments[j], arguments[terms + j], params), [("polynomial", ct)], {}).results
             if value is None:
-                value = product.result
+                value = product
             else:
-                total = rns.AddStandardOp(value, product, params, ct)
-                block.add_op(total)
-                value = total.result
+                (value,) = fused.add("fhelium_rns.add_standard", (value, product, params), [("polynomial", ct)], {}).results
     if inverse:
-        transform = ntt.NttMontgomeryToCoefficientStandardOp(value, params, output, tables=(block.args[-1],))
-        block.add_op(transform)
-        value = transform.result
-    block.add_op(fusion.YieldOp((value,)))
-    outer = Block(arg_types=arguments)
-    return fusion.FusedOp(outer.args, (output if inverse else ct,), block)
+        (value,) = fused.add("fhelium_ntt.ntt_montgomery_to_coefficient_standard", (value, params, *tables), [("polynomial", output)], {}).results
+    fused.outputs = (value,)
+    return fused
 owner = torch.randint(0,q,(terms,1,n),dtype=torch.int64,generator=generator)
 weighted_data = tuple(torch.randint(0,q,(2,1,n),dtype=torch.int64,generator=generator) for _ in range(terms)) + tuple(owner[j] for j in range(terms))
 weighted_layouts = tuple(InputLayout(tuple(t.shape),tuple(t.stride()),i<terms,
@@ -192,7 +175,7 @@ for loop in (False,True,"stacked"):
     graph = ExpressionGraph(weighted(loop, True)).bind(layouts)
     step = _Step((_Endpoint(0,0,4,True,True,True),))
     schedule = (NttStages(None, ((0, 4, True),)),)
-    kernel = _source(graph,schedule,step,((graph.outputs[0],),),())
+    kernel = _source(graph,schedule,step,((graph.outputs[0],),),(),2)
     target = torch.empty((2,1,n),dtype=torch.int64)
     args = [*(data[i] for i in kernel.inputs),target,twiddle_data,*twiddle_data.stride(),parameters_data,*parameters_data.stride(),62,n,128,*kernel.scalars]
     compile_endpoint(kernel.source)[(1,1,1)](*args,num_warps=4)
@@ -204,6 +187,10 @@ print("bounded-kernel and weighted-sum residues equal")
 
 def test_bounded_kernels_and_weighted_sums_preserve_unrolled_residues():
     import os
+
+    import pytest
+
+    pytest.importorskip("triton")
     import subprocess
     import sys
     from pathlib import Path

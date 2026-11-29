@@ -19,7 +19,6 @@ __pycache__/
 
 # C extensions
 *.so
-/fhelium/native/torchops/_ops*.pyd
 /fhelium/native/cuda/cuda_info*.pyd
 fhelium/native/torchops/_build_manifest.*.json
 
@@ -34,7 +33,7 @@ release-output/
 downloads/
 eggs/
 .eggs/
-lib/
+/lib/
 lib64/
 parts/
 sdist/
@@ -206,3 +205,4 @@ cython_debug/
 
 # Local agent/dev notes (not tracked)
 dev-docs/
+fhelium/_mlir/

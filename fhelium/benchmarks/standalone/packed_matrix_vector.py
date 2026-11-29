@@ -115,7 +115,8 @@ def prepare_packed_matvec(
         for step in range(matrix.size(0))
     )
     rotation_keys = {
-        step: engine.rotation_key(step) for step in range(1, matrix.size(0))
+        step: engine.rotation_key(step, device=source.data.device)
+        for step in range(1, matrix.size(0))
     }
     return diagonals, rotation_keys
 

@@ -4,15 +4,17 @@
 
 from __future__ import annotations
 
+import weakref
 from fractions import Fraction
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from operator import index as integer_index
-from threading import RLock
-from typing import Literal, TypedDict, cast, overload
+from contextlib import contextmanager
+from functools import wraps
+from threading import RLock, local
+from typing import Literal, TypedDict, TypeVar, cast, overload
 
 import torch
-from xdsl.ir import Operation
 
 from fhelium.backend.assembly import create_builtin_operation_registry
 from fhelium.backend.ckks import (
@@ -29,9 +31,8 @@ from fhelium.backend.rns.context import RnsContext
 from fhelium.backend.rns.format import RnsExecutionFormat
 from fhelium.backend.rns.layout import RnsLayout
 from fhelium.config import CkksConfig, Preset
-from fhelium.eager._key_inventory import KeyInventory
 from fhelium.eager._operation_dispatch import _EagerOperationDispatcher
-from fhelium.eager._validation import CkksValidator
+from fhelium.eager._validation import CkksValidator, require_matching_operands
 from fhelium.errors import MaximumDepthError
 from fhelium.native.wrapper import ckks_ops
 from fhelium.ir.ckks_state import (
@@ -42,14 +43,16 @@ from fhelium.ir.ckks_state import (
     reinterpreted_scale,
     transform_state,
 )
-from fhelium.ir.dialects import ckks, ntt, rns
 from fhelium.backend.random.stream import RandomStream
 from fhelium.utils.rotation import decompose_rotation_step
+from fhelium import knobs
 from fhelium.values import (
     Ciphertext,
     CompressedPlaintext,
     ConjugationKey,
     EncapsulationKey,
+    EvaluationKeyRequirements,
+    EvaluationKeySet,
     KeySwitchKey,
     Plaintext,
     PublicKey,
@@ -58,11 +61,26 @@ from fhelium.values import (
     SecretKey,
 )
 from fhelium.values._scale import coerce_scale
+from fhelium.values.keys import _EvaluationKey
 from fhelium.values.state import (
     ModulusBasis,
     PolynomialDomain,
     ResidueRepresentation,
 )
+
+_Key = TypeVar("_Key", bound=KeySwitchKey)
+
+
+def message_tensor(
+    message: object, device: torch.device | str | None
+) -> torch.Tensor:
+    """``message`` as a Tensor on ``device``; without ``device`` a Tensor stays on its device and other messages use PyTorch's default device."""
+
+    if device is None:
+        if isinstance(message, torch.Tensor):
+            return message
+        device = torch.get_default_device()
+    return torch.as_tensor(message, device=device)
 
 
 def _ciphertext_result(
@@ -96,6 +114,7 @@ def _ciphertext_result(
             if residue_representation is None
             else residue_representation
         ),
+        engine=source._engine,
     )
 
 
@@ -221,6 +240,7 @@ class Engine:
         allow_automatic_key_generation: bool = True,
         allow_automatic_key_replication: bool = False,
         expand_keys: bool = True,
+        keys: EvaluationKeySet | None = None,
     ) -> None:
         """Construct one CKKS lifecycle with lazily created device resources."""
 
@@ -254,12 +274,53 @@ class Engine:
             self._rns_layout,
             self.dtype,
         )
-        self._keys = KeyInventory(self._validator)
-        self._installed_evaluation_keys: dict[str, KeySwitchKey] = {}
+        self._owns_keys = keys is None
+        self._keys = EvaluationKeySet() if keys is None else keys
+        self._secret_key: SecretKey | None = None
+        self._public_key: PublicKey | None = None
+        # Selected key per (role, step, Q rows, device), valid for one version
+        # of the key set.
+        self._selected: dict[tuple[object, ...], KeySwitchKey] = {}
+        self._selected_version = -1
+        # Keys validated against this Engine, and keys generated under the
+        # current and replaced secret keys, by object id.
+        self._trusted: dict[int, weakref.ref] = {}
+        self._generated: dict[int, weakref.ref] = {}
+        self._retired: dict[int, weakref.ref] = {}
+        # Expansions of compact keys in the set under ``expand_keys``.
+        self._expanded: dict[int, tuple[weakref.ref, KeySwitchKey]] = {}
         self._key_replicas: dict[
             tuple[int, int, int, torch.device],
             PublicKey | SecretKey | KeySwitchKey,
         ] = {}
+        self._capture_hooks = _CaptureHooks()
+
+    @contextmanager
+    def capture_hook(self, handler: CaptureHandler) -> Iterator[None]:
+        """Route this thread's value operations on this Engine to ``handler``.
+
+        While the context is active, a call ``engine.name(*args, **kwargs)`` of
+        an operation in ``CAPTURED_OPERATIONS`` returns
+        ``handler(name, args, kwargs)``; when the handler returns
+        ``NotImplemented``, the operation runs as usual. Other threads and other
+        Engines are unaffected. Hooks nest; leaving the context restores the
+        enclosing handler.
+        """
+
+        hooks = self._capture_hooks
+        previous = hooks.handler
+        hooks.handler = handler
+        try:
+            yield
+        finally:
+            hooks.handler = previous
+
+    def captured(self, name: str, *args: object, **kwargs: object) -> object:
+        """Return the active capture handler's result for ``name`` called with ``args`` and ``kwargs``, or ``NotImplemented`` when no handler is active or the handler declines."""
+        handler = self._capture_hooks.handler
+        return (
+            NotImplemented if handler is None else handler(name, args, kwargs)
+        )
 
     def _dispatcher_for(
         self,
@@ -299,7 +360,7 @@ class Engine:
         )
         if normalized == 0:
             return ()
-        installed = self._keys.rotation_keys
+        installed = dict.fromkeys(self._keys.rotation_steps())
         if normalized in installed or self.allow_automatic_key_generation:
             return (normalized,)
         return tuple(
@@ -419,7 +480,7 @@ class Engine:
 
     def _execute(
         self,
-        operation_type: type[Operation],
+        operation: str,
         *inputs: torch.Tensor,
         attributes: Mapping[str, object] | None = None,
         bases: Sequence[str | None] = (),
@@ -431,16 +492,16 @@ class Engine:
         """Dispatch one operation through the input device's resource bundle."""
 
         dispatcher = self._dispatcher_for(inputs[0].device)
-        if operation_type in {
-            ckks.AddScalarOp,
-            ckks.EncodeOp,
-            ckks.PrepareCompressedPlaintextOp,
-            ckks.EncryptOp,
-            ckks.MultiplyScalarOp,
+        if operation in {
+            "fhelium_ckks.add_scalar",
+            "fhelium_ckks.encode",
+            "fhelium_ckks.prepare_compressed",
+            "fhelium_ckks.encrypt",
+            "fhelium_ckks.multiply_scalar",
         }:
             with dispatcher.random_lock:
                 return dispatcher.execute(
-                    operation_type,
+                    operation,
                     *inputs,
                     attributes=attributes,
                     bases=bases,
@@ -450,7 +511,7 @@ class Engine:
                     in_place=in_place,
                 )
         return dispatcher.execute(
-            operation_type,
+            operation,
             *inputs,
             attributes=attributes,
             bases=bases,
@@ -734,6 +795,58 @@ class Engine:
                 p_prime_ids=p_prime_ids,
             )
 
+    def declare_key(
+        self,
+        role: type[RotationKey]
+        | type[RelinearizationKey]
+        | type[ConjugationKey],
+        *,
+        rotation_step: int | None = None,
+        source_depth: int = 0,
+        digit_prime_ids: tuple[tuple[int, ...], ...] | None = None,
+        p_prime_ids: tuple[int, ...] | None = None,
+    ) -> KeySwitchKey:
+        r"""Return a key of ``role`` with the layout the matching ``create_*_key`` call generates, without key data.
+
+        The key's ``data`` is a Tensor on the ``meta`` device of shape ``[key_digit, 2, QP_limb, N]`` and the Engine's residue dtype; ``prime_ids`` and ``digit_prime_ids`` are the rows and digit partition that :meth:`create_rotation_key`, :meth:`create_relinearization_key` or :meth:`create_conjugation_key` selects for the same ``source_depth``, ``digit_prime_ids`` and ``p_prime_ids``. :func:`fhelium.compile.compile` (through ``prepare``) and :func:`fhelium.compile.export` compile against declared keys; a declared key binds no data, so calls bind generated keys of the same role and layout in its place, for example with ``fc.load(keys=...)`` or :meth:`fhelium.compile.LoadedFunction.bind_key`. ``rotation_step`` is required for a :class:`RotationKey` and normalized modulo the slot count as in key generation.
+        """
+        from fhelium.backend.ckks.crypto._key_generation import (
+            key_switch_key_layout,
+        )
+
+        layout = key_switch_key_layout(
+            self.config,
+            self._rns_layout,
+            source_depth=source_depth,
+            digit_prime_ids=digit_prime_ids,
+            p_prime_ids=p_prime_ids,
+        )
+        data = torch.empty(
+            (
+                len(layout["digit_prime_ids"]),
+                2,
+                len(layout["prime_ids"]),
+                self.config.N,
+            ),
+            dtype=self.dtype,
+            device="meta",
+        )
+        if role is RotationKey:
+            if rotation_step is None:
+                raise ValueError("A declared RotationKey needs rotation_step")
+            return RotationKey(
+                data=data,
+                **layout,
+                rotation_step=RotationKey.normalize_step(
+                    rotation_step, ring_dimension=self.config.N
+                ),
+            )
+        if role not in (RelinearizationKey, ConjugationKey):
+            raise ValueError(
+                f"declare_key declares RotationKey, RelinearizationKey or ConjugationKey, not {role!r}"
+            )
+        return role(data=data, **layout)
+
     @staticmethod
     def _key_replica_token(
         key: PublicKey | SecretKey | KeySwitchKey,
@@ -779,32 +892,10 @@ class Engine:
         """Return whether the Engine inventory owns a key's lifecycle."""
 
         return (
-            key is self._keys.secret_key
-            or key is self._keys.public_key
-            or (
-                key is self._keys.relinearization_key
-                or key is self._keys.conjugation_key
-                or any(
-                    key is rotation_key
-                    for rotation_key in self._keys.rotation_keys.values()
-                )
-                or any(
-                    key is installed
-                    for installed in self._installed_evaluation_keys.values()
-                )
-            )
+            key is self._secret_key
+            or key is self._public_key
+            or any(key is entry for entry in self._keys)
         )
-
-    def _discard_key_replicas(
-        self,
-        key: PublicKey | SecretKey | KeySwitchKey,
-    ) -> None:
-        key_id = id(key)
-        self._key_replicas = {
-            token: replica
-            for token, replica in self._key_replicas.items()
-            if token[0] != key_id
-        }
 
     def plaintext(
         self,
@@ -829,9 +920,8 @@ class Engine:
             self.config.scale_at(depth) if scale is None else scale,
             value_name="Plaintext",
         )
-        target = torch.get_default_device() if device is None else device
         return Plaintext(
-            message=torch.as_tensor(message, device=target).detach().clone(),
+            message=message_tensor(message, device).detach().clone(),
             depth=depth,
             scale=actual_scale,
         )
@@ -849,7 +939,7 @@ class Engine:
         For the configured embedding $\sigma$, message $m$, and this value's actual
         scale $\Delta$, the returned polynomial is
         $a=\operatorname{RandRound}(\Delta\sigma^{-1}(m))$.  The method dispatches
-        ``ckks.EncodeOp`` to ``native-ckks-encode`` and returns coefficient-domain
+        ``fhelium_ckks.encode`` to ``native-ckks-encode`` and returns coefficient-domain
         ``integer_coefficients`` state at ``depth``; no RNS prime rows exist yet.
         ``scale`` defaults to the configured scale of ``depth``."""
 
@@ -859,13 +949,11 @@ class Engine:
             self.config.scale_at(depth) if scale is None else scale,
             value_name="encode scale",
         )
-        target = torch.get_default_device() if device is None else device
-        message_tensor = torch.as_tensor(message, device=target)
         coefficients = cast(
             torch.Tensor,
             self._execute(
-                ckks.EncodeOp,
-                message_tensor,
+                "fhelium_ckks.encode",
+                message_tensor(message, device),
                 attributes={"depth": depth, "scale": actual_scale},
             ),
         )
@@ -905,8 +993,7 @@ class Engine:
         """
         from fhelium.backend.ckks.codec._periodic import periodic_extent
 
-        target = torch.get_default_device() if device is None else device
-        values = torch.as_tensor(message, device=target)
+        values = message_tensor(message, device)
         if values.ndim == 0:
             values = values.reshape(1)
         periodic_extent(
@@ -926,7 +1013,7 @@ class Engine:
         output = cast(
             torch.Tensor | tuple[torch.Tensor, torch.Tensor],
             self._execute(
-                ckks.PrepareCompressedPlaintextOp,
+                "fhelium_ckks.prepare_compressed",
                 values,
                 attributes={
                     "depth": depth,
@@ -968,7 +1055,7 @@ class Engine:
 
         At plaintext depth $\ell$, every coefficient $a_j$ becomes
         $a_j\bmod q_i$ in each active Q row and, for ``QP``,
-        $a_j\bmod p_i$ in each special P row.  ``ckks.IntegerCoefficientsToRnsOp``
+        $a_j\bmod p_i$ in each special P row.  ``fhelium_ckks.integer_coefficients_to_rns``
         dispatches to ``native-ckks-integer-coefficients-to-rns``.  The result is
         coefficient-domain standard RNS with unchanged depth and actual scale."""
 
@@ -988,7 +1075,7 @@ class Engine:
         data = cast(
             torch.Tensor,
             self._execute(
-                ckks.IntegerCoefficientsToRnsOp,
+                "fhelium_ckks.integer_coefficients_to_rns",
                 plaintext.data,
                 attributes={
                     "depth": plaintext.depth,
@@ -1020,8 +1107,8 @@ class Engine:
     ) -> Plaintext:
         r"""Prepare a plaintext for modular addition to component zero.
 
-        The method first issues ``ckks.IntegerCoefficientsToRnsOp`` as needed,
-        then ``rns.StandardToMontgomeryOp``. ``polynomial_domain="ntt"`` also
+        The method first issues ``fhelium_ckks.integer_coefficients_to_rns`` as needed,
+        then ``fhelium_rns.standard_to_montgomery``. ``polynomial_domain="ntt"`` also
         transforms the prepared polynomial for direct addition to an
         NTT/Montgomery ciphertext. Message, depth, actual scale, and requested
         Q or QP rows are unchanged."""
@@ -1049,9 +1136,9 @@ class Engine:
         r"""Prepare a plaintext for pointwise NTT ciphertext multiplication.
 
         After addition preparation, the method dispatches
-        ``ntt.CoefficientMontgomeryToNttMontgomeryOp``.  Every active-prime polynomial
+        ``fhelium_ntt.coefficient_montgomery_to_ntt_montgomery``.  Every active-prime polynomial
         is transformed while retaining its Montgomery factor.  Depth and plaintext
-        actual scale remain unchanged for the eventual ``rns.MultiplyPlaintextOp``."""
+        actual scale remain unchanged for the eventual ``fhelium_rns.multiply_plaintext``."""
 
         addition_ready = self.prepare_plaintext_for_addition(
             plaintext,
@@ -1081,7 +1168,7 @@ class Engine:
         added to component zero.  Multiplication retains a supplied plaintext scale or,
         with ``default_scale``, uses the configured scale of the ciphertext depth for a
         message/static value; its scale later
-        multiplies the ciphertext scale.  This Eager method composes ``ckks.EncodeOp``
+        multiplies the ciphertext scale.  This Eager method composes ``fhelium_ckks.encode``
         and registered RNS/NTT transitions."""
 
         if type(ciphertext) is not Ciphertext:
@@ -1215,7 +1302,7 @@ class Engine:
         For coefficient polynomial $a$ at actual scale $\Delta$, the result is
         $\sigma(a/\Delta)$, restricted to the configured number of slots.
         ``is_real`` takes the real part after embedding.  The method dispatches
-        ``ckks.DecodeOp`` to ``native-ckks-decode``; RNS plaintexts must first be
+        ``fhelium_ckks.decode`` to ``native-ckks-decode``; RNS plaintexts must first be
         reconstructed to bounded coefficient data."""
 
         if device is not None:
@@ -1242,7 +1329,7 @@ class Engine:
         return cast(
             torch.Tensor,
             self._execute(
-                ckks.DecodeOp,
+                "fhelium_ckks.decode",
                 plaintext.data,
                 attributes={
                     "scale": plaintext.scale,
@@ -1262,7 +1349,7 @@ class Engine:
         r"""Encrypt an integer coefficient plaintext under a public key.
 
         For public key $(k_0,k_1)$, sampled binary $v$, and errors $e_0,e_1$,
-        ``ckks.EncryptOp`` computes
+        ``fhelium_ckks.encrypt`` computes
         $(c_0,c_1)=(k_0v+a+e_0,\ k_1v+e_1)$ modulo each active prime.  The
         ``native-ckks-encrypt`` implementation returns a CT2 Q or QP
         ciphertext with the plaintext's depth and actual scale.
@@ -1275,7 +1362,7 @@ class Engine:
         if device is not None:
             plaintext = plaintext.to(device)
         target = plaintext.device
-        key = self.public_key if public_key is None else public_key
+        key = self._public_for(target) if public_key is None else public_key
         key = cast(
             PublicKey,
             self._key_on_device(
@@ -1299,7 +1386,7 @@ class Engine:
         data = cast(
             torch.Tensor,
             self._execute(
-                ckks.EncryptOp,
+                "fhelium_ckks.encrypt",
                 plaintext.data,
                 key.data,
                 attributes={
@@ -1323,6 +1410,7 @@ class Engine:
             polynomial_domain=output_domain,
             modulus_basis=basis,
             residue_representation=output_residues(output_domain),
+            engine=self,
         )
 
     def decrypt(
@@ -1345,7 +1433,7 @@ class Engine:
         if device is not None:
             ciphertext = ciphertext.to(device)
         target = ciphertext.device
-        key = self.secret_key if secret_key is None else secret_key
+        key = self._secret_for(target) if secret_key is None else secret_key
         key = cast(
             SecretKey,
             self._key_on_device(
@@ -1359,7 +1447,7 @@ class Engine:
         coefficients = cast(
             torch.Tensor,
             self._execute(
-                ckks.DecryptOp,
+                "fhelium_ckks.decrypt",
                 ciphertext.data,
                 key.data,
                 attributes={
@@ -1395,7 +1483,7 @@ class Engine:
 
         This composes ``encode`` and ``encrypt``: it forms
         $a=\operatorname{RandRound}(\Delta\sigma^{-1}(m))$, then encrypts $a$ as
-        a randomized CT2 value through ``ckks.EncodeOp`` and ``ckks.EncryptOp``.  The
+        a randomized CT2 value through ``fhelium_ckks.encode`` and ``fhelium_ckks.encrypt``.  The
         output records the selected depth, actual scale, public-key basis, and
         coefficient/standard representation."""
 
@@ -1416,7 +1504,7 @@ class Engine:
     ) -> torch.Tensor:
         r"""Decrypt a ciphertext phase and decode its CKKS slots.
 
-        This composes ``ckks.DecryptOp`` with ``ckks.DecodeOp``.  It reconstructs an
+        This composes ``fhelium_ckks.decrypt`` with ``fhelium_ckks.decode``.  It reconstructs an
         approximate coefficient polynomial $a$, then returns
         $\sigma(a/\Delta)$ using the ciphertext's actual scale $\Delta$.
         ``is_real`` projects the decoded slots to their real parts."""
@@ -1486,161 +1574,356 @@ class Engine:
 
     @property
     def expand_keys(self) -> bool:
-        """Whether generated and installed keys hold their uniform component."""
+        """Whether key-switching keys that this Engine generates hold their uniform component."""
 
         return self._expand_keys
 
-    def install_evaluation_key(self, symbol: str, key: KeySwitchKey) -> None:
-        """Install one validated evaluation key under an inventory name.
+    @property
+    def keys(self) -> EvaluationKeySet:
+        """The evaluation keys that this Engine's operations select from.
 
-        With ``expand_keys`` a compact key, such as one returned by
-        :func:`fhelium.load_value`, is replaced by its expansion on its device
-        (:meth:`KeySwitchKey.expand`); the supplied object is unchanged.
+        Relinearization, rotation and conjugation select a key of the
+        operation's role, rotation step, Q rows and device from this set
+        (:meth:`EvaluationKeySet.select_rotations`). When none matches, a key
+        on another device is copied to the operation's device under
+        ``allow_automatic_key_replication``, otherwise a key is generated
+        from :attr:`secret_key` under ``allow_automatic_key_generation``;
+        either result is added to this set. With both disabled the operation
+        raises :class:`KeyError` naming the missing key. Keys enter
+        operations after one validation against this Engine's configuration.
+        The set is the one passed as ``Engine(keys=...)`` or, without it, an
+        empty set that this Engine created.
         """
 
-        previous = self._installed_evaluation_keys.get(symbol)
-        if previous is not None and previous is not key:
-            self._discard_key_replicas(previous)
-        if self._expand_keys:
-            key = key.expand()
-        self._validator.validate_key_switch_key(key)
-        if isinstance(key, RelinearizationKey):
-            self._keys.set_relinearization_key(key)
-        elif isinstance(key, ConjugationKey):
-            self._keys.set_conjugation_key(key)
-        elif isinstance(key, RotationKey):
-            self._keys.set_rotation_key(key, step=key.rotation_step)
-        self._installed_evaluation_keys[symbol] = key
-
-    def remove_evaluation_key(self, symbol: str) -> None:
-        """Remove one installed evaluation-key binding if present."""
-
-        removed = self._installed_evaluation_keys.pop(symbol, None)
-        if removed is not None:
-            self._discard_key_replicas(removed)
-        if symbol == "relinearization-key" and isinstance(
-            removed,
-            RelinearizationKey,
-        ):
-            if self._keys.relinearization_key is removed:
-                self._keys.set_relinearization_key(None)
-        elif symbol == "conjugation-key" and isinstance(
-            removed,
-            ConjugationKey,
-        ):
-            if self._keys.conjugation_key is removed:
-                self._keys.set_conjugation_key(None)
-        elif isinstance(removed, RotationKey) and symbol == (
-            f"rotation-key:{removed.rotation_step}"
-        ):
-            if self._keys.rotation_key(removed.rotation_step) is removed:
-                self._keys.set_rotation_key(
-                    None,
-                    step=removed.rotation_step,
-                )
+        return self._keys
 
     @property
     def secret_key(self) -> SecretKey:
-        """Return the installed secret key, generating one when permitted."""
+        """Return the installed secret key, generating one on PyTorch's default device when permitted."""
 
-        key = self._keys.secret_key
+        return self._secret_for(torch.get_default_device())
+
+    def _secret_for(self, device: torch.device) -> SecretKey:
+        """The installed secret key; a missing key is generated on ``device``, the device of the operation that needs it, when permitted."""
+
+        key = self._secret_key
         if key is None:
             if not self.allow_automatic_key_generation:
                 raise RuntimeError("Secret-key generation is disabled")
-            key = self.create_secret_key()
+            key = self.create_secret_key(device=device)
             self.set_secret_key(key)
         return key
 
-    def set_secret_key(self, key: SecretKey | None) -> None:
-        """Install or remove the secret key and invalidate dependent keys."""
+    def _public_for(self, device: torch.device) -> PublicKey:
+        key = self._public_key
+        if key is None:
+            key = self.create_public_key(
+                self._secret_for(device), device=device
+            )
+            self._public_key = key
+        return key
 
-        if key is self._keys.secret_key:
+    def set_secret_key(self, key: SecretKey | None) -> None:
+        """Install or remove the secret key.
+
+        The public key is removed. When this Engine created :attr:`keys`,
+        the set is cleared; an application-owned set keeps its entries, and
+        operations stop selecting the keys this Engine generated under the
+        previous secret key.
+        """
+
+        if key is self._secret_key:
             return
-        self._installed_evaluation_keys.clear()
+        if key is not None:
+            self._validator.validate_secret_key(key)
+        self._secret_key = key
+        self._public_key = None
         self._key_replicas.clear()
-        self._keys.set_secret_key(key)
+        self._selected.clear()
+        self._expanded.clear()
+        if self._owns_keys:
+            self._keys.clear()
+        else:
+            self._retired.update(self._generated)
+        self._generated = {}
 
     @property
     def public_key(self) -> PublicKey:
         """Return the installed public key, generating one when absent."""
 
-        key = self._keys.public_key
-        if key is None:
-            key = self.create_public_key(self.secret_key)
-            self._keys.set_public_key(key)
-        return key
+        return self._public_for(torch.get_default_device())
 
     def set_public_key(self, key: PublicKey | None) -> None:
         """Install or remove the public encryption key."""
 
+        if key is not None:
+            self._validator.validate_public_key(key)
         self._key_replicas.clear()
-        self._keys.set_public_key(key)
+        self._public_key = key
 
     @property
     def relinearization_key(self) -> RelinearizationKey:
-        """Return installed relinearization material, generating it when absent."""
+        """Return the relinearization key that a depth-0 operation on PyTorch's default device selects from :attr:`keys`, adding one as such an operation would."""
 
-        key = self._keys.relinearization_key
-        if key is None:
-            if not self.allow_automatic_key_generation:
-                raise KeyError("No relinearization key is installed")
-            key = self.create_relinearization_key(self.secret_key)
-            self.set_relinearization_key(key)
-        return key
+        return cast(
+            RelinearizationKey,
+            self._evaluation_key(
+                RelinearizationKey,
+                None,
+                self.config.q_bases[0],
+                torch.get_default_device(),
+            ),
+        )
 
-    def set_relinearization_key(
-        self,
-        key: RelinearizationKey | None,
-    ) -> None:
-        """Install or remove relinearization material."""
+    def rotation_key(
+        self, step: int, *, device: torch.device | str | None = None
+    ) -> RotationKey:
+        """Return the key for rotation ``step`` that a depth-0 operation on ``device`` (default PyTorch's default device) selects from :attr:`keys`, adding one as such an operation would."""
 
-        symbol = "relinearization-key"
-        if key is None:
-            self.remove_evaluation_key(symbol)
-            self._keys.set_relinearization_key(None)
-            return
-        self.install_evaluation_key(symbol, key)
-
-    @property
-    def rotation_keys(self) -> dict[int, RotationKey]:
-        """Return the normalized rotation-key map."""
-
-        return self._keys.rotation_keys
-
-    def rotation_key(self, step: int) -> RotationKey:
-        """Return rotation material for `step`, generating it when permitted."""
-
-        key = self._keys.rotation_key(step)
-        if key is None:
-            if not self.allow_automatic_key_generation:
-                raise KeyError(f"No rotation key is installed for step {step}")
-            key = self.create_rotation_key(step, self.secret_key)
-            self.set_rotation_key(key)
-        return key
-
-    def set_rotation_key(self, key: RotationKey) -> None:
-        """Install a key under its normalized self-described rotation step."""
-
-        self.install_evaluation_key(
-            f"rotation-key:{key.rotation_step}",
-            key,
+        return cast(
+            RotationKey,
+            self._evaluation_key(
+                RotationKey,
+                RotationKey.normalize_step(
+                    step, ring_dimension=self.ring_dimension
+                ),
+                self.config.q_bases[0],
+                torch.get_default_device()
+                if device is None
+                else torch.device(device),
+            ),
         )
 
     @property
-    def conjugation_key(self) -> ConjugationKey | None:
-        """Return installed conjugation material, if any."""
+    def conjugation_key(self) -> ConjugationKey:
+        """Return the conjugation key that a depth-0 operation on PyTorch's default device selects from :attr:`keys`, adding one as such an operation would."""
 
-        return self._keys.conjugation_key
+        return cast(
+            ConjugationKey,
+            self._evaluation_key(
+                ConjugationKey,
+                None,
+                self.config.q_bases[0],
+                torch.get_default_device(),
+            ),
+        )
 
-    def set_conjugation_key(self, key: ConjugationKey | None) -> None:
-        """Install or remove conjugation material."""
+    def create_keys(
+        self,
+        requirements: EvaluationKeyRequirements,
+        secret_key: SecretKey | None = None,
+        *,
+        device: torch.device | str | None = None,
+    ) -> EvaluationKeySet:
+        """Generate the evaluation keys that ``requirements`` names and return them as a new set.
 
-        symbol = "conjugation-key"
-        if key is None:
-            self.remove_evaluation_key(symbol)
-            self._keys.set_conjugation_key(None)
+        Keys are generated from ``secret_key`` (default :attr:`secret_key`)
+        at the full depth-0 layout on ``device`` (default PyTorch's default
+        device), one relinearization key, one conjugation key and one key per
+        normalized rotation step as required. The result can be passed as
+        ``Engine(keys=...)`` or merged with ``engine.keys.update(...)``;
+        requirements come from :meth:`fhelium.compile.CompiledCallable.required_keys`
+        or are written by the application.
+        """
+
+        secret = self.secret_key if secret_key is None else secret_key
+        target = (
+            torch.get_default_device()
+            if device is None
+            else torch.device(device)
+        )
+        result = EvaluationKeySet()
+        if requirements.requires_relinearization:
+            result.add(self.create_relinearization_key(secret, device=target))
+        steps = {
+            RotationKey.normalize_step(step, ring_dimension=self.ring_dimension)
+            for step in requirements.rotation_steps
+        }
+        for step in sorted(steps - {0}):
+            result.add(self.create_rotation_key(step, secret, device=target))
+        if requirements.requires_conjugation:
+            result.add(self.create_conjugation_key(secret, device=target))
+        return result
+
+    def _trust(self, key: KeySwitchKey) -> None:
+        """Validate ``key`` against this Engine the first time an operation uses it."""
+
+        entry = self._trusted.get(id(key))
+        if entry is not None and entry() is key:
             return
-        self.install_evaluation_key(symbol, key)
+        self._validator.validate_key_switch_key(key)
+        self._remember(self._trusted, key)
+
+    @staticmethod
+    def _remember(table: dict[int, weakref.ref], key: KeySwitchKey) -> None:
+        identity = id(key)
+        table[identity] = weakref.ref(
+            key,
+            lambda _, table=table, identity=identity: table.pop(identity, None),
+        )
+
+    def _evaluation_key(
+        self,
+        role: type[_Key],
+        step: int | None,
+        rows: tuple[int, ...],
+        device: torch.device,
+    ) -> _Key:
+        """Select, copy or generate the key of ``role`` (and normalized ``step``) for Q ``rows`` on ``device``."""
+
+        keys = self._keys
+        if self._selected_version != keys._version:
+            self._selected.clear()
+            self._selected_version = keys._version
+        token = (role, step, rows, device)
+        key = self._selected.get(token)
+        if key is not None:
+            return cast(_Key, key)
+        key = self._select(role, step, rows, device)
+        if key is None:
+            key = self._provide(role, step, rows, device)
+            self._selected.clear()
+            self._selected_version = keys._version
+        else:
+            self._trust(key)
+            if self._expand_keys and not key.is_expanded:
+                key = self._expansion(key)
+        self._selected[token] = key
+        return cast(_Key, key)
+
+    def _expansion(self, key: KeySwitchKey) -> KeySwitchKey:
+        """The expansion of a compact ``key`` of :attr:`keys`, kept while ``key`` is alive."""
+
+        entry = self._expanded.get(id(key))
+        if entry is not None and entry[0]() is key:
+            return entry[1]
+        expanded = key.expand()
+        identity = id(key)
+        self._expanded[identity] = (
+            weakref.ref(
+                key,
+                lambda _, table=self._expanded, identity=identity: table.pop(
+                    identity, None
+                ),
+            ),
+            expanded,
+        )
+        self._remember(self._trusted, expanded)
+        return expanded
+
+    def _select(
+        self,
+        role: type[KeySwitchKey],
+        step: int | None,
+        rows: tuple[int, ...],
+        device: torch.device,
+    ) -> KeySwitchKey | None:
+        pool = self._keys
+        if self._retired:
+            pool = EvaluationKeySet(
+                key
+                for key in pool
+                if (entry := self._retired.get(id(key))) is None
+                or entry() is not key
+            )
+        facts = {
+            "q_prime_ids": rows,
+            "ring_dimension": self.config.N,
+            "dtype": self.dtype,
+            "device": device,
+        }
+        if role is RotationKey:
+            return pool.rotation(cast(int, step), **facts)
+        if role is RelinearizationKey:
+            return pool.select_relinearization(**facts)
+        return pool.select_conjugation(**facts)
+
+    def _provide(
+        self,
+        role: type[KeySwitchKey],
+        step: int | None,
+        rows: tuple[int, ...],
+        device: torch.device,
+    ) -> KeySwitchKey:
+        """Copy a matching key from another device or generate one, and add it to :attr:`keys`."""
+
+        if self.allow_automatic_key_replication:
+            devices = dict.fromkeys(
+                key.device for key in self._keys if isinstance(key, role)
+            )
+            for other in devices:
+                found = (
+                    None
+                    if other == device
+                    else self._select(role, step, rows, other)
+                )
+                if found is not None:
+                    self._trust(found)
+                    replica = cast(_EvaluationKey, found.to(device))
+                    self._remember(self._trusted, replica)
+                    self._keys.add(replica)
+                    return replica
+        name = (
+            f"rotation key for step {step}"
+            if role is RotationKey
+            else f"{role.__name__}"
+        )
+        if not self.allow_automatic_key_generation:
+            steps = sorted(self._keys.rotation_steps())
+            raise KeyError(
+                f"engine.keys has no {name} for Q rows of depth "
+                f"{self._depth_of(rows)} on {device}"
+                + (
+                    f"; it holds rotation steps {steps}"
+                    if role is RotationKey
+                    else ""
+                )
+                + ". Add the key to engine.keys, for example from "
+                "engine.create_keys(requirements), or enable "
+                "allow_automatic_key_generation."
+            )
+        secret = self._secret_for(device)
+        if role is RotationKey:
+            key: KeySwitchKey = self.create_rotation_key(
+                cast(int, step), secret, device=device
+            )
+        elif role is RelinearizationKey:
+            key = self.create_relinearization_key(secret, device=device)
+        else:
+            key = self.create_conjugation_key(secret, device=device)
+        self._remember(self._trusted, key)
+        self._remember(self._generated, key)
+        self._keys.add(key)
+        log = knobs.logger("keys")
+        if log is not None:
+            log.info(
+                "generated %s on %s (%.1f MiB); engine.keys holds %d keys",
+                name,
+                device,
+                key.nbytes / 2**20,
+                len(self._keys),
+            )
+        return key
+
+    def _depth_of(self, rows: tuple[int, ...]) -> int:
+        return (
+            self.config.q_bases.index(rows)
+            if rows in self.config.q_bases
+            else -1
+        )
+
+    def attach(self, ciphertext: Ciphertext) -> Ciphertext:
+        """Bind ``ciphertext`` to this Engine for its operators and return it.
+
+        Values that an Engine produces are bound already; a ciphertext that
+        was deserialized or received from another process is validated
+        against this Engine's configuration and bound. The binding holds this
+        Engine, its keys and tables alive while the ciphertext is.
+        """
+
+        self._validator.validate_ciphertext(ciphertext)
+        ciphertext._engine = self
+        return ciphertext
 
     def validate_ciphertext(self, value: Ciphertext) -> None:
         """Validate a ciphertext against this runtime's complete RNS layout."""
@@ -1675,7 +1958,7 @@ class Engine:
             first.generated_rounds,
         )
         for key in keys:
-            self._validator.validate_key_switch_key(key)
+            self._trust(key)
             if (
                 key.prime_ids,
                 key.digit_prime_ids,
@@ -1786,11 +2069,12 @@ class Engine:
         $c'_j=c^{(lhs)}_j+c^{(rhs)}_j\pmod {q_i}$, where a component beyond an
         operand's count is zero; the result has the larger component count, so
         a three-component product and a two-component ciphertext add without
-        relinearization.  The method dispatches ``rns.AddStandardOp`` to
+        relinearization.  The method dispatches ``fhelium_rns.add_standard`` to
         ``native-rns-linear``.  Depth, prime rows, polynomial domain, residue
         representation, and actual scale are preserved; ``inplace=True`` writes
         the result into ``lhs``, whose component count must not be smaller."""
 
+        require_matching_operands("add", lhs, rhs, scale=True, components=False)
         bases = self._operand_bases(lhs, rhs)
         lhs_count, rhs_count = lhs.data.size(0), rhs.data.size(0)
         if lhs_count != rhs_count:
@@ -1802,7 +2086,7 @@ class Engine:
             data = wide.data if inplace else wide.data.clone()
             count = narrow.data.size(0)
             self._execute(
-                rns.AddStandardOp,
+                "fhelium_rns.add_standard",
                 data[:count],
                 narrow.data,
                 prime_ids=lhs.prime_ids,
@@ -1815,7 +2099,7 @@ class Engine:
         data = cast(
             torch.Tensor,
             self._execute(
-                rns.AddStandardOp,
+                "fhelium_rns.add_standard",
                 lhs.data,
                 rhs.data,
                 prime_ids=lhs.prime_ids,
@@ -1830,7 +2114,7 @@ class Engine:
     def add_(self, lhs: Ciphertext, rhs: Ciphertext) -> Ciphertext:
         r"""Add $rhs$ componentwise into $lhs$ and return $lhs$.
 
-        This is the in-place form of ``add`` and dispatches ``rns.AddStandardOp``.
+        This is the in-place form of ``add`` and dispatches ``fhelium_rns.add_standard``.
         All represented state is preserved."""
 
         return self.add(lhs, rhs, inplace=True)
@@ -1844,7 +2128,7 @@ class Engine:
     ) -> Ciphertext:
         r"""Add a quantized real scalar to the constant coefficient of $c_0$.
 
-        For scalar $u$ and scalar scale $\delta$, ``ckks.AddScalarOp`` samples
+        For scalar $u$ and scalar scale $\delta$, ``fhelium_ckks.add_scalar`` samples
         $k=\operatorname{RandRound}(u\delta)$ and adds $k\bmod q_i$ to component
         zero's constant coefficient in every active row.  The ciphertext actual scale
         $\Delta$ stays unchanged, so its decoded increment is $k/\Delta$;
@@ -1864,7 +2148,7 @@ class Engine:
         data = cast(
             torch.Tensor,
             self._execute(
-                ckks.AddScalarOp,
+                "fhelium_ckks.add_scalar",
                 ciphertext.data,
                 attributes={
                     "scalar": float(scalar),
@@ -1883,7 +2167,7 @@ class Engine:
         r"""Sum a non-empty sequence by repeated modular ciphertext addition.
 
         The method clones the first value and repeatedly dispatches
-        ``rns.AddStandardOp``.  Mathematically each output component is
+        ``fhelium_rns.add_standard``.  Mathematically each output component is
         $\sum_t c^{(t)}_j\pmod {q_i}$.  Compatible depth, rows, representation,
         component count, and actual scale are preserved."""
 
@@ -1906,7 +2190,7 @@ class Engine:
     ) -> Ciphertext:
         r"""Reduce one batch axis by modular ciphertext addition.
 
-        ``rns.SumStandardBatchOp`` computes, for every component $j$, prime row
+        ``fhelium_rns.sum_standard_batch`` computes, for every component $j$, prime row
         $q_i$, and coefficient, the sum of the selected axis with each partial
         sum reduced to $[0,q_i)$:
         $c'_j=\sum_k c^{(k)}_j\bmod q_i$.  The operation equals any association
@@ -1926,7 +2210,7 @@ class Engine:
         data = cast(
             torch.Tensor,
             self._execute(
-                rns.SumStandardBatchOp,
+                "fhelium_rns.sum_standard_batch",
                 batch.data,
                 attributes={"dim": data_dim},
                 prime_ids=batch.prime_ids,
@@ -1948,15 +2232,16 @@ class Engine:
         state, with residues in each prime's standard storage range.  For each
         component $j$ and row $q_i$,
         $c'_j=c^{(lhs)}_j-c^{(rhs)}_j\pmod {q_i}$.  The method dispatches
-        ``rns.SubtractStandardOp`` to ``native-rns-linear`` and preserves depth, scale,
+        ``fhelium_rns.subtract_standard`` to ``native-rns-linear`` and preserves depth, scale,
         prime rows, component count, polynomial domain, and residue representation.
         ``inplace=True`` writes into ``lhs``."""
 
+        require_matching_operands("subtract", lhs, rhs, scale=True)
         bases = self._operand_bases(lhs, rhs)
         data = cast(
             torch.Tensor,
             self._execute(
-                rns.SubtractStandardOp,
+                "fhelium_rns.subtract_standard",
                 lhs.data,
                 rhs.data,
                 prime_ids=lhs.prime_ids,
@@ -1971,7 +2256,7 @@ class Engine:
     def subtract_(self, lhs: Ciphertext, rhs: Ciphertext) -> Ciphertext:
         r"""Subtract $rhs$ componentwise from $lhs$ and return $lhs$.
 
-        This in-place form dispatches ``rns.SubtractStandardOp`` and retains the
+        This in-place form dispatches ``fhelium_rns.subtract_standard`` and retains the
         ciphertext's represented state."""
 
         return self.subtract(lhs, rhs, inplace=True)
@@ -1986,7 +2271,7 @@ class Engine:
 
         Residues may describe coefficient polynomials or NTT values but must be in
         each prime's standard storage range.  For each component and prime row,
-        ``rns.NegateStandardOp`` computes
+        ``fhelium_rns.negate_standard`` computes
         $c'_j=-c_j\pmod {q_i}$ through ``native-rns-linear``.  The result decrypts to
         the additive inverse and preserves depth, actual scale, rows, component count,
         and representation."""
@@ -1995,7 +2280,7 @@ class Engine:
         data = cast(
             torch.Tensor,
             self._execute(
-                rns.NegateStandardOp,
+                "fhelium_rns.negate_standard",
                 value.data,
                 prime_ids=value.prime_ids,
                 bases=bases,
@@ -2009,7 +2294,7 @@ class Engine:
     def negate_(self, value: Ciphertext) -> Ciphertext:
         r"""Negate every component of $value$ in place and return it.
 
-        This is the in-place ``rns.NegateStandardOp`` path; all represented state is
+        This is the in-place ``fhelium_rns.negate_standard`` path; all represented state is
         unchanged."""
 
         return self.negate(value, inplace=True)
@@ -2039,9 +2324,9 @@ class Engine:
         r"""Apply the forward negacyclic NTT to every RNS polynomial.
 
         For ciphertext standard residues, each component dispatches
-        ``ntt.CoefficientStandardToNttMontgomeryOp`` and stores
+        ``fhelium_ntt.coefficient_standard_to_ntt_montgomery`` and stores
         $\operatorname{NTT}(c_j)R$.  For plaintext Montgomery residues, the method
-        dispatches ``ntt.CoefficientMontgomeryToNttMontgomeryOp``.  Depth, prime rows,
+        dispatches ``fhelium_ntt.coefficient_montgomery_to_ntt_montgomery``.  Depth, prime rows,
         basis, component shape, and actual scale are preserved; the result state is
         NTT/Montgomery."""
 
@@ -2051,17 +2336,17 @@ class Engine:
         result_domain, result_representation = transform_state(
             "forward", ciphertext=is_ciphertext
         )
-        operation_type: type[Operation] = (
-            ntt.CoefficientStandardToNttMontgomeryOp
+        operation: str = (
+            "fhelium_ntt.coefficient_standard_to_ntt_montgomery"
             if is_ciphertext
-            else ntt.CoefficientMontgomeryToNttMontgomeryOp
+            else "fhelium_ntt.coefficient_montgomery_to_ntt_montgomery"
         )
         value_data = cast(torch.Tensor, value.data)
         bases = self._operand_bases(value)
         if is_ciphertext:
             data = value_data if inplace else value_data.clone()
             self._execute(
-                operation_type,
+                operation,
                 data,
                 prime_ids=value.prime_ids,
                 bases=bases,
@@ -2071,7 +2356,7 @@ class Engine:
             data = cast(
                 torch.Tensor,
                 self._execute(
-                    operation_type,
+                    operation,
                     value_data,
                     prime_ids=value.prime_ids,
                     bases=bases,
@@ -2148,9 +2433,9 @@ class Engine:
     ) -> Ciphertext | Plaintext:
         r"""Apply the inverse negacyclic NTT to every RNS polynomial.
 
-        Ciphertext components dispatch ``ntt.NttMontgomeryToCoefficientStandardOp``
+        Ciphertext components dispatch ``fhelium_ntt.ntt_montgomery_to_coefficient_standard``
         and end in coefficient/standard form.  A plaintext dispatches
-        ``ntt.NttMontgomeryToCoefficientMontgomeryOp`` and ends in coefficient/Montgomery form.  The ring
+        ``fhelium_ntt.ntt_montgomery_to_coefficient_montgomery`` and ends in coefficient/Montgomery form.  The ring
         element, depth, Q or QP rows, component shape, and actual scale are preserved."""
 
         if value.data is None:
@@ -2159,17 +2444,17 @@ class Engine:
         result_domain, result_representation = transform_state(
             "inverse", ciphertext=is_ciphertext
         )
-        operation_type = (
-            ntt.NttMontgomeryToCoefficientStandardOp
+        operation = (
+            "fhelium_ntt.ntt_montgomery_to_coefficient_standard"
             if is_ciphertext
-            else ntt.NttMontgomeryToCoefficientMontgomeryOp
+            else "fhelium_ntt.ntt_montgomery_to_coefficient_montgomery"
         )
         value_data = cast(torch.Tensor, value.data)
         bases = self._operand_bases(value)
         if is_ciphertext:
             data = value_data if inplace else value_data.clone()
             self._execute(
-                operation_type,
+                operation,
                 data,
                 prime_ids=value.prime_ids,
                 bases=bases,
@@ -2179,7 +2464,7 @@ class Engine:
             data = cast(
                 torch.Tensor,
                 self._execute(
-                    operation_type,
+                    operation,
                     value_data,
                     prime_ids=value.prime_ids,
                     bases=bases,
@@ -2250,7 +2535,7 @@ class Engine:
     ) -> Plaintext | CompressedPlaintext:
         r"""Multiply each coefficient residue by its Montgomery radix.
 
-        ``rns.StandardToMontgomeryOp`` maps $x_i$ to $x_iR_i\bmod q_i$ through
+        ``fhelium_rns.standard_to_montgomery`` maps $x_i$ to $x_iR_i\bmod q_i$ through
         ``native-rns-transition``.  The plaintext remains in coefficient domain with
         unchanged polynomial, Q or QP rows, depth, and actual scale."""
 
@@ -2262,7 +2547,7 @@ class Engine:
                 cast(
                     torch.Tensor,
                     self._execute(
-                        rns.StandardToMontgomeryOp,
+                        "fhelium_rns.standard_to_montgomery",
                         tensor,
                         prime_ids=plaintext.prime_ids,
                         in_place=inplace,
@@ -2290,7 +2575,7 @@ class Engine:
         data = cast(
             torch.Tensor,
             self._execute(
-                rns.StandardToMontgomeryOp,
+                "fhelium_rns.standard_to_montgomery",
                 plaintext_data,
                 prime_ids=plaintext.prime_ids,
                 bases=bases,
@@ -2323,7 +2608,7 @@ class Engine:
     ) -> Plaintext | CompressedPlaintext:
         r"""Convert plaintext rows to Montgomery representation in place.
 
-        This dispatches ``rns.StandardToMontgomeryOp`` and returns the input plaintext;
+        This dispatches ``fhelium_rns.standard_to_montgomery`` and returns the input plaintext;
         its polynomial, depth, prime rows, and actual scale do not change."""
 
         return self.standard_residues_to_montgomery_residues(
@@ -2349,7 +2634,7 @@ class Engine:
     ) -> Plaintext | CompressedPlaintext:
         r"""Remove the Montgomery factor from each coefficient residue.
 
-        ``rns.MontgomeryToStandardOp`` maps $x_iR_i$ to $x_i\bmod q_i$ through
+        ``fhelium_rns.montgomery_to_standard`` maps $x_iR_i$ to $x_i\bmod q_i$ through
         ``native-rns-transition``.  The plaintext polynomial, coefficient domain,
         Q or QP rows, depth, and actual scale are preserved."""
 
@@ -2365,7 +2650,7 @@ class Engine:
                 cast(
                     torch.Tensor,
                     self._execute(
-                        rns.MontgomeryToStandardOp,
+                        "fhelium_rns.montgomery_to_standard",
                         tensor,
                         prime_ids=plaintext.prime_ids,
                         in_place=inplace,
@@ -2393,7 +2678,7 @@ class Engine:
         data = cast(
             torch.Tensor,
             self._execute(
-                rns.MontgomeryToStandardOp,
+                "fhelium_rns.montgomery_to_standard",
                 plaintext_data,
                 prime_ids=plaintext.prime_ids,
                 bases=bases,
@@ -2426,7 +2711,7 @@ class Engine:
     ) -> Plaintext | CompressedPlaintext:
         r"""Convert plaintext rows to standard residues in place.
 
-        This dispatches ``rns.MontgomeryToStandardOp`` and returns the input plaintext
+        This dispatches ``fhelium_rns.montgomery_to_standard`` and returns the input plaintext
         without changing its polynomial, depth, rows, or actual scale."""
 
         return self.montgomery_residues_to_standard_residues(
@@ -2480,7 +2765,7 @@ class Engine:
         r"""Rescale to the next depth's basis and advance one depth.
 
         The input is Q residue data in coefficient/standard or NTT/Montgomery
-        representation over the basis $B_d$. ``rns.RescaleOp`` maps each
+        representation over the basis $B_d$. ``fhelium_rns.rescale`` maps each
         coefficient $x$ to $\lfloor (xR_d+H)/D_d \rfloor$ over $B_{d+1}$, where
         $D_d$ is the product of $B_d\setminus B_{d+1}$, $R_d$ the product of
         $B_{d+1}\setminus B_d$, and $H=(D_d-1)/2$ for nearest rounding. With
@@ -2504,7 +2789,7 @@ class Engine:
         data = cast(
             torch.Tensor,
             self._execute(
-                rns.RescaleOp,
+                "fhelium_rns.rescale",
                 value.data,
                 attributes={
                     "source_prime_ids": tuple(value.prime_ids),
@@ -2601,7 +2886,7 @@ class Engine:
         data = cast(
             torch.Tensor,
             self._execute(
-                ckks.ModulusRaiseOp,
+                "fhelium_ckks.modulus_raise",
                 value.data,
                 *tensors.values(),
                 attributes={
@@ -2716,7 +3001,7 @@ class Engine:
         data = cast(
             torch.Tensor,
             self._execute(
-                ckks.EncapsulatedModulusRaiseOp,
+                "fhelium_ckks.encapsulated_modulus_raise",
                 value.data,
                 low_key.data,
                 return_key.data,
@@ -2752,7 +3037,7 @@ class Engine:
 
         When $B_t\subseteq B_d$, the result retains the rows of $B_t$ (and the P
         rows of a QP value) with unchanged residues and actual scale; IR represents
-        this row selection by ``rns.RestrictDepthOp``/``ckks.ModSwitchOp``.
+        this row selection by ``fhelium_rns.restrict_depth``.
         Otherwise, with $\rho=D/R$ for $D=B_d\setminus B_t$ and
         $R=B_t\setminus B_d$, the value is multiplied by the integer
         $c=\operatorname{round}(\Delta_t\rho/\Delta)$ and rescaled once from $B_d$
@@ -2788,7 +3073,7 @@ class Engine:
             data = cast(
                 torch.Tensor,
                 self._execute(
-                    rns.RescaleOp,
+                    "fhelium_rns.rescale",
                     scaled.data,
                     attributes={
                         "source_prime_ids": source_ids,
@@ -2859,7 +3144,7 @@ class Engine:
         copied unchanged while scale $\Delta$ becomes ``target_scale``
         $\Delta'$.  Decoding therefore interprets the same coefficients as
         $x/\Delta'$.  Eager performs the metadata change directly; IR represents it
-        with ``ckks.ReinterpretScaleOp``/``rns.ReinterpretScaleOp``."""
+        with ``fhelium_rns.reinterpret_scale``."""
 
         scale = reinterpreted_scale(
             value.scale, target_scale, max_relative_change
@@ -2897,7 +3182,7 @@ class Engine:
 
         Both inputs are two-component NTT/Montgomery ciphertexts with matching depth
         and active prime rows.  For $a=(a_0,a_1)$ and $b=(b_0,b_1)$,
-        ``ckks.MultiplyOp`` computes
+        ``fhelium_ckks.multiply`` computes
         $(a_0b_0,\ a_0b_1+a_1b_0,\ a_1b_1)$ in each active-prime negacyclic ring.
         The ``native-ct2-convolution`` implementation consumes NTT/Montgomery inputs.
         Depth and rows are retained, and actual scale becomes
@@ -2917,7 +3202,7 @@ class Engine:
         data = cast(
             torch.Tensor,
             self._execute(
-                ckks.MultiplyOp,
+                "fhelium_ckks.multiply",
                 lhs.data,
                 rhs.data,
                 prime_ids=lhs.prime_ids,
@@ -2952,7 +3237,7 @@ class Engine:
         depth $d+1$ and actual scale $\Delta\Delta_p/\rho_d=\Delta'$. Complex
         $u$ is supported; the result keeps the input polynomial domain.
 
-        With ``rescale=False``, ``ckks.MultiplyScalarOp`` multiplies every
+        With ``rescale=False``, ``fhelium_ckks.multiply_scalar`` multiplies every
         component by the integer $k=\operatorname{RandRound}(u\delta)$ modulo
         all active primes, where $\delta=\Delta'/\Delta$ and the default
         $\Delta'=\Delta^2$ ($\delta=\Delta$). Depth, rows, component count and
@@ -3024,7 +3309,7 @@ class Engine:
         *,
         scalar_scale: float | None = None,
     ) -> Ciphertext:
-        """Emit ``ckks.MultiplyScalarOp`` with scalar scale (default the input scale)."""
+        """Emit ``fhelium_ckks.multiply_scalar`` with scalar scale (default the input scale)."""
 
         actual_scalar_scale = coerce_scale(
             ciphertext.scale if scalar_scale is None else scalar_scale,
@@ -3037,7 +3322,7 @@ class Engine:
         data = cast(
             torch.Tensor,
             self._execute(
-                ckks.MultiplyScalarOp,
+                "fhelium_ckks.multiply_scalar",
                 ciphertext.data,
                 attributes={
                     "scalar": float(scalar),
@@ -3091,14 +3376,14 @@ class Engine:
     ) -> Ciphertext:
         r"""Multiply every ciphertext component by an integer $k$.
 
-        ``ckks.MultiplyIntegerScalarOp`` computes $c'_j=kc_j$ modulo each active
+        ``fhelium_rns.multiply_integer_scalar`` computes $c'_j=kc_j$ modulo each active
         prime through ``native-ckks-scalar-arithmetic``.  Because $k$ is unscaled,
         actual scale, depth, rows, component count, and representation do not change."""
 
         data = cast(
             torch.Tensor,
             self._execute(
-                ckks.MultiplyIntegerScalarOp,
+                "fhelium_rns.multiply_integer_scalar",
                 ciphertext.data,
                 attributes={"scalar": integer_index(scalar)},
                 prime_ids=ciphertext.prime_ids,
@@ -3116,12 +3401,15 @@ class Engine:
     ) -> Ciphertext:
         r"""Add a prepared plaintext polynomial to ciphertext component zero.
 
-        For ordinary RNS plaintext $p$, ``rns.AddPlaintextOp`` computes
+        For ordinary RNS plaintext $p$, ``fhelium_rns.add_plaintext`` computes
         $(c_0+p,c_1,\ldots)$ through ``native-plaintext-arithmetic``.  Compressed
-        input dispatches ``ckks.AddCompressedPlaintextOp`` and expands the same values
+        input dispatches ``fhelium_rns.add_compressed_plaintext`` and expands the same values
         logically.  Matching depth, prime rows, and actual scale are required; output
         state and later components are preserved."""
 
+        require_matching_operands(
+            "add_plaintext", ciphertext, plaintext, scale=True, plaintext=True
+        )
         if isinstance(plaintext, CompressedPlaintext):
             if (
                 plaintext.residue_representation != "montgomery"
@@ -3142,7 +3430,7 @@ class Engine:
             data = cast(
                 torch.Tensor,
                 self._execute(
-                    ckks.AddCompressedPlaintextOp,
+                    "fhelium_rns.add_compressed_plaintext",
                     *inputs,
                     attributes={
                         "compression_layout": plaintext.compression_layout,
@@ -3182,7 +3470,7 @@ class Engine:
         data = cast(
             torch.Tensor,
             self._execute(
-                rns.AddPlaintextOp,
+                "fhelium_rns.add_plaintext",
                 ciphertext.data,
                 prepared_data,
                 attributes={"polynomial_domain": ciphertext.polynomial_domain},
@@ -3216,9 +3504,9 @@ class Engine:
     ) -> Ciphertext:
         r"""Multiply each ciphertext component by a prepared plaintext.
 
-        For NTT/Montgomery plaintext $p$, ``rns.MultiplyPlaintextOp`` computes
+        For NTT/Montgomery plaintext $p$, ``fhelium_rns.multiply_plaintext`` computes
         $c'_j=c_jp$ pointwise modulo every active prime.  Compressed input dispatches
-        ``ckks.MultiplyCompressedPlaintextOp`` for the same expanded polynomial.
+        ``fhelium_rns.multiply_compressed_plaintext`` for the same expanded polynomial.
         Depth, rows, and component count remain; actual scale becomes
         $\Delta_c\Delta_p$, with no implicit rescale."""
 
@@ -3234,7 +3522,7 @@ class Engine:
             data = cast(
                 torch.Tensor,
                 self._execute(
-                    ckks.MultiplyCompressedPlaintextOp,
+                    "fhelium_rns.multiply_compressed_plaintext",
                     ciphertext.data,
                     plaintext.data,
                     *(
@@ -3273,7 +3561,7 @@ class Engine:
         data = cast(
             torch.Tensor,
             self._execute(
-                rns.MultiplyPlaintextOp,
+                "fhelium_rns.multiply_plaintext",
                 ciphertext.data,
                 prepared_data,
                 prime_ids=ciphertext.prime_ids,
@@ -3328,7 +3616,7 @@ class Engine:
             and torch.version.hip is None
             and generated
             in self._dispatcher_for(target).backend.registry.available(
-                rns.MontgomeryWeightedSumsOp
+                "fhelium_rns.montgomery_weighted_sums"
             )
         ):
             return generated
@@ -3360,6 +3648,16 @@ class Engine:
         if term_chunk_size is not None and term_chunk_size <= 0:
             raise ValueError("term_chunk_size must be positive")
         plaintexts = tuple(p for row in rows for p in row)
+        first = ciphertexts[0]
+        for value in ciphertexts[1:]:
+            require_matching_operands("weighted sum", first, value, scale=True)
+        for value in plaintexts:
+            require_matching_operands(
+                "weighted sum", first, value, scale=False, plaintext=True
+            )
+            require_matching_operands(
+                "weighted sum", plaintexts[0], value, scale=True, plaintext=True
+            )
         layouts = tuple(
             p.compression_layout
             if isinstance(p, CompressedPlaintext)
@@ -3382,16 +3680,15 @@ class Engine:
             attributes["plaintext_layouts"] = layouts
         if term_chunk_size is not None:
             attributes["term_chunk_size"] = term_chunk_size
-        first = ciphertexts[0]
         selected = self.plaintext_product_implementation(
             first.device,
             compressed=any(layout != "dense" for layout in layouts),
             implementation=implementation,
         )
         data = self._execute(
-            rns.MontgomeryWeightedSumsOp
+            "fhelium_rns.montgomery_weighted_sums"
             if grouped
-            else rns.MontgomeryWeightedSumOp,
+            else "fhelium_rns.montgomery_weighted_sum",
             *(c.data for c in ciphertexts),
             *(cast(torch.Tensor, p.data) for p in plaintexts),
             *implicit,
@@ -3589,7 +3886,7 @@ class Engine:
         data = cast(
             torch.Tensor,
             self._execute(
-                ckks.GroupedRotationWeightedSumOp,
+                "fhelium_ckks.grouped_rotation_weighted_sum",
                 ciphertext.data,
                 *(key.data for key in selected_keys),
                 *plaintext_data,
@@ -3642,7 +3939,13 @@ class Engine:
             )
         if output_domain not in ("coefficient", "ntt"):
             raise ValueError("output_domain must be 'coefficient' or 'ntt'")
-        selected = key if key is not None else self.relinearization_key
+        selected = (
+            self._evaluation_key(
+                RelinearizationKey, None, value.prime_ids, value.device
+            )
+            if key is None
+            else key
+        )
         selected = cast(
             RelinearizationKey,
             self._key_on_device(
@@ -3654,7 +3957,7 @@ class Engine:
         data = cast(
             torch.Tensor,
             self._execute(
-                ckks.RelinearizeOp,
+                "fhelium_ckks.relinearize",
                 value.data,
                 selected.data,
                 *self._key_seeds([selected]),
@@ -3699,7 +4002,7 @@ class Engine:
         The input is a two-component coefficient/standard Q ciphertext.  For
         $c_0+c_1s_{src}$, hybrid key switching maps the second term to
         corrections $(d_0,d_1)$ under $s_{dst}$, producing
-        $(c_0+d_0,d_1)$. ``ckks.SwitchKeyOp`` dispatches the whole operation
+        $(c_0+d_0,d_1)$. ``fhelium_ckks.switch_key`` dispatches the whole operation
         through one streaming hybrid-RNS implementation, which shares its QP
         accumulator across decomposition digits. ``output_domain="ntt"``
         combines $c_0$ with its correction before the forward transform.
@@ -3726,7 +4029,7 @@ class Engine:
         data = cast(
             torch.Tensor,
             self._execute(
-                ckks.SwitchKeyOp,
+                "fhelium_ckks.switch_key",
                 value.data,
                 selected.data,
                 *self._key_seeds([selected]),
@@ -3759,7 +4062,7 @@ class Engine:
         r"""Apply the slot displacement carried by a direct rotation key.
 
         The input is a two-component coefficient/standard or NTT/Montgomery Q
-        ciphertext. The call dispatches ``ckks.RotateOp`` to
+        ciphertext. The call dispatches ``fhelium_ckks.rotate`` to
         ``native-rotate-streaming``. Its
         Galois automorphism $\sigma_g:X\mapsto X^g$ rotates encoded slots and hybrid
         key switching restores secret $s$ from $\sigma_g(s)$.  CT2 shape, depth,
@@ -3797,7 +4100,7 @@ class Engine:
         moddown_rounding: Literal["nearest", "floor"] = "nearest",
         basis_conversion: Literal["exact", "crt", "normalized_crt"] = "exact",
     ) -> Ciphertext:
-        r"""Execute one ``ckks.RotateOp`` automorphism and key switch.
+        r"""Execute one ``fhelium_ckks.rotate`` automorphism and key switch.
 
         The bound rotation key supplies its signed displacement and the corresponding
         Galois relation.  ``native-rotate-streaming`` returns a CT2 ciphertext in the
@@ -3814,7 +4117,7 @@ class Engine:
         data = cast(
             torch.Tensor,
             self._execute(
-                ckks.RotateOp,
+                "fhelium_ckks.rotate",
                 value.data,
                 key.data,
                 *self._key_seeds([key]),
@@ -3848,7 +4151,7 @@ class Engine:
         r"""Cyclically rotate CKKS slots by a signed displacement.
 
         The step is normalized modulo the slot count.  A zero step clones the input;
-        an installed direct key issues one ``ckks.RotateOp`` and a decomposed key path
+        an installed direct key issues one ``fhelium_ckks.rotate`` and a decomposed key path
         issues successive rotations whose displacements sum modulo the slot count.
         Each stage preserves CT2 shape, depth, Q rows, and actual scale.
 
@@ -3869,7 +4172,7 @@ class Engine:
         if normalized == 0:
             return _ciphertext_result(value, value.data.clone())
         result = value
-        for key in self._rotation_key_path(normalized):
+        for key in self._rotation_key_path(value, normalized):
             result = self._rotate_with_key(
                 result,
                 key,
@@ -3879,21 +4182,39 @@ class Engine:
         return result
 
     def _rotation_key_path(
-        self, normalized_step: int
+        self, value: Ciphertext, normalized_step: int
     ) -> tuple[RotationKey, ...]:
-        installed = self._keys.rotation_keys
-        direct = installed.get(normalized_step)
-        if direct is not None:
-            return (direct,)
-        if self.allow_automatic_key_generation:
-            return (self.rotation_key(normalized_step),)
-        decomposition = decompose_rotation_step(
-            normalized_step,
-            self.num_slots,
-            installed,
-        )
+        """Keys realizing a rotation of ``value``: a direct key when :attr:`keys` holds or can add one, otherwise the shortest path over the steps it holds."""
+
+        rows, device = value.prime_ids, value.device
+        installed = self._keys.rotation_steps()
+        if normalized_step in installed or self.allow_automatic_key_generation:
+            return (
+                cast(
+                    RotationKey,
+                    self._evaluation_key(
+                        RotationKey, normalized_step, rows, device
+                    ),
+                ),
+            )
+        try:
+            decomposition = decompose_rotation_step(
+                normalized_step, self.num_slots, dict.fromkeys(installed)
+            )
+        except KeyError:
+            raise KeyError(
+                f"engine.keys has no rotation key path for step "
+                f"{normalized_step}; it holds rotation steps "
+                f"{sorted(installed)}. Add the missing step to engine.keys, "
+                "for example from engine.create_keys(requirements), or enable "
+                "allow_automatic_key_generation."
+            ) from None
         return tuple(
-            self._keys.require_rotation_key(step) for step in decomposition
+            cast(
+                RotationKey,
+                self._evaluation_key(RotationKey, step, rows, device),
+            )
+            for step in decomposition
         )
 
     def rotate_many_by_steps(
@@ -3909,9 +4230,9 @@ class Engine:
 
         Each normalized step denotes the same mathematical result as
         ``rotate_by_step``.  Direct single-key rotations may be grouped into one
-        ``ckks.RotateManyOp`` dispatched to ``native-rotate-many-hoisted``; hoisting
+        ``fhelium_ckks.rotate_many`` dispatched to ``native-rotate-many-hoisted``; hoisting
         shares digit decomposition and Q-to-QP basis extension but does not regroup
-        or alter outputs.  Multi-key paths remain successive ``ckks.RotateOp``
+        or alter outputs.  Multi-key paths remain successive ``fhelium_ckks.rotate``
         calls.
 
         ``moddown_rounding`` selects nearest (default) or floor division by
@@ -3931,7 +4252,9 @@ class Engine:
                 ring_dimension=self.ring_dimension,
             )
             paths.append(
-                () if normalized == 0 else self._rotation_key_path(normalized)
+                ()
+                if normalized == 0
+                else self._rotation_key_path(value, normalized)
             )
         direct_indices = [
             index for index, path in enumerate(paths) if len(path) == 1
@@ -4011,12 +4334,16 @@ class Engine:
 
         Each pair supplies a CT2 and a direct rotation key; None contributes
         the value without rotation. Inputs share Q rows, depth, scale, shape
-        and representation. Terms are consumed sequentially. For divisor
-        D=P, or D=P*M_d when rescaling, the result is floor((sum z_i+h)/D)
-        in coefficient/standard Q form, where h=(D-1)/2 for nearest rounding.
-        Rescaling moves from depth d to d+1, which must only drop Q rows; M_d
-        is the product of the dropped rows and divides the actual scale.
-        Independent per-rotation quotients round differently.
+        and representation. Terms are consumed sequentially. With key products
+        $v$ over QP and ordinary components $a$ over Q, the result in
+        coefficient/standard form is $\lfloor(v+Pa+h)/P\rfloor$ over Q, where
+        $h=(P-1)/2$ for nearest rounding. Rescaling moves from depth $d$ to
+        $d+1$ in the same quotient: with $D_d$ the product of the Q primes that
+        leave the basis and $R_d$ the product of those that enter it, the
+        result is $\lfloor(R_d(v+Pa)+h)/(PD_d)\rfloor$ over the next depth's
+        basis with $h=(PD_d-1)/2$ for nearest rounding, and the actual scale
+        becomes $\Delta R_d/D_d$. Independent per-rotation quotients round
+        differently.
         """
         from ._rotation import sum_rotations
 
@@ -4040,8 +4367,8 @@ class Engine:
     ) -> list[Ciphertext]:
         r"""Apply each supplied rotation key and preserve its output order.
 
-        With hoisting, one ``ckks.RotateManyOp`` shares key-switch preparation while
-        each result equals the corresponding independent ``ckks.RotateOp``.  Without
+        With hoisting, one ``fhelium_ckks.rotate_many`` shares key-switch preparation while
+        each result equals the corresponding independent ``fhelium_ckks.rotate``.  Without
         hoisting, keys dispatch separately.  Every output keeps CT2 shape, depth,
         active Q rows and actual scale. ``output_domain="ntt"`` returns
         NTT/Montgomery results, equivalent to transforming each coefficient
@@ -4089,7 +4416,7 @@ class Engine:
         moddown_rounding: Literal["nearest", "floor"] = "nearest",
         basis_conversion: Literal["exact", "crt", "normalized_crt"] = "exact",
     ) -> list[Ciphertext]:
-        r"""Execute one caller-selected group through ``ckks.RotateManyOp``.
+        r"""Execute one caller-selected group through ``fhelium_ckks.rotate_many``.
 
         ``native-rotate-many-hoisted`` shares hybrid decomposition of component one,
         then applies each key's Galois automorphism and key product independently.
@@ -4125,7 +4452,7 @@ class Engine:
                 for _ in entries
             ]
         executed = self._execute(
-            ckks.RotateManyOp,
+            "fhelium_ckks.rotate_many",
             value.data,
             *(key.data for key in nonzero),
             *self._key_seeds(nonzero),
@@ -4174,7 +4501,7 @@ class Engine:
         r"""Replace $value$ with its cyclic slot rotation and return it.
 
         The method uses ``rotate_by_step`` and therefore dispatches the required
-        ``ckks.RotateOp`` sequence while preserving depth, rows, and actual scale.
+        ``fhelium_ckks.rotate`` sequence while preserving depth, rows, and actual scale.
 
         ``moddown_rounding`` selects nearest (default) or floor division by
         the auxiliary-prime product during key switching. ``basis_conversion``
@@ -4207,7 +4534,7 @@ class Engine:
         r"""Apply complex conjugation to every CKKS slot.
 
         The input is a two-component coefficient/standard Q ciphertext.  The method
-        dispatches ``ckks.ConjugateOp`` to a whole-operation implementation. It
+        dispatches ``fhelium_ckks.conjugate`` to a whole-operation implementation. It
         applies $g=2N-1$, which substitutes $X\mapsto X^{-1}$, then uses the
         streaming hybrid-RNS key-switch path to return from $\sigma_g(s)$ to
         $s$. ``output_domain`` selects coefficient/standard or
@@ -4227,7 +4554,11 @@ class Engine:
         if output_domain not in ("coefficient", "ntt"):
             raise ValueError("output_domain must be 'coefficient' or 'ntt'")
         selected = (
-            key if key is not None else self._keys.require_conjugation_key()
+            self._evaluation_key(
+                ConjugationKey, None, value.prime_ids, value.device
+            )
+            if key is None
+            else key
         )
         selected = cast(
             ConjugationKey,
@@ -4238,7 +4569,7 @@ class Engine:
         data = cast(
             torch.Tensor,
             self._execute(
-                ckks.ConjugateOp,
+                "fhelium_ckks.conjugate",
                 value.data,
                 selected.data,
                 *self._key_seeds([selected]),
@@ -4275,4 +4606,79 @@ class Engine:
     __repr__ = __str__
 
 
-__all__ = ["Engine"]
+CaptureHandler = Callable[[str, tuple[object, ...], dict[str, object]], object]
+
+
+class _CaptureHooks(local):
+    handler: CaptureHandler | None = None
+
+
+# Value operations that a capture hook receives. In-place forms such as
+# ``add_`` reach the hook through the operation they delegate to.
+CAPTURED_OPERATIONS = (
+    "add",
+    "add_plaintext",
+    "add_scalar",
+    "coefficient_domain_to_ntt_domain",
+    "conjugate",
+    "encapsulated_modulus_raise",
+    "encode",
+    "integer_coefficients_to_rns",
+    "iter_rotations_with_keys",
+    "mod_switch_to_depth",
+    "mod_switch_to_next_depth",
+    "modulus_raise",
+    "montgomery_residues_to_standard_residues",
+    "multiply",
+    "multiply_by_monomial",
+    "multiply_constant",
+    "multiply_integer_scalar",
+    "multiply_plaintext",
+    "negate",
+    "ntt_domain_to_coefficient_domain",
+    "prepare_compressed_plaintext",
+    "prepare_plaintext_for_addition",
+    "prepare_plaintext_for_multiplication",
+    "reinterpret_at_scale",
+    "relinearize",
+    "rescale_to_next_depth",
+    "rotate_by_step",
+    "rotate_many_by_steps",
+    "rotate_many_with_keys",
+    "rotate_with_key",
+    "standard_residues_to_montgomery_residues",
+    "subtract",
+    "sum_ciphertext_batch",
+    "sum_ciphertexts",
+    "sum_plaintext_product_groups",
+    "sum_plaintext_products",
+    "sum_rotated_plaintext_product_groups",
+    "sum_rotations",
+    "switch_key",
+    "validate_ciphertext",
+    "zero_plaintext_like",
+)
+
+
+def _hooked(name: str, operation):
+    @wraps(operation)
+    def hooked(self: Engine, *args, **kwargs):
+        # Read from the instance dictionary: Engine methods also run with
+        # Engine-like receivers that do not own hooks.
+        hooks = self.__dict__.get("_capture_hooks")
+        handler = None if hooks is None else hooks.handler
+        if handler is not None:
+            result = handler(name, args, kwargs)
+            if result is not NotImplemented:
+                return result
+        return operation(self, *args, **kwargs)
+
+    return hooked
+
+
+for _name in CAPTURED_OPERATIONS:
+    setattr(Engine, _name, _hooked(_name, Engine.__dict__[_name]))
+del _name
+
+
+__all__ = ["CAPTURED_OPERATIONS", "CaptureHandler", "Engine"]

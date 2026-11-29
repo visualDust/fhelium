@@ -287,9 +287,9 @@ class KeySwitchKey(TensorResident):
     Eager key switches 13-16% slower; on an RTX A6000 the bootstrap latency
     is unchanged. Engine-generated keys are expanded unless the Engine is
     created with ``expand_keys=False``; :func:`fhelium.load_value` returns a
-    key with a seed in compact state, and
-    :meth:`fhelium.eager.Engine.install_evaluation_key` expands it according
-    to the Engine's ``expand_keys``. A compact key passed directly to an
+    key with a seed in compact state, and an
+    Engine whose :attr:`~fhelium.eager.Engine.keys` hold it selects its
+    expansion when ``expand_keys`` is set. A compact key passed directly to an
     operation runs on the generating path; call :meth:`expand` first when
     latency matters more than memory.
 
@@ -355,7 +355,9 @@ class KeySwitchKey(TensorResident):
                     f"{self.__class__.__name__} seed must be int64 "
                     f"[{self.data.size(0)}, 6] on the key device"
                 )
-            if len(cast(SeedSpec, self.seed_spec).moduli) != len(self.prime_ids):
+            if len(cast(SeedSpec, self.seed_spec).moduli) != len(
+                self.prime_ids
+            ):
                 raise ValueError("SeedSpec moduli must list every stored row")
 
     @property
@@ -656,6 +658,8 @@ class EvaluationKeySet:
 
     def __init__(self, keys: Iterable[_EvaluationKey] = ()) -> None:
         self._entries: list[_EvaluationKey] = []
+        # Incremented by every change; consumers that cache selections compare it.
+        self._version = 0
         self.update(keys)
 
     def __iter__(self) -> Iterator[_EvaluationKey]:
@@ -675,6 +679,7 @@ class EvaluationKeySet:
             )
         if all(existing is not key for existing in self._entries):
             self._entries.append(key)
+            self._version += 1
         return self
 
     def update(self, keys: Iterable[_EvaluationKey]) -> EvaluationKeySet:
@@ -688,6 +693,7 @@ class EvaluationKeySet:
         for index, existing in enumerate(self._entries):
             if existing is key:
                 del self._entries[index]
+                self._version += 1
                 return
         raise KeyError(
             "Evaluation-key object is not retained in this inventory"
@@ -696,6 +702,34 @@ class EvaluationKeySet:
     def clear(self) -> None:
         """Drop inventory references while preserving references held by consumers."""
         self._entries.clear()
+        self._version += 1
+
+    def rotation_steps(self) -> frozenset[int]:
+        """Return the normalized rotation steps that have at least one key."""
+        return frozenset(key.rotation_step for key in self.rotation_keys)
+
+    def rotation(
+        self,
+        step: int,
+        *,
+        q_prime_ids: tuple[int, ...] | None = None,
+        ring_dimension: int | None = None,
+        dtype: torch.dtype | None = None,
+        device: torch.device | str | None = None,
+    ) -> RotationKey | None:
+        """Select a direct key for ``step`` under the facts of :meth:`select_rotations`, or return None.
+
+        With every fact supplied the preferred candidate is returned; with
+        omitted facts a key is returned when exactly one candidate matches.
+        """
+        selected = self.select_rotations(
+            (step,),
+            q_prime_ids=q_prime_ids,
+            ring_dimension=ring_dimension,
+            dtype=dtype,
+            device=device,
+        )
+        return None if not selected else next(iter(selected.values()))
 
     @property
     def rotation_keys(self) -> tuple[RotationKey, ...]:

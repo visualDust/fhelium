@@ -302,6 +302,9 @@ class Plaintext(TensorResident):
                 "Plaintext.stack_batch requires at least one value"
             )
         first = values[0]
+        if not isinstance(first, cls):
+            # Values traced by fhelium.compile record their own stacking.
+            return type(first).stack_batch(values)
         if (
             first.representation == "slots"
             and first._resident_tensors[0].ndim == 0

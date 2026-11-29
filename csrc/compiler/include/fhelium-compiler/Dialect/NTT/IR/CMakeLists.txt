@@ -1,0 +1,6 @@
+set(LLVM_TARGET_DEFINITIONS NTTOps.td)
+mlir_tablegen(NTTDialect.h.inc -gen-dialect-decls -dialect=fhelium_ntt)
+mlir_tablegen(NTTDialect.cpp.inc -gen-dialect-defs -dialect=fhelium_ntt)
+mlir_tablegen(NTTOps.h.inc -gen-op-decls)
+mlir_tablegen(NTTOps.cpp.inc -gen-op-defs)
+add_public_tablegen_target(FHEliumNTTIncGen)

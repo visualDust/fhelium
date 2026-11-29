@@ -23,7 +23,7 @@ graph TB
     NTT --> WRAP
 ```
 
-`backend/ckks/arithmetic.py` implements whole two-component convolution. `backend/ckks/key_switch.py` composes key-switch corrections, and `backend/ckks/rotation/` owns Galois selection and hoisted execution. Numerical ModUp, key products, ModDown, and prime-group rescale live under `backend/rns/`; transform execution lives under `backend/ntt/`. Eager supplies direct operation metadata, while manual and callable Compile use represented Program state. Both consume these numerical implementations.
+`backend/ckks/arithmetic.py` implements whole two-component convolution. `backend/ckks/key_switch.py` composes key-switch corrections, and `backend/ckks/rotation/` owns Galois selection and hoisted execution. Numerical ModUp, key products, ModDown, and prime-group rescale live under `backend/rns/`; transform execution lives under `backend/ntt/`. Eager supplies direct operation metadata, while compiled functions supply the state recorded in their MLIR types. Both consume these numerical implementations.
 
 ## Plaintext multiplication
 
@@ -224,7 +224,7 @@ Decrypt after every legal materialization step to localize the first incorrect s
 
 - [Encoding, randomness, and key construction](encoding-randomness-and-keys.md)
 - [Tensor materials and operation preparation](materials-and-preparation.md)
-- [Scale and depth lifecycle](../concepts/ckks/scale-and-depth-lifecycle.md)
+- [Configuration and modulus chain](../concepts/ckks/context-and-modulus-chain.md)
 - [RNS and NTT architecture](rns-and-ntt.md)
 - [Native operator workflow](native-operator-workflow.md)
 - [Evaluator operation transitions](../concepts/ckks/evaluator-operation-transitions.md)
@@ -239,6 +239,6 @@ Decrypt after every legal materialization step to localize the first incorrect s
 | Whole-operation streaming implementations | `fhelium/backend/ckks/arithmetic.py`, `fhelium/backend/ckks/key_switch.py` |
 | Rescale resources and quotient construction | `fhelium/backend/rns/tables.py`, `fhelium/backend/rns/rescale.py` |
 | RNS/NTT arithmetic and active parameters | `fhelium/backend/rns/context.py`, `fhelium/backend/ntt/` |
-| CKKS-local operator schemas | `csrc/ops/ckks/ckks.cpp` |
-| CPU CKKS tensor primitives | `csrc/ops/ckks/cpu/ckks_cpu.cpp` |
+| CKKS-local operator schemas | `csrc/torchops/ckks_ops.cpp` |
+| CPU CKKS tensor primitives | `csrc/ops/ckks/cpu/` |
 | CUDA Galois, key-switch, plaintext, and rescale kernels | `csrc/ops/ckks/cuda/` |

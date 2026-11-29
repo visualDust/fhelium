@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from copy import copy
 from threading import RLock
 from typing import cast
 
 import torch
-from xdsl.ir import Operation
 
 from fhelium.backend.ckks import (
     CkksDeviceResources,
@@ -17,6 +17,11 @@ from fhelium.backend.ckks._key_switch_preparation import (
     key_switch_runtime_attributes,
 )
 from fhelium.backend.execution import OperationBackend
+from fhelium.backend.lowering import (
+    active_builder,
+    compile_fragment,
+    layout_key,
+)
 from fhelium.backend.implementation import (
     OperationImplementation,
     OperationInvocation,
@@ -26,7 +31,6 @@ from fhelium.backend.resources import (
     BoundResource,
 )
 from fhelium.backend.rns.context import RnsContext
-from fhelium.ir.dialects import ckks, ntt, rns
 from fhelium.backend.random.stream import RandomStream
 
 
@@ -47,6 +51,7 @@ class _EagerOperationDispatcher:
             tuple[OperationImplementation, tuple[BoundResource, ...]],
         ] = {}
         self._invocations: dict[tuple[object, ...], OperationInvocation] = {}
+        self._fragments: dict[tuple[object, ...], Callable] = {}
 
     @property
     def rns_context(self) -> RnsContext:
@@ -65,7 +70,7 @@ class _EagerOperationDispatcher:
         return self.device_resources.key_generation
 
     def materialize_all(self) -> None:
-        """Make every built-in CKKS binding available to Program builders."""
+        """Make every built-in CKKS binding available to compiled functions."""
 
         self.backend = self.backend.with_named_resources(
             self.device_resources.bindings
@@ -73,7 +78,7 @@ class _EagerOperationDispatcher:
 
     def _invocation(
         self,
-        operation_type: type[Operation],
+        operation: str,
         operand_count: int,
         result_count: int,
         attributes: Mapping[str, object] | None,
@@ -84,7 +89,7 @@ class _EagerOperationDispatcher:
             () if attributes is None else tuple(attributes.items())
         )
         key = (
-            operation_type,
+            operation,
             operand_count,
             result_count,
             represented_attributes,
@@ -93,7 +98,7 @@ class _EagerOperationDispatcher:
         invocation = self._invocations.get(key)
         if invocation is None:
             invocation = OperationInvocation._from_eager(
-                operation_type,
+                operation,
                 operand_count,
                 result_count,
                 {} if attributes is None else attributes,
@@ -111,8 +116,8 @@ class _EagerOperationDispatcher:
     ) -> tuple[OperationImplementation, tuple[BoundResource, ...]]:
         """Resolve the implementation and resources for one uncached call."""
 
-        selected = self.backend.registry.resolve_type(
-            invocation.operation_type,
+        selected = self.backend.registry.resolve(
+            invocation.operation,
             requested=implementation,
             in_place=in_place,
         )
@@ -133,7 +138,7 @@ class _EagerOperationDispatcher:
 
     def execute(
         self,
-        operation_type: type[Operation],
+        operation: str,
         *inputs: torch.Tensor,
         attributes: Mapping[str, object] | None = None,
         bases: Sequence[str | None] = (),
@@ -142,10 +147,25 @@ class _EagerOperationDispatcher:
         implementation: str | None = None,
         in_place: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
-        """Execute one registered operation through this device's Backend."""
+        """Execute one registered operation through this device's Backend.
 
+        The selected implementation is lowered once per operation, attributes and operand layouts; later calls run the cached fragment. Real scalars of scalar arithmetic are fragment inputs, so their values do not select fragments.
+        """
+
+        operands = inputs
+        host: tuple[float, ...] = ()
+        if attributes is not None and operation in _HOST_SCALARS:
+            host = tuple(
+                float(cast(float, attributes[name]))
+                for name in _HOST_SCALARS[operation]
+            )
+            attributes = {
+                name: value
+                for name, value in attributes.items()
+                if name not in _HOST_SCALARS[operation]
+            }
         invocation, invocation_key = self._invocation(
-            operation_type,
+            operation,
             len(inputs),
             result_count,
             attributes,
@@ -161,7 +181,7 @@ class _EagerOperationDispatcher:
             )
             self._direct_calls[key] = prepared
         selected, prepared_resources = prepared
-        if operation_type in {ckks.EncryptOp, ckks.DecryptOp}:
+        if operation in {"fhelium_ckks.encrypt", "fhelium_ckks.decrypt"}:
             context = self.rns_context
             depth = int(cast(int, invocation.attributes["depth"]))
             ids = context.rns_layout.prime_ids(
@@ -184,7 +204,7 @@ class _EagerOperationDispatcher:
                     )
                 }
             )
-            if operation_type is ckks.DecryptOp:
+            if operation == "fhelium_ckks.decrypt":
                 tensors.update(
                     zip(
                         (
@@ -202,12 +222,16 @@ class _EagerOperationDispatcher:
                 # Gather the key rows of a basis that is not a row interval.
                 key = inputs[1]
                 rows = torch.tensor(ids, device=key.device)
-                dimension = 1 if operation_type is ckks.EncryptOp else 0
-                inputs = (inputs[0], key.index_select(dimension, rows), *inputs[2:])
+                dimension = 1 if operation == "fhelium_ckks.encrypt" else 0
+                inputs = (
+                    inputs[0],
+                    key.index_select(dimension, rows),
+                    *inputs[2:],
+                )
                 start = 0
             inputs = (*inputs, *tensors.values())
             invocation = OperationInvocation._from_eager(
-                operation_type,
+                operation,
                 len(inputs),
                 result_count,
                 {
@@ -217,9 +241,9 @@ class _EagerOperationDispatcher:
                     "ntt_backend": self.ntt_context.ntt_backend_name,
                 },
             )
-            if operation_type is ckks.DecryptOp:
+            if operation == "fhelium_ckks.decrypt":
                 prepared_resources = ()
-        elif operation_type is ckks.IntegerCoefficientsToRnsOp:
+        elif operation == "fhelium_ckks.integer_coefficients_to_rns":
             context = self.rns_context
             ids = context.rns_layout.prime_ids(
                 int(cast(int, invocation.attributes["depth"])),
@@ -227,10 +251,10 @@ class _EagerOperationDispatcher:
             )
             inputs = (*inputs, context.rns_parameters_for_prime_ids(ids)[0])
             invocation = OperationInvocation._from_eager(
-                operation_type, len(inputs), result_count, invocation.attributes
+                operation, len(inputs), result_count, invocation.attributes
             )
             prepared_resources = ()
-        elif operation_type is ckks.PrepareCompressedPlaintextOp:
+        elif operation == "fhelium_ckks.prepare_compressed":
             tables = self.device_resources.periodic_encode_operands(
                 inputs[0].size(-1),
                 int(cast(int, invocation.attributes["depth"])),
@@ -238,51 +262,55 @@ class _EagerOperationDispatcher:
             )
             inputs = (*inputs, *tables)
             prepared_resources = ()
-        elif operation_type in {ckks.EncodeOp, ckks.DecodeOp}:
+        elif operation in {"fhelium_ckks.encode", "fhelium_ckks.decode"}:
             tables = (
                 self.device_resources.encode_operands()
-                if operation_type is ckks.EncodeOp
+                if operation == "fhelium_ckks.encode"
                 else self.device_resources.decode_operands()
             )
             inputs = (*inputs, *tables)
             prepared_resources = ()
-        elif operation_type in {
-            ckks.AddScalarOp,
-            ckks.MultiplyScalarOp,
-            ckks.MultiplyIntegerScalarOp,
+        elif operation in {
+            "fhelium_ckks.add_scalar",
+            "fhelium_ckks.multiply_scalar",
+            "fhelium_rns.multiply_integer_scalar",
         }:
             from fhelium.backend.ckks.scalar import scalar_operands
 
             context = self.rns_context
-            integer = operation_type is ckks.MultiplyIntegerScalarOp
+            integer = operation == "fhelium_rns.multiply_integer_scalar"
             tensors, facts = scalar_operands(
                 context,
                 prime_ids,
-                cast(int | float, invocation.attributes["scalar"]),
-                None
+                cast(int, invocation.attributes["scalar"])
                 if integer
-                else cast(float, invocation.attributes["scalar_scale"]),
+                else cast(tuple[float, float], host)[0],
+                None if integer else cast(tuple[float, float], host)[1],
                 None if integer else self.rng.seed,
             )
             inputs = (*inputs, *tensors)
             invocation = OperationInvocation._from_eager(
-                operation_type,
+                operation,
                 len(inputs),
                 result_count,
                 {**invocation.attributes, **facts},
             )
             prepared_resources = ()
-        elif operation_type is rns.RescaleOp:
+        elif operation == "fhelium_rns.rescale":
             tensors, facts = self.device_resources.rescale_operands(
-                cast(tuple[int, ...], invocation.attributes["source_prime_ids"]),
-                cast(tuple[int, ...], invocation.attributes["target_prime_ids"]),
+                cast(
+                    tuple[int, ...], invocation.attributes["source_prime_ids"]
+                ),
+                cast(
+                    tuple[int, ...], invocation.attributes["target_prime_ids"]
+                ),
                 rounding=str(invocation.attributes.get("rounding", "nearest")),
                 input_domain=str(
                     invocation.attributes.get("input_domain", "coefficient")
                 ),
             )
             invocation = OperationInvocation._from_eager(
-                operation_type,
+                operation,
                 len(inputs) + len(tensors),
                 result_count,
                 {
@@ -293,13 +321,13 @@ class _EagerOperationDispatcher:
             )
             inputs = (*inputs, *tensors.values())
             prepared_resources = ()
-        elif operation_type in {
-            ckks.RotateManyOp,
-            ckks.GroupedRotationWeightedSumOp,
-            ckks.SwitchKeyOp,
-            ckks.ConjugateOp,
-            ckks.RelinearizeOp,
-            ckks.RotateOp,
+        elif operation in {
+            "fhelium_ckks.rotate_many",
+            "fhelium_ckks.grouped_rotation_weighted_sum",
+            "fhelium_ckks.switch_key",
+            "fhelium_ckks.conjugate",
+            "fhelium_ckks.relinearize",
+            "fhelium_ckks.rotate",
         }:
             depth = self.rns_context.rns_layout.depth_for_active_row_count(
                 inputs[0].size(-2), include_p=False
@@ -317,7 +345,7 @@ class _EagerOperationDispatcher:
                 basis_conversion=str(
                     invocation.attributes.get("basis_conversion", "exact")
                 ),
-                rescale=operation_type is ckks.RelinearizeOp
+                rescale=operation == "fhelium_ckks.relinearize"
                 and bool(invocation.attributes.get("rescale", False)),
                 rescale_rounding=str(
                     invocation.attributes.get("rescale_rounding", "nearest")
@@ -334,9 +362,16 @@ class _EagerOperationDispatcher:
                     invocation.attributes.get("digit_prime_ids"),
                 ),
             )
-            inputs = (*inputs, *tensors.values())
+            # Automorphism tables precede the key-switch tables.
+            inputs = (
+                *inputs,
+                *_galois_operands(
+                    operation, invocation.attributes, self.device_resources
+                ),
+                *tensors.values(),
+            )
             invocation = OperationInvocation._from_eager(
-                operation_type,
+                operation,
                 len(inputs),
                 result_count,
                 {
@@ -350,44 +385,44 @@ class _EagerOperationDispatcher:
                 },
             )
             prepared_resources = ()
-        elif operation_type in {
-            ckks.AddCompressedPlaintextOp,
-            ckks.MultiplyCompressedPlaintextOp,
-            rns.AddStandardOp,
-            rns.SubtractStandardOp,
-            rns.NegateStandardOp,
-            rns.SumStandardBatchOp,
-            rns.AddPlaintextOp,
-            rns.MultiplyPlaintextOp,
-            rns.MontgomeryMultiplyOp,
-            rns.MontgomeryWeightedSumOp,
-            rns.MontgomeryWeightedSumsOp,
-            rns.AddMontgomeryLazyOp,
-            rns.StandardToMontgomeryOp,
-            rns.MontgomeryToStandardOp,
-            ckks.MultiplyOp,
+        elif operation in {
+            "fhelium_rns.add_compressed_plaintext",
+            "fhelium_rns.multiply_compressed_plaintext",
+            "fhelium_rns.add_standard",
+            "fhelium_rns.subtract_standard",
+            "fhelium_rns.negate_standard",
+            "fhelium_rns.sum_standard_batch",
+            "fhelium_rns.add_plaintext",
+            "fhelium_rns.multiply_plaintext",
+            "fhelium_rns.montgomery_multiply",
+            "fhelium_rns.montgomery_weighted_sum",
+            "fhelium_rns.montgomery_weighted_sums",
+            "fhelium_rns.add_montgomery_lazy",
+            "fhelium_rns.standard_to_montgomery",
+            "fhelium_rns.montgomery_to_standard",
+            "fhelium_ckks.multiply",
         }:
             context = self.rns_context
             parameters = context.rns_parameters_for_prime_ids(prime_ids)
             inputs = (*inputs, parameters)
             prepared_resources = ()
-        elif operation_type in {
-            ntt.CoefficientStandardToNttMontgomeryOp,
-            ntt.CoefficientMontgomeryToNttMontgomeryOp,
-            ntt.NttMontgomeryToCoefficientStandardOp,
-            ntt.NttMontgomeryToCoefficientMontgomeryOp,
+        elif operation in {
+            "fhelium_ntt.coefficient_standard_to_ntt_montgomery",
+            "fhelium_ntt.coefficient_montgomery_to_ntt_montgomery",
+            "fhelium_ntt.ntt_montgomery_to_coefficient_standard",
+            "fhelium_ntt.ntt_montgomery_to_coefficient_montgomery",
         }:
             context = self.ntt_context
             tables = context.tensor_operands(
                 prime_ids,
-                inverse=operation_type
+                inverse=operation
                 in {
-                    ntt.NttMontgomeryToCoefficientStandardOp,
-                    ntt.NttMontgomeryToCoefficientMontgomeryOp,
+                    "fhelium_ntt.ntt_montgomery_to_coefficient_standard",
+                    "fhelium_ntt.ntt_montgomery_to_coefficient_montgomery",
                 },
             )
             invocation = OperationInvocation._from_eager(
-                operation_type,
+                operation,
                 len(inputs) + len(tables),
                 result_count,
                 {
@@ -397,13 +432,74 @@ class _EagerOperationDispatcher:
             )
             inputs = (*inputs, *tables)
             prepared_resources = ()
-        outputs = selected.execute(
-            invocation,
-            inputs,
-            prepared_resources,
-            in_place=in_place,
+        # Device tables follow from the key and the caller operands' layouts.
+        builder = active_builder()
+        fragment_key = (key, prime_ids, *map(layout_key, operands))
+        fragment = (
+            None if builder is not None else self._fragments.get(fragment_key)
         )
+        if fragment is None:
+            names = _HOST_SCALARS.get(operation, ())
+            call = copy(invocation)
+            object.__setattr__(call, "in_place", in_place)
+
+            def lower(builder, values):
+                tensors = values[: len(inputs)]
+                if names:
+                    object.__setattr__(
+                        call,
+                        "attributes",
+                        {
+                            **invocation.attributes,
+                            **dict(zip(names, values[len(inputs) :])),
+                        },
+                    )
+                return selected.lower(
+                    call, tensors, prepared_resources, builder
+                )
+
+            if builder is not None:
+                # A schedule being lowered, such as a preparation entry,
+                # records the operation in place; the rounding stream stays
+                # live state rather than a link-time constant.
+                stream = self.rng
+                inputs = tuple(
+                    builder.state(stream, "seed")
+                    if value is stream.seed
+                    else value
+                    for value in inputs
+                )
+                outputs = tuple(lower(builder, (*inputs, *host)))
+                return outputs[0] if result_count == 1 else outputs
+            fragment = compile_fragment(lower, (*inputs, *host)).function
+            self._fragments[fragment_key] = fragment
+        outputs = cast(tuple[torch.Tensor, ...], fragment(*inputs, *host))
         return outputs[0] if result_count == 1 else outputs
+
+
+_HOST_SCALARS: dict[str, tuple[str, ...]] = {
+    "fhelium_ckks.add_scalar": ("scalar", "scalar_scale"),
+    "fhelium_ckks.multiply_scalar": ("scalar", "scalar_scale"),
+}
+"""Real scalar attributes that Eager supplies as fragment inputs."""
+
+
+def _galois_operands(
+    operation: str,
+    attributes: Mapping[str, object],
+    resources: CkksDeviceResources,
+) -> list[torch.Tensor]:
+    """The Galois tables that a whole key-switching operation applies: one automorphism per rotation step, or conjugation."""
+    if operation == "fhelium_ckks.conjugate":
+        return list(resources.galois_tables(2 * resources.config.N - 1))
+    steps: tuple[int, ...] = ()
+    if operation == "fhelium_ckks.rotate":
+        steps = (int(cast(int, attributes["rotation_step"])),)
+    elif operation == "fhelium_ckks.rotate_many":
+        steps = tuple(cast(Sequence[int], attributes["rotation_steps"]))
+    elif operation == "fhelium_ckks.grouped_rotation_weighted_sum":
+        steps = tuple(cast(Sequence[int], attributes["baby_steps"]))
+    return resources.rotation_galois_tables(steps)
 
 
 __all__ = ["_EagerOperationDispatcher"]

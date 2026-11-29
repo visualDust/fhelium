@@ -6,21 +6,17 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
-from xdsl.ir import Operation
 from fhelium.backend.implementation import OperationInvocation
 from fhelium.backend.resources import BoundResource, ResourceRequirement
 from fhelium.backend._native_operands import (
+    galois_operands,
     named_tables,
+    rotation_sum_rescale,
     seeded_key_operands,
 )
-from fhelium.ir.dialects import ckks
 from fhelium.native.wrapper import ckks_ops
 
-from .._key_switch_preparation import (
-    native_key_switch_requirements,
-    rotation_sum_requirements,
-    prepare_native_key_switch,
-)
+from fhelium.backend.lowering import ExecBuilder
 
 
 @dataclass(frozen=True)
@@ -29,33 +25,33 @@ class NativeRotateImplementation:
 
     supports_in_place: bool = False
     name: str = "native-rotate-streaming"
-    operation_types: tuple[type[Operation], ...] = (ckks.RotateOp,)
-
-    tensor_requirements = staticmethod(native_key_switch_requirements)
-    prepare_operation = prepare_native_key_switch
+    operations: tuple[str, ...] = ("fhelium_ckks.rotate",)
 
     def resource_requirements(
         self, invocation: OperationInvocation
     ) -> tuple[ResourceRequirement, ...]:
         return ()
 
-    def execute(
+    def lower(
         self,
         invocation: OperationInvocation,
         inputs: tuple[torch.Tensor, ...],
         resources: tuple[BoundResource, ...],
-        *,
-        in_place: bool,
+        builder: ExecBuilder,
+        /,
     ) -> tuple[torch.Tensor, ...]:
-        del resources, in_place
+        del resources
         attributes = invocation.attributes
         options, end = seeded_key_operands(attributes, inputs, 2, 1)
+        galois, _ = galois_operands(inputs, end, 1)
         return (
             ckks_ops.rotate(
                 inputs[0],
                 inputs[1],
-                int(cast(int, attributes["rotation_step"])),
-                *named_tables(attributes["parameter_names"], inputs[end:]),
+                galois,
+                named_tables(
+                    "key_switch", attributes["parameter_names"], inputs[end:]
+                ),
                 **options,
             ),
         )
@@ -67,15 +63,20 @@ class NativeRotationSumImplementation:
 
     name: str = "native-rotation-sum-aggregate"
     supports_in_place: bool = False
-    operation_types: tuple = (ckks.RotationSumOp,)
-    tensor_requirements = staticmethod(rotation_sum_requirements)
-    prepare_operation = prepare_native_key_switch
+    operations: tuple[str, ...] = ("fhelium_ckks.rotation_sum",)
 
     def resource_requirements(self, invocation):
         return ()
 
-    def execute(self, invocation, inputs, resources, *, in_place):
-        del resources, in_place
+    def lower(
+        self,
+        invocation: OperationInvocation,
+        inputs: tuple[torch.Tensor, ...],
+        resources: tuple[BoundResource, ...],
+        builder: ExecBuilder,
+        /,
+    ) -> tuple[torch.Tensor, ...]:
+        del resources
         attributes = invocation.attributes
         count = int(attributes["source_count"])
         steps = [int(step) for step in attributes["rotation_steps"]]
@@ -83,14 +84,18 @@ class NativeRotationSumImplementation:
         options, end = seeded_key_operands(
             attributes, inputs, count + key_count, key_count
         )
+        galois, _ = galois_operands(inputs, end, len(steps))
         return (
             ckks_ops.rotation_sum(
                 list(inputs[:count]),
                 list(inputs[count : count + key_count]),
                 steps,
-                *named_tables(attributes["parameter_names"], inputs[end:]),
+                galois,
+                named_tables(
+                    "key_switch", attributes["parameter_names"], inputs[end:]
+                ),
                 **options,
-                remaining_q_count=int(attributes["sum_remaining_q_count"]),
+                **rotation_sum_rescale(attributes),
             ),
         )
 
@@ -101,34 +106,34 @@ class NativeHoistedRotateManyImplementation:
 
     supports_in_place: bool = False
     name: str = "native-rotate-many-hoisted"
-    operation_types: tuple[type[Operation], ...] = (ckks.RotateManyOp,)
-
-    tensor_requirements = staticmethod(native_key_switch_requirements)
-    prepare_operation = prepare_native_key_switch
+    operations: tuple[str, ...] = ("fhelium_ckks.rotate_many",)
 
     def resource_requirements(
         self, invocation: OperationInvocation
     ) -> tuple[ResourceRequirement, ...]:
         return ()
 
-    def execute(
+    def lower(
         self,
         invocation: OperationInvocation,
         inputs: tuple[torch.Tensor, ...],
         resources: tuple[BoundResource, ...],
-        *,
-        in_place: bool,
+        builder: ExecBuilder,
+        /,
     ) -> tuple[torch.Tensor, ...]:
-        del resources, in_place
+        del resources
         attributes = invocation.attributes
         count = invocation.result_count
         options, end = seeded_key_operands(attributes, inputs, 1 + count, count)
+        galois, _ = galois_operands(inputs, end, count)
         return tuple(
             ckks_ops.rotate_many(
                 inputs[0],
                 list(inputs[1 : 1 + count]),
-                [int(step) for step in attributes["rotation_steps"]],
-                *named_tables(attributes["parameter_names"], inputs[end:]),
+                galois,
+                named_tables(
+                    "key_switch", attributes["parameter_names"], inputs[end:]
+                ),
                 **options,
             )
         )
@@ -140,41 +145,45 @@ class NativeGroupedRotationWeightedSumImplementation:
 
     supports_in_place: bool = False
     name: str = "native-grouped-rotation-weighted-sum"
-    operation_types: tuple[type[Operation], ...] = (
-        ckks.GroupedRotationWeightedSumOp,
+    operations: tuple[str, ...] = (
+        "fhelium_ckks.grouped_rotation_weighted_sum",
     )
-    tensor_requirements = staticmethod(native_key_switch_requirements)
-    prepare_operation = prepare_native_key_switch
 
     def resource_requirements(
         self, invocation: OperationInvocation
     ) -> tuple[ResourceRequirement, ...]:
         return ()
 
-    def execute(
+    def lower(
         self,
         invocation: OperationInvocation,
         inputs: tuple[torch.Tensor, ...],
         resources: tuple[BoundResource, ...],
-        *,
-        in_place: bool,
+        builder: ExecBuilder,
+        /,
     ) -> tuple[torch.Tensor, ...]:
-        del resources, in_place
+        del resources
         attributes = invocation.attributes
         steps = [int(step) for step in attributes["baby_steps"]]
         term_count = int(cast(int, attributes["term_count"]))
         group_count = int(cast(int, attributes["group_count"]))
         key_count = sum(step != 0 for step in steps)
         end = 1 + key_count + term_count * group_count
-        options, tables = seeded_key_operands(attributes, inputs, end, key_count)
+        options, tables = seeded_key_operands(
+            attributes, inputs, end, key_count
+        )
+        galois, _ = galois_operands(inputs, tables, len(steps))
         return (
             ckks_ops.grouped_rotation_weighted_sum(
                 inputs[0],
                 list(inputs[1 : 1 + key_count]),
                 steps,
+                galois,
                 list(inputs[1 + key_count : end]),
                 group_count,
-                *named_tables(attributes["parameter_names"], inputs[tables:]),
+                named_tables(
+                    "key_switch", attributes["parameter_names"], inputs[tables:]
+                ),
                 **options,
             ),
         )

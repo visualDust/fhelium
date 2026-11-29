@@ -25,7 +25,7 @@ from fhelium import (
     Preset,
 )
 from fhelium.eager import Engine
-from fhelium.errors import MaximumDepthError
+from fhelium.errors import MaximumDepthError, ScaleMismatchError, StateError
 
 
 _CODEC_ATOL = 1e-5
@@ -316,7 +316,11 @@ def test_seeded_cpu_cuda_operation_matrix_is_correct_at_multiple_depths(
     bounded_digits: list[tuple[int, ...]] = []
     digit: list[int] = []
     for prime_id, modulus in enumerate(config.q_moduli):
-        if digit and math.prod(config.q_moduli[i] for i in digit) * modulus > p_product:
+        if (
+            digit
+            and math.prod(config.q_moduli[i] for i in digit) * modulus
+            > p_product
+        ):
             bounded_digits.append(tuple(digit))
             digit = []
         digit.append(prime_id)
@@ -326,7 +330,7 @@ def test_seeded_cpu_cuda_operation_matrix_is_correct_at_multiple_depths(
             1, cpu.secret_key, digit_prime_ids=tuple(bounded_digits)
         )
         cuda.set_secret_key(cpu.secret_key.to("cuda:0"))
-        cuda.set_relinearization_key(cpu.relinearization_key.to("cuda:0"))
+        cuda.keys.add(cpu.relinearization_key.to("cuda:0"))
     cuda_rotation_key = cpu_rotation_key.to("cuda:0")
 
     # These product checks need Q capacity for an unrescaled squared scale.
@@ -870,6 +874,27 @@ def test_multiply_rejects_coefficient_domain_inputs(engine: Engine) -> None:
             engine.multiply(left, right)
 
 
+def test_additive_operations_reject_mismatched_operand_state(
+    engine: Engine,
+) -> None:
+    value = engine.encrypt_message(_message(engine), depth=1)
+    rescaled = engine.reinterpret_at_scale(value, 2 * value.scale)
+    deeper = engine.mod_switch_to_depth(value, 2)
+    plaintext = engine.prepare_plaintext_for_addition(
+        engine.encode(_message(engine), depth=1, scale=2 * value.scale)
+    )
+
+    for operation in (engine.add, engine.subtract):
+        with pytest.raises(ScaleMismatchError):
+            operation(value, rescaled)
+        with pytest.raises(StateError, match="depth"):
+            operation(value, deeper)
+    with pytest.raises(ScaleMismatchError):
+        engine.add_plaintext(value, plaintext)
+    with pytest.raises(ScaleMismatchError):
+        engine.sum_ciphertexts([value, value, rescaled])
+
+
 @pytest.mark.gpu
 def test_final_legal_depth_remains_decryptable() -> None:
     """A short chain must support decryption at its last legal depth."""
@@ -984,13 +1009,12 @@ def test_explicit_key_installation_drives_correct_operations() -> None:
 
             engine.set_secret_key(secret_key)
             engine.set_public_key(public_key)
-            engine.set_relinearization_key(relinearization_key)
-            engine.set_rotation_key(rotation_key)
+            engine.keys.update((relinearization_key, rotation_key))
 
             assert engine.secret_key is secret_key
             assert engine.public_key is public_key
             assert engine.relinearization_key is relinearization_key
-            assert engine.rotation_keys[1] is rotation_key
+            assert engine.keys.rotation(1) is rotation_key
             assert engine.rotation_key(1) is rotation_key
 
             message = _message(engine, complex_values=False)
@@ -1110,7 +1134,7 @@ def test_rotation_variants_and_hoisting_are_correct(
     assert keyed_result[0].data.data_ptr() != keyed_result[2].data.data_ptr()
 
     restricted = Engine(engine.config, allow_automatic_key_generation=False)
-    restricted.set_rotation_key(engine.rotation_key(3))
+    restricted.keys.add(engine.rotation_key(3))
     mixed = restricted.rotate_many_by_steps(source, [3, 6, 3, 0])
     for index, (ciphertext, rotation_step) in enumerate(
         zip(mixed, (3, 6, 3, 0), strict=True)
@@ -1147,3 +1171,43 @@ def test_conjugation_is_correct(engine: Engine) -> None:
         atol=_KEYSWITCH_ATOL,
         operation="conjugate",
     )
+
+
+@pytest.mark.gpu
+def test_cuda_rotation_keys_on_a_chain_with_60_bit_primes() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    q_moduli = (
+        1099510054913,
+        1099515691009,
+        1099508121601,
+        1152921504606748673,
+    )
+    config = CkksConfig.suffix_chain(
+        scale=float(1 << 40),
+        logN=14,
+        q_depth_groups=tuple((q,) for q in q_moduli),
+        p_moduli=(1152921504606683137,),
+    )
+    with torch.device("cuda:0"):
+        engine = Engine(config, rng_seed=1)
+        secret_key = engine.create_secret_key()
+        message = torch.linspace(
+            -0.5, 0.5, engine.num_slots, dtype=torch.float64
+        )
+        ciphertext = engine.encrypt_message(
+            message, engine.create_public_key(secret_key)
+        )
+        for step in (1, 2, 3, -2):
+            rotated = engine.rotate_with_key(
+                ciphertext, engine.create_rotation_key(step, secret_key)
+            )
+            decoded = engine.decrypt_message(
+                rotated, secret_key, is_real=True
+            ).cpu()
+            torch.testing.assert_close(
+                decoded,
+                torch.roll(message.cpu(), step),
+                rtol=0,
+                atol=_KEYSWITCH_ATOL,
+            )

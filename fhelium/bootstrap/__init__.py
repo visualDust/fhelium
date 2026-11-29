@@ -5,6 +5,7 @@ r"""CKKS full-slot bootstrapping composed from ordinary Eager operations.
 :func:`create_evaluation_keys` provisions the keys the plan requires,
 :func:`bootstrap` refreshes a ciphertext, and :func:`prepare` returns a
 caller-owned :class:`PreparedBootstrap` for repeated execution and capture.
+Key arguments default to ``engine.keys``.
 The step functions (:func:`modulus_raise`, :func:`coeffs_to_slots`,
 :func:`split_real_imag`, :func:`eval_mod`, :func:`merge_real_imag`,
 :func:`slots_to_coeffs`) evaluate one step each for custom compositions.
@@ -37,7 +38,7 @@ def create_evaluation_keys(
 ):
     """Add the keys required by ``plan`` to an inventory and return it.
 
-    Rotation keys follow ``rotation_key_strategy`` (see
+    ``into`` defaults to ``engine.keys``. Rotation keys follow ``rotation_key_strategy`` (see
     :meth:`BootstrapPlan.key_steps`); keys already present in ``into`` with a
     compatible layout are reused. Relinearization and conjugation keys are
     added when missing. An :class:`Encapsulated` raise also adds its low and
@@ -49,7 +50,7 @@ def create_evaluation_keys(
     inventory = _create_evaluation_keys(
         _Bound(engine, plan),
         secret_key,
-        into=into,
+        into=engine.keys if into is None else into,
         rotation_key_strategy=rotation_key_strategy,
         device=device,
     )
@@ -62,10 +63,12 @@ def create_evaluation_keys(
     return inventory
 
 
-def prepare(engine, plan: BootstrapPlan, like, *, keys) -> PreparedBootstrap:
+def prepare(
+    engine, plan: BootstrapPlan, like, *, keys=None
+) -> PreparedBootstrap:
     """Encode the plan's constants and diagonals and select its keys once.
 
-    ``like`` fixes the input signature (depth, scale, batch shape, device);
+    Keys are selected from ``keys``, by default ``engine.keys``. ``like`` fixes the input signature (depth, scale, batch shape, device);
     preparation refreshes it once and discards the output. Call before CUDA
     Graph capture.
     """
@@ -73,17 +76,28 @@ def prepare(engine, plan: BootstrapPlan, like, *, keys) -> PreparedBootstrap:
     if like.device.type == "cuda":
         with torch.cuda.device(like.device):
             if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError("Prepare a bootstrap before CUDA Graph capture")
+                raise RuntimeError(
+                    "Prepare a bootstrap before CUDA Graph capture"
+                )
     algorithm = _CoreAlgorithm(engine, plan)
     materials = _CoreMaterials()
     signature = ValueSignature.from_value(like)
     coordinate, _ = _entry(engine, plan, like)
-    algorithm.evaluate(coordinate, keys, materials)
+    algorithm.evaluate(
+        coordinate, engine.keys if keys is None else keys, materials
+    )
     del coordinate
     return PreparedBootstrap(algorithm, materials, signature, like.device)
 
 
-def bootstrap(engine, ciphertext, plan: BootstrapPlan | None = None, *, keys=None, prepared=None):
+def bootstrap(
+    engine,
+    ciphertext,
+    plan: BootstrapPlan | None = None,
+    *,
+    keys=None,
+    prepared=None,
+):
     r"""Refresh a coefficient-domain ciphertext at depth $\le$ ``plan.source_depth``.
 
     An input below the source depth first reaches it with
@@ -92,7 +106,8 @@ def bootstrap(engine, ciphertext, plan: BootstrapPlan | None = None, *, keys=Non
     ``plan.output_depth`` records actual scale $s_{out}\Delta_b/\Delta_0$ so
     that it represents the input message. With ``prepared``, its materials are
     used and ``plan``/``keys`` are not consulted; otherwise constants and
-    diagonals are encoded and keys selected from ``keys`` for this call.
+    diagonals are encoded and keys selected from ``keys`` (default
+    ``engine.keys``) for this call.
     """
 
     if prepared is not None:
@@ -101,7 +116,9 @@ def bootstrap(engine, ciphertext, plan: BootstrapPlan | None = None, *, keys=Non
         raise TypeError("bootstrap requires a plan or prepared materials")
     algorithm = _CoreAlgorithm(engine, plan)
     coordinate, ratio = _entry(engine, plan, ciphertext)
-    output = algorithm.evaluate(coordinate, keys, _CoreMaterials())
+    output = algorithm.evaluate(
+        coordinate, engine.keys if keys is None else keys, _CoreMaterials()
+    )
     return engine.reinterpret_at_scale(output, output.scale * ratio)
 
 
@@ -118,30 +135,41 @@ def modulus_raise(engine, ciphertext, plan: BootstrapPlan, *, keys=None):
         ciphertext,
         plan=plan,
         target_depth=plan.raise_target_depth,
-        keys=keys,
+        keys=engine.keys if keys is None else keys,
     )
 
 
-def coeffs_to_slots(engine, ciphertext, plan: BootstrapPlan, *, keys):
+def coeffs_to_slots(engine, ciphertext, plan: BootstrapPlan, *, keys=None):
     r"""Apply $\alpha_C C$ and the $1/S$ normalization to a raised ciphertext."""
     algorithm, materials, ops = _step(engine, plan)
-    return algorithm.coeffs_to_slots(ops, ciphertext, keys, materials, True)
+    return algorithm.coeffs_to_slots(
+        ops, ciphertext, engine.keys if keys is None else keys, materials, True
+    )
 
 
-def split_real_imag(engine, ciphertext, plan: BootstrapPlan, *, keys):
+def split_real_imag(engine, ciphertext, plan: BootstrapPlan, *, keys=None):
     r"""Return $(z+\bar z, X^{3S}(z-\bar z))$; the second item is ``None`` for real messages.
 
     Multiplication by $X^{3S}$ maps the imaginary branch $2i\Im z$ to the real
     slot vector $2\Im z$. Depth and scale are preserved.
     """
     algorithm, materials, ops = _step(engine, plan)
-    return algorithm.split(ops, ciphertext, keys, materials, True)
+    return algorithm.split(
+        ops, ciphertext, engine.keys if keys is None else keys, materials, True
+    )
 
 
-def eval_mod(engine, real, imaginary, plan: BootstrapPlan, *, keys):
+def eval_mod(engine, real, imaginary, plan: BootstrapPlan, *, keys=None):
     """Apply ``plan.eval_mod`` to one or both branches (batched when ``plan.batch_branches``)."""
     algorithm, materials, ops = _step(engine, plan)
-    return algorithm.eval_mod(ops, real, imaginary, keys, materials, True)
+    return algorithm.eval_mod(
+        ops,
+        real,
+        imaginary,
+        engine.keys if keys is None else keys,
+        materials,
+        True,
+    )
 
 
 def merge_real_imag(engine, real, imaginary, plan: BootstrapPlan):
@@ -150,10 +178,12 @@ def merge_real_imag(engine, real, imaginary, plan: BootstrapPlan):
     return algorithm.merge(ops, real, imaginary)
 
 
-def slots_to_coeffs(engine, ciphertext, plan: BootstrapPlan, *, keys):
+def slots_to_coeffs(engine, ciphertext, plan: BootstrapPlan, *, keys=None):
     r"""Apply $\alpha_T T$ (and the real-message reconstruction $z+\bar z$)."""
     algorithm, materials, ops = _step(engine, plan)
-    return algorithm.slots_to_coeffs(ops, ciphertext, keys, materials, True)
+    return algorithm.slots_to_coeffs(
+        ops, ciphertext, engine.keys if keys is None else keys, materials, True
+    )
 
 
 __all__ = [

@@ -89,8 +89,8 @@ def evaluate(
     Intermediate basis values follow $s_{k+1}=s_k^2/\rho_k$ from the input's
     actual scale; coefficient products select plaintext scales that reach the
     configured scale of their output depth. ``keys`` supplies the
-    relinearization key, either directly or through an ``EvaluationKeySet``;
-    degree-one polynomials need none. The input polynomial domain is retained.
+    relinearization key, either directly or through an ``EvaluationKeySet``,
+    by default ``engine.keys``; degree-one polynomials need none. The input polynomial domain is retained.
     """
 
     from fhelium.algorithms._arithmetic import Arithmetic
@@ -102,7 +102,10 @@ def evaluate(
         scales[depth] = float(output_scale)
     arithmetic = Arithmetic(engine, {}, _scales=tuple(scales))
     return selected.evaluate(
-        arithmetic, ciphertext, p, relinearization_key=keys
+        arithmetic,
+        ciphertext,
+        p,
+        relinearization_key=engine.keys if keys is None else keys,
     )
 
 
