@@ -1,75 +1,75 @@
 {
   "schema_version": 1,
-  "fhelium_version": "0.50.0",
+  "fhelium_version": "0.60.0",
   "torch_distributions": [
     {
       "os": "linux-x86_64",
-      "torch": "2.13",
+      "torch": "2.15",
+      "compute": "cuda-132",
+      "requirement": "torch==2.15.0+cu132",
+      "index_url": "https://download.pytorch.org/whl/cu132"
+    },
+    {
+      "os": "windows-x86_64",
+      "torch": "2.15",
+      "compute": "cuda-132",
+      "requirement": "torch==2.15.0+cu132",
+      "index_url": "https://download.pytorch.org/whl/cu132"
+    },
+    {
+      "os": "linux-x86_64",
+      "torch": "2.14",
       "compute": "cuda-130",
-      "requirement": "torch==2.13.0+cu130",
+      "requirement": "torch==2.14.1+cu130",
       "index_url": "https://download.pytorch.org/whl/cu130"
     },
     {
       "os": "windows-x86_64",
-      "torch": "2.13",
+      "torch": "2.14",
       "compute": "cuda-130",
-      "requirement": "torch==2.13.0+cu130",
+      "requirement": "torch==2.14.1+cu130",
       "index_url": "https://download.pytorch.org/whl/cu130"
     },
     {
       "os": "linux-x86_64",
-      "torch": "2.12",
-      "compute": "cuda-129",
-      "requirement": "torch==2.12.1+cu129",
-      "index_url": "https://download.pytorch.org/whl/cu129"
-    },
-    {
-      "os": "windows-x86_64",
-      "torch": "2.12",
-      "compute": "cuda-130",
-      "requirement": "torch==2.12.1+cu130",
-      "index_url": "https://download.pytorch.org/whl/cu130"
-    },
-    {
-      "os": "linux-x86_64",
-      "torch": "2.13",
+      "torch": "2.15",
       "compute": "cpu",
-      "requirement": "torch==2.13.0+cpu",
+      "requirement": "torch==2.15.0+cpu",
       "index_url": "https://download.pytorch.org/whl/cpu"
     },
     {
       "os": "windows-x86_64",
-      "torch": "2.13",
+      "torch": "2.15",
       "compute": "cpu",
-      "requirement": "torch==2.13.0+cpu",
+      "requirement": "torch==2.15.0+cpu",
       "index_url": "https://download.pytorch.org/whl/cpu"
     },
     {
       "os": "macos-arm64",
-      "torch": "2.13",
+      "torch": "2.15",
       "compute": "cpu",
-      "requirement": "torch==2.13.0",
+      "requirement": "torch==2.15.0",
       "index_url": "https://download.pytorch.org/whl/cpu"
     },
     {
       "os": "linux-x86_64",
-      "torch": "2.12",
+      "torch": "2.14",
       "compute": "cpu",
-      "requirement": "torch==2.12.1+cpu",
+      "requirement": "torch==2.14.1+cpu",
       "index_url": "https://download.pytorch.org/whl/cpu"
     },
     {
       "os": "windows-x86_64",
-      "torch": "2.12",
+      "torch": "2.14",
       "compute": "cpu",
-      "requirement": "torch==2.12.1+cpu",
+      "requirement": "torch==2.14.1+cpu",
       "index_url": "https://download.pytorch.org/whl/cpu"
     },
     {
       "os": "macos-arm64",
-      "torch": "2.12",
+      "torch": "2.14",
       "compute": "cpu",
-      "requirement": "torch==2.12.1",
+      "requirement": "torch==2.14.1",
       "index_url": "https://download.pytorch.org/whl/cpu"
     }
   ],
@@ -77,81 +77,81 @@
     {
       "os": "linux-x86_64",
       "method": "prebuilt-pip",
-      "torch": "2.13",
-      "compute": "cuda-130",
-      "configuration": "torch213-cu130",
-      "fhelium_version": "0.50.0",
-      "simple_index_url": "https://download.fhelium.550w.host/torch213-cu130/simple/",
+      "torch": "2.15",
+      "compute": "cuda-132",
+      "configuration": "torch215-cu132",
+      "fhelium_version": "0.60.0",
+      "simple_index_url": "https://download.fhelium.550w.host/torch215-cu132/simple/",
       "published": true
     },
     {
       "os": "windows-x86_64",
       "method": "prebuilt-pip",
-      "torch": "2.13",
-      "compute": "cuda-130",
-      "configuration": "torch213-cu130",
-      "fhelium_version": "0.50.0",
-      "simple_index_url": "https://download.fhelium.550w.host/torch213-cu130/simple/",
+      "torch": "2.15",
+      "compute": "cuda-132",
+      "configuration": "torch215-cu132",
+      "fhelium_version": "0.60.0",
+      "simple_index_url": "https://download.fhelium.550w.host/torch215-cu132/simple/",
       "published": true
     },
     {
       "os": "linux-x86_64",
       "method": "prebuilt-pip",
-      "torch": "2.12",
-      "compute": "cuda-129",
-      "configuration": "torch212-cu129",
-      "fhelium_version": "0.50.0",
-      "simple_index_url": "https://download.fhelium.550w.host/torch212-cu129/simple/",
-      "published": true
-    },
-    {
-      "os": "windows-x86_64",
-      "method": "prebuilt-pip",
-      "torch": "2.12",
+      "torch": "2.14",
       "compute": "cuda-130",
-      "configuration": "torch212-cu130",
-      "fhelium_version": "0.50.0",
-      "simple_index_url": "https://download.fhelium.550w.host/torch212-cu130/simple/",
-      "published": true
-    },
-    {
-      "os": "linux-x86_64",
-      "method": "prebuilt-pip",
-      "torch": "2.13",
-      "compute": "cpu",
-      "configuration": "torch213-cpu",
-      "fhelium_version": "0.50.0",
-      "simple_index_url": "https://download.fhelium.550w.host/torch213-cpu/simple/",
+      "configuration": "torch214-cu130",
+      "fhelium_version": "0.60.0",
+      "simple_index_url": "https://download.fhelium.550w.host/torch214-cu130/simple/",
       "published": true
     },
     {
       "os": "windows-x86_64",
       "method": "prebuilt-pip",
-      "torch": "2.13",
-      "compute": "cpu",
-      "configuration": "torch213-cpu",
-      "fhelium_version": "0.50.0",
-      "simple_index_url": "https://download.fhelium.550w.host/torch213-cpu/simple/",
+      "torch": "2.14",
+      "compute": "cuda-130",
+      "configuration": "torch214-cu130",
+      "fhelium_version": "0.60.0",
+      "simple_index_url": "https://download.fhelium.550w.host/torch214-cu130/simple/",
       "published": true
     },
     {
       "os": "linux-x86_64",
       "method": "prebuilt-pip",
-      "torch": "2.12",
+      "torch": "2.15",
       "compute": "cpu",
-      "configuration": "torch212-cpu",
-      "fhelium_version": "0.50.0",
-      "simple_index_url": "https://download.fhelium.550w.host/torch212-cpu/simple/",
+      "configuration": "torch215-cpu",
+      "fhelium_version": "0.60.0",
+      "simple_index_url": "https://download.fhelium.550w.host/torch215-cpu/simple/",
       "published": true
     },
     {
       "os": "windows-x86_64",
       "method": "prebuilt-pip",
-      "torch": "2.12",
+      "torch": "2.15",
       "compute": "cpu",
-      "configuration": "torch212-cpu",
-      "fhelium_version": "0.50.0",
-      "simple_index_url": "https://download.fhelium.550w.host/torch212-cpu/simple/",
+      "configuration": "torch215-cpu",
+      "fhelium_version": "0.60.0",
+      "simple_index_url": "https://download.fhelium.550w.host/torch215-cpu/simple/",
+      "published": true
+    },
+    {
+      "os": "linux-x86_64",
+      "method": "prebuilt-pip",
+      "torch": "2.14",
+      "compute": "cpu",
+      "configuration": "torch214-cpu",
+      "fhelium_version": "0.60.0",
+      "simple_index_url": "https://download.fhelium.550w.host/torch214-cpu/simple/",
+      "published": true
+    },
+    {
+      "os": "windows-x86_64",
+      "method": "prebuilt-pip",
+      "torch": "2.14",
+      "compute": "cpu",
+      "configuration": "torch214-cpu",
+      "fhelium_version": "0.60.0",
+      "simple_index_url": "https://download.fhelium.550w.host/torch214-cpu/simple/",
       "published": true
     }
   ],
