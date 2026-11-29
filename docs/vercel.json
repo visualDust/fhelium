@@ -5,13 +5,768 @@
   "outputDirectory": ".vitepress/dist",
   "redirects": [
     {
+      "source": "/api/cpp/tensor-table",
+      "destination": "/api/cpp/operation-tables",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/_cli",
+      "destination": "/api/fhelium",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/_cli/:path*",
+      "destination": "/api/fhelium",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/artifacts",
+      "destination": "/api/fhelium/store",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/artifacts/artifact",
+      "destination": "/api/fhelium/store/reference",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/artifacts/store",
+      "destination": "/api/fhelium/store/store",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/backend/ckks/operations",
+      "destination": "/api/fhelium/backend/ckks",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/backend/ckks/rescale",
+      "destination": "/api/fhelium/backend/ckks",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/backend/ckks/resources",
+      "destination": "/api/fhelium/backend/ckks",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/backend/ntt/factory",
+      "destination": "/api/fhelium/backend/ntt",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/backend/ntt/interface",
+      "destination": "/api/fhelium/backend/ntt",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/backend/ntt/plans",
+      "destination": "/api/fhelium/backend/ntt",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/backend/ntt/plans/compact_radix2",
+      "destination": "/api/fhelium/backend/ntt/executors/compact_radix2",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/backend/ntt/plans/indexed_radix2",
+      "destination": "/api/fhelium/backend/ntt/executors/indexed_radix2",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/backend/ntt/plans/power_of_two_radix",
+      "destination": "/api/fhelium/backend/ntt/executors/power_of_two_radix",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/backend/ntt/plans/twiddles",
+      "destination": "/api/fhelium/backend/ntt",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/backend/ntt/resources",
+      "destination": "/api/fhelium/backend/ntt",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/backend/rns/_operand_state",
+      "destination": "/api/fhelium/backend",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/backend/rns/_preparation",
+      "destination": "/api/fhelium/backend",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/backend/rns/resources",
+      "destination": "/api/fhelium/backend",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/benchmarks/standalone/ckks_operator_latency_and_rotation_hoisting",
+      "destination": "/api/fhelium/benchmarks",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/benchmarks/standalone/ntt_backend_single_operation_latency",
+      "destination": "/api/fhelium/benchmarks",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/benchmarks/standalone/ntt_kernel",
+      "destination": "/api/fhelium/benchmarks",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/benchmarks/standalone/ntt_recommendation",
+      "destination": "/api/fhelium/benchmarks",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/benchmarks/standalone/packed_matrix_vector",
+      "destination": "/api/fhelium/benchmarks",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/benchmarks/synthetic",
+      "destination": "/api/fhelium/benchmarks",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/benchmarks/v1",
+      "destination": "/api/fhelium/benchmarks/suite",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/benchmarks/v1/cases",
+      "destination": "/api/fhelium/benchmarks/suite",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/benchmarks/v1/io",
+      "destination": "/api/fhelium/benchmarks/suite",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/benchmarks/v1/manifest",
+      "destination": "/api/fhelium/benchmarks/suite",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/benchmarks/v1/matrix",
+      "destination": "/api/fhelium/benchmarks/suite",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/benchmarks/v1/model",
+      "destination": "/api/fhelium/benchmarks/suite",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/benchmarks/v1/ntt",
+      "destination": "/api/fhelium/benchmarks/suite",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/benchmarks/v1/operations",
+      "destination": "/api/fhelium/benchmarks/suite",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/benchmarks/v1/platform",
+      "destination": "/api/fhelium/benchmarks/suite",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/benchmarks/v1/polynomial",
+      "destination": "/api/fhelium/benchmarks/suite/polynomial",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/benchmarks/v1/runner",
+      "destination": "/api/fhelium/benchmarks/suite/runner",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/compile/codegen",
+      "destination": "/api/fhelium/compile",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/compile/frontend",
+      "destination": "/api/fhelium/compile",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/compile/frontend/:path*",
+      "destination": "/api/fhelium/compile",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/compile/passes",
+      "destination": "/api/fhelium/compile",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/compile/passes/:path*",
+      "destination": "/api/fhelium/compile",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/core",
+      "destination": "/api/fhelium/values",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/core/ciphertext",
+      "destination": "/api/fhelium/values/ciphertext",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/core/compressed_plaintext",
+      "destination": "/api/fhelium/values/compressed_plaintext",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/core/context",
+      "destination": "/api/fhelium/config/ckks",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/core/keys",
+      "destination": "/api/fhelium/values/keys",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/core/plaintext",
+      "destination": "/api/fhelium/values/plaintext",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/core/rotation",
+      "destination": "/api/fhelium/utils/rotation",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/core/scale",
+      "destination": "/api/fhelium/values",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/core/state",
+      "destination": "/api/fhelium/values/state",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/core/tensor_resident",
+      "destination": "/api/fhelium/values/tensor_resident",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/core/validation",
+      "destination": "/api/fhelium/values",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine",
+      "destination": "/api/fhelium/eager",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/ckks_decryptor",
+      "destination": "/api/fhelium/eager",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/ckks_encryptor",
+      "destination": "/api/fhelium/eager",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/ckks_engine",
+      "destination": "/api/fhelium/eager",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/ckks_plaintext_codec",
+      "destination": "/api/fhelium/eager",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/ckks_rescale",
+      "destination": "/api/fhelium/eager",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/direct_keyswitch_consumer",
+      "destination": "/api/fhelium/eager",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/galois",
+      "destination": "/api/fhelium/eager",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/hybrid_keyswitch",
+      "destination": "/api/fhelium/eager",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/key_generator",
+      "destination": "/api/fhelium/eager",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/ntt",
+      "destination": "/api/fhelium/backend/ntt",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/ntt/backends",
+      "destination": "/api/fhelium/backend/ntt",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/ntt/backends/:path*",
+      "destination": "/api/fhelium/backend/ntt",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/ntt/factory",
+      "destination": "/api/fhelium/backend/ntt",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/ntt/interface",
+      "destination": "/api/fhelium/backend/ntt",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/ntt/plans",
+      "destination": "/api/fhelium/backend/ntt",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/ntt/plans/:path*",
+      "destination": "/api/fhelium/backend/ntt",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/ntt/tables",
+      "destination": "/api/fhelium/backend/ntt/tables",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/rns/chain",
+      "destination": "/api/fhelium/backend/rns/chain",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/rns/decomposition",
+      "destination": "/api/fhelium/backend/rns/decomposition",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/rns/layout",
+      "destination": "/api/fhelium/backend/rns/layout",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/rns/montgomery",
+      "destination": "/api/fhelium/backend/rns/montgomery",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/rns/parameters",
+      "destination": "/api/fhelium/backend/rns/parameters",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/rns/runtime",
+      "destination": "/api/fhelium/backend",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/engine/slot_embedding",
+      "destination": "/api/fhelium/eager",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/execution",
+      "destination": "/api/fhelium/runtime",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/execution/buffer",
+      "destination": "/api/fhelium/runtime/buffer",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/execution/cuda_graph",
+      "destination": "/api/fhelium/runtime/cuda_graph",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/execution/signature",
+      "destination": "/api/fhelium/runtime/signature",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/experimental/bootstrap",
+      "destination": "/api/fhelium/bootstrap",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/experimental/bootstrap/arithmetic",
+      "destination": "/api/fhelium/bootstrap",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/experimental/bootstrap/full_slot",
+      "destination": "/api/fhelium/bootstrap",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/experimental/bootstrap/linear",
+      "destination": "/api/fhelium/algorithms/linear",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/experimental/bootstrap/linear/:path*",
+      "destination": "/api/fhelium/algorithms/linear",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/experimental/bootstrap/polynomial",
+      "destination": "/api/fhelium/algorithms/polynomial",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/experimental/bootstrap/polynomial/:path*",
+      "destination": "/api/fhelium/algorithms/polynomial",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/experimental/bootstrap/presets",
+      "destination": "/api/fhelium/bootstrap",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/experimental/bootstrap/presets/:path*",
+      "destination": "/api/fhelium/bootstrap",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/experimental/bootstrap/reduction",
+      "destination": "/api/fhelium/bootstrap",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/experimental/bootstrap/reduction/:path*",
+      "destination": "/api/fhelium/bootstrap",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/experimental/bootstrap/structural",
+      "destination": "/api/fhelium/bootstrap",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/experimental/jit",
+      "destination": "/api/fhelium/compile",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/experimental/jit/:path*",
+      "destination": "/api/fhelium/compile",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/ir",
+      "destination": "/api/fhelium/compile",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/ir/dialects",
+      "destination": "/api/fhelium/compile",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/ir/dialects/:path*",
+      "destination": "/api/fhelium/compile",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/rng",
+      "destination": "/api/fhelium/backend/random/stream",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/rng/:path*",
+      "destination": "/api/fhelium/backend/random/stream",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/serialization/compilation",
+      "destination": "/api/fhelium/serialization",
+      "permanent": true
+    },
+    {
+      "source": "/benchmarks/v1/compare",
+      "destination": "/benchmarks/",
+      "permanent": true
+    },
+    {
+      "source": "/benchmarks/v1/methodology",
+      "destination": "/benchmarks/methodology",
+      "permanent": true
+    },
+    {
+      "source": "/benchmarks/v1/results/:slug",
+      "destination": "/benchmarks/",
+      "permanent": true
+    },
+    {
+      "source": "/concepts/ckks/scale-and-depth-lifecycle",
+      "destination": "/concepts/ckks/value-state-transitions",
+      "permanent": true
+    },
+    {
+      "source": "/concepts/ckks/scale-and-level-lifecycle",
+      "destination": "/concepts/ckks/value-state-transitions",
+      "permanent": true
+    },
+    {
+      "source": "/concepts/ckks/scale-depth-and-execution-format",
+      "destination": "/concepts/ckks/value-state-transitions",
+      "permanent": true
+    },
+    {
+      "source": "/concepts/ckks/state-transitions-and-orthogonality",
+      "destination": "/concepts/ckks/value-state-transitions",
+      "permanent": true
+    },
+    {
+      "source": "/concepts/execution/cuda-graph-model",
+      "destination": "/concepts/execution/compiled-execution",
+      "permanent": true
+    },
+    {
+      "source": "/concepts/execution/exact-signatures-and-buffers",
+      "destination": "/concepts/execution/signatures-and-buffers",
+      "permanent": true
+    },
+    {
+      "source": "/concepts/glossary",
+      "destination": "/concepts/terminology-and-mathematical-model",
+      "permanent": true
+    },
+    {
+      "source": "/concepts/neutral-ir-programs",
+      "destination": "/concepts/compiler-ir",
+      "permanent": true
+    },
+    {
+      "source": "/concepts/open-compiler-stack",
+      "destination": "/concepts/architecture/system-overview",
+      "permanent": true
+    },
+    {
+      "source": "/concepts/programming-model",
+      "destination": "/concepts/architecture/system-overview",
+      "permanent": true
+    },
+    {
+      "source": "/concepts/unified-jit-programs",
+      "destination": "/concepts/compile-pipeline",
+      "permanent": true
+    },
+    {
+      "source": "/developer/artifact-store-v1",
+      "destination": "/developer/value-store-v1",
+      "permanent": true
+    },
+    {
+      "source": "/developer/compilation-and-passes",
+      "destination": "/developer/ir-capture-and-passes",
+      "permanent": true
+    },
+    {
+      "source": "/developer/compiler-stack-internals",
+      "destination": "/developer/ir-capture-and-passes",
+      "permanent": true
+    },
+    {
+      "source": "/developer/mathematical-notation-and-invariants",
+      "destination": "/concepts/terminology-and-mathematical-model",
+      "permanent": true
+    },
+    {
+      "source": "/developer/prepared-host-execution",
+      "destination": "/developer/linking-and-runner",
+      "permanent": true
+    },
+    {
+      "source": "/developer/unified-jit-internals",
+      "destination": "/developer/ir-capture-and-passes",
+      "permanent": true
+    },
+    {
+      "source": "/how-to/benchmark-a-workload",
+      "destination": "/benchmarks/run-and-submit",
+      "permanent": true
+    },
+    {
+      "source": "/how-to/build-program-pipeline",
+      "destination": "/how-to/compose-pass-pipeline",
+      "permanent": true
+    },
+    {
+      "source": "/how-to/capture-repeated-evaluator",
+      "destination": "/how-to/use-cuda-graphs",
+      "permanent": true
+    },
+    {
+      "source": "/how-to/choose-ntt-backend",
+      "destination": "/how-to/choose-ntt-implementation",
+      "permanent": true
+    },
+    {
+      "source": "/how-to/choose-residency-control-level",
+      "destination": "/how-to/manage-cuda-memory",
+      "permanent": true
+    },
+    {
+      "source": "/how-to/diagnose-compile-preparation",
+      "destination": "/how-to/diagnose-compile-failures",
+      "permanent": true
+    },
+    {
+      "source": "/how-to/evaluate-ckks-data",
+      "destination": "/tutorial/basic-ckks-workflow",
+      "permanent": true
+    },
+    {
+      "source": "/how-to/manage-artifacts",
+      "destination": "/how-to/manage-value-store",
+      "permanent": true
+    },
+    {
+      "source": "/how-to/manage-exact-artifacts",
+      "destination": "/how-to/manage-value-store",
+      "permanent": true
+    },
+    {
+      "source": "/how-to/optimize-workload",
+      "destination": "/how-to/measure-and-optimize",
+      "permanent": true
+    },
+    {
+      "source": "/how-to/persist-compiled-program",
+      "destination": "/how-to/deploy-compiled-callable",
+      "permanent": true
+    },
+    {
+      "source": "/how-to/screen-ntt-backends",
+      "destination": "/how-to/choose-ntt-implementation",
+      "permanent": true
+    },
+    {
+      "source": "/how-to/stream-bounded-memory",
+      "destination": "/how-to/manage-cuda-memory",
+      "permanent": true
+    },
+    {
+      "source": "/how-to/visualize-jit-program",
+      "destination": "/how-to/inspect-compiled-ir",
+      "permanent": true
+    },
+    {
+      "source": "/how-to/visualize-mixed-level-ir",
+      "destination": "/how-to/inspect-compiled-ir",
+      "permanent": true
+    },
+    {
+      "source": "/how-to/write-compilation-pass",
+      "destination": "/tutorial/customize-compile-pass-and-pipeline",
+      "permanent": true
+    },
+    {
+      "source": "/tutorial/artifact-store",
+      "destination": "/tutorial/value-store",
+      "permanent": true
+    },
+    {
+      "source": "/tutorial/compile-jit",
+      "destination": "/tutorial/compile-layer",
+      "permanent": true
+    },
+    {
+      "source": "/tutorial/compile-material-persistence",
+      "destination": "/tutorial/export-and-load",
+      "permanent": true
+    },
+    {
+      "source": "/tutorial/cuda-graph-matvec",
+      "destination": "/tutorial/compiled-cuda-graphs",
+      "permanent": true
+    },
+    {
+      "source": "/tutorial/explicit-residency",
+      "destination": "/tutorial/manual-residency",
+      "permanent": true
+    },
+    {
+      "source": "/tutorial/explicit-scale-management",
+      "destination": "/tutorial/depth-and-scale",
+      "permanent": true
+    },
+    {
+      "source": "/tutorial/generate-python",
+      "destination": "/tutorial/compose-and-execute-compile-pipeline",
+      "permanent": true
+    },
+    {
+      "source": "/tutorial/ir-textual-program",
+      "destination": "/how-to/inspect-compiled-ir",
+      "permanent": true
+    },
+    {
+      "source": "/tutorial/jit-custom-pipeline",
+      "destination": "/tutorial/customize-compile-pass-and-pipeline",
+      "permanent": true
+    },
+    {
+      "source": "/tutorial/jit-textual-ir",
+      "destination": "/how-to/inspect-compiled-ir",
+      "permanent": true
+    },
+    {
+      "source": "/tutorial/modulus-chain-depth",
+      "destination": "/tutorial/depth-and-scale",
+      "permanent": true
+    },
+    {
       "source": "/tutorial/support-and-security",
       "destination": "/developer/security",
       "permanent": true
     },
     {
-      "source": "/tutorial/support-and-security.html",
-      "destination": "/developer/security",
+      "source": "/tutorial/tutorials",
+      "destination": "/tutorial/",
+      "permanent": true
+    },
+    {
+      "source": "/tutorial/unified-jit",
+      "destination": "/tutorial/compile-layer",
+      "permanent": true
+    },
+    {
+      "source": "/api/:package(.*)/_:module",
+      "destination": "/api/:package",
       "permanent": true
     }
   ]

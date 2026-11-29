@@ -225,8 +225,13 @@ def main() -> None:
             if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}", identifier):
                 raise ValueError("Invalid run ID for a page filename")
             title = json.dumps(run["platform"]["name"] + " — Benchmark run")
+            description = json.dumps(
+                f"FHElium benchmark run {identifier} on {run['platform']['name']}: "
+                "latency of each workload for every recorded CKKS configuration."
+            )
             page = (
-                f"---\ntitle: {title}\nlayout: page\npageClass: benchmark-portal-page\n"
+                f"---\ntitle: {title}\ndescription: {description}\n"
+                "layout: page\npageClass: benchmark-portal-page\n"
                 "sidebar: false\naside: false\n---\n\n"
                 "<script setup>\n"
                 "import WorkloadBenchmarks from '../../.vitepress/theme/benchmarks/workloads/WorkloadBenchmarks.vue'\n"

@@ -1065,7 +1065,21 @@ def generated_module_link(module_name: str) -> str:
     return "/api/" + "/".join(components)
 
 
-def write_generated_module_pages(module_names: tuple[str, ...]) -> None:
+def module_summary(module: ModuleDefinition) -> str | None:
+    """Return the first docstring paragraph as plain text for page metadata."""
+
+    docstring = ast.get_docstring(module.tree)
+    if not docstring:
+        return None
+    paragraph = " ".join(docstring.split("\n\n", 1)[0].split())
+    paragraph = re.sub(r"`+([^`]+)`+|\$([^$]+)\$", r"\1\2", paragraph)
+    return re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", paragraph)
+
+
+def write_generated_module_pages(
+    module_names: tuple[str, ...],
+    modules: dict[str, ModuleDefinition],
+) -> None:
     GENERATED_ROOT_PAGE.unlink(missing_ok=True)
     if GENERATED_PACKAGE_ROOT.exists():
         shutil.rmtree(GENERATED_PACKAGE_ROOT)
@@ -1073,11 +1087,18 @@ def write_generated_module_pages(module_names: tuple[str, ...]) -> None:
     for module_name in module_names:
         path = generated_module_page(module_name)
         path.parent.mkdir(parents=True, exist_ok=True)
+        summary = module_summary(modules[module_name])
+        description = (
+            [f"description: {json.dumps(summary, ensure_ascii=False)}"]
+            if summary
+            else []
+        )
         path.write_text(
             "\n".join(
                 [
                     "---",
                     "editLink: false",
+                    *description,
                     "---",
                     "",
                     f"# `{module_name}`",
@@ -1151,7 +1172,7 @@ def reference_sidebar_links() -> list[dict[str, object]]:
 def generate(output: Path, sidebar_output: Path) -> None:
     modules = build_module_index()
     module_names = documented_modules(modules)
-    write_generated_module_pages(module_names)
+    write_generated_module_pages(module_names, modules)
     directives = parse_api_directives()
     rendered = {
         reference: render_reference(reference, members, modules)

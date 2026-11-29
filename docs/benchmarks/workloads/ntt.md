@@ -1,5 +1,6 @@
 ---
 title: NTT
+description: "Benchmark results for the complete negacyclic number-theoretic transform of one RNS polynomial per task, by hardware and CKKS configuration."
 layout: page
 pageClass: benchmark-portal-page
 sidebar: false

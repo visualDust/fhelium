@@ -1,12 +1,64 @@
 import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import mathjax3 from 'markdown-it-mathjax3'
-import { defineConfig } from 'vitepress'
+import { defineConfig, type HeadConfig } from 'vitepress'
 
 const repository = 'https://github.com/VisualDust/fhelium'
 const siteOrigin = process.env.DOCS_ORIGIN ?? 'https://fhelium.550w.host'
 const base = process.env.DOCS_BASE ?? '/'
+const siteDescription =
+  'Cross-stack CKKS research with Python, PyTorch, CPU, and CUDA'
+const socialTitle = 'FHElium — FHE, built from the tensor up.'
+const socialDescription =
+  'A tensor-native CKKS framework for fully homomorphic encryption on CPU and NVIDIA CUDA with Python and PyTorch.'
+
+// Page URL as published in the sitemap and links: index pages end in `/`.
+function pageUrl(relativePath: string): string {
+  const path = relativePath.replace(/(^|\/)index\.md$/, '$1').replace(/\.md$/, '')
+  return `${siteOrigin}${base}${path}`
+}
+
+// First prose paragraph of a Markdown page as plain text, for pages without a
+// frontmatter description.
+function leadParagraph(source: string): string | undefined {
+  const body = source
+    .replace(/^---\n[\s\S]*?\n---\n/, '')
+    .replace(/^(```|~~~)[\s\S]*?^\1/gm, '')
+    .replace(/^:::[\s\S]*?^:::/gm, '')
+    .replace(/^\$\$[\s\S]*?^\$\$/gm, '')
+  for (const block of body.split(/\n\s*\n/)) {
+    const text = block.trim()
+    if (!/^[A-Za-z*`[]/.test(text) || /^\* /.test(text)) {
+      continue
+    }
+    // Code spans keep their characters; markup is removed from the prose.
+    const plain = text
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+      .replace(/\[((?:[^\]`]|`[^`]*`)+)\]\([^)]*\)/g, '$1')
+      .split(/(`+[^`]+`+)/)
+      .map((part) =>
+        part.startsWith('`')
+          ? part.replace(/^`+|`+$/g, '')
+          : part
+              .replace(/\$+([^$]+)\$+/g, '$1')
+              .replace(/(\*\*|\*)(\S[^*]*?)\1/g, '$2')
+              .replace(/<[^>]+>/g, ''),
+      )
+      .join('')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (plain.length < 40 || plain.startsWith('Example source:')) {
+      continue
+    }
+    if (plain.length <= 160) {
+      return plain
+    }
+    return `${plain.slice(0, 157).replace(/\s+\S*$/, '')}…`
+  }
+  return undefined
+}
 
 const apiReferencePath = fileURLToPath(
   new URL('./api-reference.json', import.meta.url),
@@ -318,8 +370,7 @@ const aboutSidebar = [
 export default defineConfig({
   lang: 'en-US',
   title: 'FHElium',
-  description:
-    'Cross-stack CKKS research with Python, PyTorch, CPU, and CUDA',
+  description: siteDescription,
   base,
   cleanUrls: true,
   lastUpdated: true,
@@ -383,16 +434,6 @@ export default defineConfig({
     ['meta', { name: 'color-scheme', content: 'light dark' }],
     ['meta', { property: 'og:type', content: 'website' }],
     ['meta', { property: 'og:site_name', content: 'FHElium' }],
-    ['meta', { property: 'og:title', content: 'FHElium — FHE, built from the tensor up.' }],
-    [
-      'meta',
-      {
-        property: 'og:description',
-        content:
-          'A tensor-native CKKS framework for fully homomorphic encryption on CPU and NVIDIA CUDA with Python and PyTorch.',
-      },
-    ],
-    ['meta', { property: 'og:url', content: siteOrigin }],
     [
       'meta',
       {
@@ -411,15 +452,6 @@ export default defineConfig({
       },
     ],
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
-    ['meta', { name: 'twitter:title', content: 'FHElium — FHE, built from the tensor up.' }],
-    [
-      'meta',
-      {
-        name: 'twitter:description',
-        content:
-          'A tensor-native CKKS framework for fully homomorphic encryption on CPU and NVIDIA CUDA with Python and PyTorch.',
-      },
-    ],
     [
       'meta',
       {
@@ -428,6 +460,34 @@ export default defineConfig({
       },
     ],
   ],
+  transformPageData(pageData, { siteConfig }) {
+    if (pageData.frontmatter.description || pageData.frontmatter.layout === 'home') {
+      return
+    }
+    const source = readFileSync(join(siteConfig.srcDir, pageData.filePath), 'utf8')
+    const description = leadParagraph(source)
+    if (description) {
+      pageData.description = description
+    }
+  },
+  transformHead({ pageData }) {
+    if (pageData.isNotFound) {
+      return
+    }
+    const url = pageUrl(pageData.relativePath)
+    const home = pageData.frontmatter.layout === 'home'
+    const title = home || !pageData.title ? socialTitle : `${pageData.title} | FHElium`
+    const description = home ? socialDescription : pageData.description || siteDescription
+    const head: HeadConfig[] = [
+      ['link', { rel: 'canonical', href: url }],
+      ['meta', { property: 'og:url', content: url }],
+      ['meta', { property: 'og:title', content: title }],
+      ['meta', { property: 'og:description', content: description }],
+      ['meta', { name: 'twitter:title', content: title }],
+      ['meta', { name: 'twitter:description', content: description }],
+    ]
+    return head
+  },
   themeConfig: {
     logo: '/brand/fhelium-mark.svg',
     nav: [

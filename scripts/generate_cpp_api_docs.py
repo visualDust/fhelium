@@ -11,6 +11,7 @@ compiler nor an importable `fhelium` package.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -394,9 +395,15 @@ def render_page(
     functions = [d for d in header.declarations if d.kind == "function"]
     types = [d for d in header.declarations if d.kind in {"struct", "class"}]
     enumerators = [d for d in header.declarations if d.kind == "enumerator"]
+    summary = (
+        re.sub(r"`+([^`]+)`+", r"\1", " ".join(header.intro[0].split()))
+        if header.intro
+        else None
+    )
     parts = [
         "---",
         "editLink: false",
+        *([f"description: {json.dumps(summary)}"] if summary else []),
         "---",
         "",
         f"# `{header.include}`",
