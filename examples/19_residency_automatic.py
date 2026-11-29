@@ -104,11 +104,12 @@ def main() -> None:
     args = parser.parse_args()
 
     engine = make_engine(args)
-    if torch.get_default_device().type != "cuda":
+    device = torch.device(args.device)
+    if device.type != "cuda":
         parser.error("this automatic residency example requires CUDA")
-    cuda = cuda_location(torch.get_default_device())
-    transfer_stream = torch.cuda.Stream(device=torch.get_default_device())
-    compute_stream = torch.cuda.Stream(device=torch.get_default_device())
+    cuda = cuda_location(device)
+    transfer_stream = torch.cuda.Stream(device=device)
+    compute_stream = torch.cuda.Stream(device=device)
 
     positions = torch.arange(engine.num_slots, dtype=torch.float64)
     message = 0.01 * torch.sin(positions * 0.017)
@@ -239,7 +240,7 @@ def main() -> None:
         raise RuntimeError("automatic residency scope did not produce a report")
 
     expected = 0.5 * torch.roll(message, shifts=1)
-    actual = engine.decrypt_message(output, is_real=True).cpu()
+    actual = engine.decrypt_message(output.cpu(), is_real=True)
     error = error_stats(actual, expected)
     final_snapshot = residency.snapshot()
 

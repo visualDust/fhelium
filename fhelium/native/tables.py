@@ -78,50 +78,28 @@ def named_slots(
     return table_slots(family, dict(zip(names, values, strict=True)), **options)  # type: ignore[arg-type]
 
 
-@cache
-def _galois_tables(
-    log_n: int, galois_element: int, device: torch.device
-) -> tuple[torch.Tensor, ...]:
-    # Built outside any active tracing or fake mode: the tables are prepared
-    # data that a traced operation reads, not operations of its trace.
+def galois_tables(
+    ring_dimension: int, galois_element: int, device: torch.device | str
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    r"""Build the tables of $\sigma_g: X \mapsto X^g$ in $\mathbb{Z}[X]/(X^N+1)$.
+
+    The tables are ``(ntt_indices, coefficient_indices, coefficient_signs)`` with shape ``[N]``: the gather of bit-reversed NTT evaluations (int32), and the coefficient gather (int32) with its signs (int8), so that coefficient $j$ of $\sigma_g(a)$ is ``coefficient_signs[j] * a[coefficient_indices[j]]``. Every call builds new Tensors on ``device`` through ``fhelium_ckks_ops::galois_table_set``; :meth:`fhelium.backend.ckks.materialization.CkksDeviceResources.galois_tables` keeps one set per element for a device.
+    """
+    # Built outside any active fake mode: the tables are data that traced operations read.
     from torch.utils._python_dispatch import _disable_current_modes
 
     with _disable_current_modes():
-        return tuple(ckks_ops.galois_table_set(log_n, galois_element, device))
-
-
-def galois_slots(
-    ring_dimension: int,
-    galois_elements: Iterable[int],
-    device: torch.device | str,
-) -> list[torch.Tensor | None]:
-    """Return the Galois tables of ``galois_elements`` as positional slots.
-
-    Each element contributes its NTT-domain permutation and its coefficient
-    permutation indices and signs. The tables are built once per ring
-    dimension, element and device and are then reused, so a traced or captured
-    operation reads prepared Tensors.
-    """
-    log_n = ring_dimension.bit_length() - 1
-    device = torch.device(device)
-    return [
-        table
-        for element in galois_elements
-        for table in _galois_tables(log_n, int(element), device)
-    ]
-
-
-def conjugation_slots(
-    ring_dimension: int, device: torch.device | str
-) -> list[torch.Tensor | None]:
-    """Return the Galois tables of complex conjugation, $X\\mapsto X^{2N-1}$."""
-    return galois_slots(ring_dimension, (2 * ring_dimension - 1,), device)
+        ntt, indices, signs = ckks_ops.galois_table_set(
+            ring_dimension.bit_length() - 1,
+            int(galois_element),
+            torch.device(device),
+        )
+    return ntt, indices, signs
 
 
 __all__ = [
-    "conjugation_slots",
     "digit_count",
-    "galois_slots",
+    "galois_tables",
     "named_slots",
     "slot_names",
     "table_slots",

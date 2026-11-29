@@ -1,25 +1,12 @@
-"""Errors reported by source-oriented compiler frontends and drivers."""
+"""Errors raised while compiling a Python function."""
 
 
 class CompileError(Exception):
-    """Base error for the source-oriented compile package."""
-
-
-class CompileInputError(CompileError, ValueError):
-    """Reject a malformed source or frontend declaration."""
+    """Base error of :mod:`fhelium.compile`."""
 
 
 class CaptureError(CompileError, RuntimeError):
-    """Reject a source callable that the selected frontend cannot capture."""
+    """A source function or its arguments cannot be captured as a compiled function."""
 
 
-class PlanningError(CompileError, RuntimeError):
-    """Report that a selected transform cannot make its requested decision."""
-
-
-__all__ = [
-    "CaptureError",
-    "CompileError",
-    "CompileInputError",
-    "PlanningError",
-]
+__all__ = ["CaptureError", "CompileError"]

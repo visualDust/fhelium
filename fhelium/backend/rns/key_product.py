@@ -6,10 +6,8 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
-from xdsl.ir import Operation
 from fhelium.backend.implementation import OperationInvocation
 from fhelium.backend.resources import BoundResource, ResourceRequirement
-from fhelium.ir.dialects import rns
 from fhelium.native.wrapper import ckks_ops
 from fhelium.backend.lowering import ExecBuilder
 
@@ -20,9 +18,7 @@ class NativeKeySwitchDigitProductImplementation:
 
     name: str = "native-key-switch-digit-product"
     supports_in_place: bool = False
-    operation_types: tuple[type[Operation], ...] = (
-        rns.KeySwitchDigitProductOp,
-    )
+    operations: tuple[str, ...] = ("fhelium_rns.key_switch_digit_product",)
 
     def resource_requirements(
         self, invocation: OperationInvocation

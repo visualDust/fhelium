@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import math
+import re
 from itertools import product
+from pathlib import Path
 
 import pytest
 import torch
@@ -33,7 +35,9 @@ def test_preset_name_records_slots_scale_and_max_depth(preset: Preset) -> None:
     parts = preset.value.split("-")
     slots, scale_bits, max_depth = (
         int(part.removeprefix(prefix))
-        for part, prefix in zip(parts[:3], ("slots", "scale", "depth"), strict=True)
+        for part, prefix in zip(
+            parts[:3], ("slots", "scale", "depth"), strict=True
+        )
     )
     # A "-boot{n}" preset reserves the depths before its last n for bootstrapping.
     application_depths = (
@@ -111,3 +115,13 @@ def test_config_and_exact_modulus_sequences_are_immutable() -> None:
         config.sigma = 3.2
     with pytest.raises(AttributeError):
         config.q_moduli.append(1)  # type: ignore[attr-defined]
+
+
+def test_skill_names_the_package_version() -> None:
+    skill = Path(__file__).resolve().parents[2] / "skills/fhelium/SKILL.md"
+    stated = re.search(
+        r"This skill describes FHElium (\S+);", skill.read_text()
+    )
+    release = re.match(r"\d+(?:\.\d+)*", fh.__version__)
+    assert stated is not None and release is not None
+    assert stated.group(1) == release.group(0)

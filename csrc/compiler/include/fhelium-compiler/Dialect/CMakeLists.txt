@@ -1,0 +1,7 @@
+add_subdirectory(CKKS)
+add_subdirectory(Logical)
+add_subdirectory(Dist)
+add_subdirectory(Memory)
+add_subdirectory(RNS)
+add_subdirectory(NTT)
+add_subdirectory(Exec)

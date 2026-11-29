@@ -13,9 +13,9 @@ graph LR
     RUN --> GRAPH[Graph segments]
 ```
 
-A *call signature* describes the arguments: shape, dtype, and device of Tensors, CKKS state of ciphertexts and plaintexts (depth, scale, domain, basis, components), and the values of Python scalars. Calls with equal signatures use the same specialization; Tensor contents do not enter the signature. Linking turns the transformed Program into an *exec schedule*: buffers with storage classes and static layouts, host registers for index arithmetic, and instructions that call operators, launch compiled kernels, create views, copy, run collectives, call other schedules, and branch or loop on host registers. A *Runner* executes the schedule from native code; Python takes part only where a schedule instruction calls a Python implementation.
+A *call signature* describes the arguments: shape, strides, dtype, and device of Tensors, CKKS state of ciphertexts, plaintexts, and keys (depth, scale, prime ids, domain, residue representation, basis, components), and the values of Python scalars. Calls with equal signatures use the same specialization; Tensor contents do not enter the signature. Linking and scheduling turn the lowered module into an *exec schedule*: buffers with storage classes and static layouts, host registers for index arithmetic, and instructions that call operators, launch compiled kernels, create views, copy, run collectives, call other schedules, and branch or loop on host registers. A *Runner* executes the schedule from native code; Python takes part only where a schedule instruction calls a Python implementation.
 
-Materials, such as keys, encoded plaintexts, and numerical tables, are bound to schedule buffers once and stay at their addresses across executions. Changing a material's contents in place is visible to later executions.
+Materials, such as keys, prepared plaintexts, and numerical tables, are bound to schedule buffers and stay at their addresses across executions. A material replaced in the source by an object of the same layout is rebound before the next execution, and prepared plaintexts recomputed after a weight change are written into their existing storage.
 
 ## Storage classes
 
@@ -77,7 +77,7 @@ An exported artifact stores each specialization's schedule twice, as planned wit
 
 ## Numerical agreement with Eager
 
-Compiled results equal the Eager results bitwise unless rotation hoisting groups rotations: hoisted key switching rounds in a different order. Both results are deterministic and lie within the CKKS error of the computation.
+Compiled results equal the Eager results bitwise unless rotation hoisting groups rotations, because hoisted key switching rounds in a different order, or unless managed placement merges $\operatorname{roll}(a,k) \pm \operatorname{roll}(b,k)$ into $\operatorname{roll}(a \pm b,k)$, which uses one key switch fewer and usually lowers the noise. A public Tensor encoded inside a compiled function is prepared once and draws its stochastic-rounding samples at preparation. These results are deterministic and lie within the CKKS error of the computation.
 
 ## Manual Graph capture
 

@@ -8,7 +8,6 @@ import torch
 
 from fhelium.backend.implementation import OperationInvocation
 from fhelium.backend.resources import BoundResource, ResourceRequirement
-from fhelium.ir.dialects import ckks
 from fhelium.native.wrapper import ckks_ops, rns_ops
 from fhelium.backend.lowering import ExecBuilder
 
@@ -22,7 +21,7 @@ class NativeEncodeImplementation:
     """
 
     name = "native-ckks-encode"
-    operation_types = (ckks.EncodeOp,)
+    operations: tuple[str, ...] = ("fhelium_ckks.encode",)
     supports_in_place = False
 
     def resource_requirements(
@@ -54,7 +53,7 @@ class NativeDecodeImplementation:
     """Decode coefficients on the operation input device."""
 
     name = "native-ckks-decode"
-    operation_types = (ckks.DecodeOp,)
+    operations: tuple[str, ...] = ("fhelium_ckks.decode",)
     supports_in_place = False
 
     def resource_requirements(
@@ -86,7 +85,7 @@ class NativeIntegerCoefficientsToRnsImplementation:
     """Reduce integer coefficients using the supplied twice-modulus rows."""
 
     name = "native-ckks-integer-coefficients-to-rns"
-    operation_types = (ckks.IntegerCoefficientsToRnsOp,)
+    operations: tuple[str, ...] = ("fhelium_ckks.integer_coefficients_to_rns",)
     supports_in_place = False
 
     def resource_requirements(

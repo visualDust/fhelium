@@ -6,7 +6,7 @@ import re
 
 import hashlib
 import linecache
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from math import prod
@@ -16,10 +16,7 @@ import torch
 
 from fhelium.backend.ntt._stages import NttStages, endpoint_stages
 from fhelium.config.ntt import NttBackendPolicy
-from xdsl.dialects.builtin import IntegerAttr
-from xdsl.ir import Operation, SSAValue
-
-from fhelium.ir.dialects import ntt
+from fhelium.backend.fusion import FusedRegion, RegionOperation, RegionValue
 
 from ._expressions import (
     Anchor,
@@ -48,14 +45,16 @@ from ._ntt_codegen import (
 )
 
 
+_INVERSE = frozenset(
+    {
+        "fhelium_ntt.ntt_montgomery_to_coefficient_standard",
+        "fhelium_ntt.ntt_montgomery_to_coefficient_montgomery",
+    }
+)
+
+
 def _inverse(anchor: Anchor) -> bool:
-    return isinstance(
-        anchor.operation,
-        (
-            ntt.NttMontgomeryToCoefficientStandardOp,
-            ntt.NttMontgomeryToCoefficientMontgomeryOp,
-        ),
-    )
+    return anchor.operation.name in _INVERSE
 
 
 def _anchor_leaves(expressions: tuple[Expr, ...]) -> tuple[Expr, ...]:
@@ -254,9 +253,7 @@ def _limit_steps(
     )
 
 
-def _fusion_qualified(
-    operations: Sequence[Operation], max_endpoints: int | None
-) -> bool:
+def _fusion_qualified(region: FusedRegion, max_endpoints: int | None) -> bool:
     """Require a generated expression group when whole or unresolved anchors occur.
 
     Semantic matching is independent of this qualification. A complete native
@@ -268,34 +265,28 @@ def _fusion_qualified(
     from fhelium.backend.ntt._selection import select_operation_policy
     from ._layout import generated_structure
 
-    from ._matching import RegionMatcher, _outer, _state, _transform
+    from ._matching import transform
 
-    anchors = tuple(op for op in operations if _transform(op))
+    operations = region.operations
+    anchors = tuple(op for op in operations if transform(op))
     if not anchors:
         return True
-    layout = RegionMatcher(include_ntt=True).layout
     schedules = []
     sizes = []
     inverse = []
     for op in anchors:
-        shape, _ = layout(op.operands[0])
-        dimension = _state(_outer(op.operands[0])).get("ring_dimension")
+        shape = op.operands[0].shape
+        dimension = op.operands[0].state.get("ring_dimension")
         n = (
             shape[-1]
             if shape is not None
-            else int(dimension.value.data)
-            if isinstance(dimension, IntegerAttr)
+            else dimension
+            if isinstance(dimension, int)
             else None
         )
         log_n = n.bit_length() - 1 if n is not None else None
         policy = select_operation_policy(op, log_n=log_n)
-        direction = isinstance(
-            op,
-            (
-                ntt.NttMontgomeryToCoefficientStandardOp,
-                ntt.NttMontgomeryToCoefficientMontgomeryOp,
-            ),
-        )
+        direction = op.name in _INVERSE
         schedules.append(
             endpoint_stages(policy, log_n, direction)
             if policy is not None
@@ -307,21 +298,20 @@ def _fusion_qualified(
         return True
 
     selected = set(operations)
-    anchor_ids: dict[Operation, int] = {
+    anchor_ids: dict[RegionOperation, int] = {
         op: index for index, op in enumerate(anchors)
     }
 
     @lru_cache(maxsize=None)
     def expression(
-        value: SSAValue,
-    ) -> tuple[frozenset[Operation], frozenset[int]]:
+        value: RegionValue,
+    ) -> tuple[frozenset[RegionOperation], frozenset[int]]:
         owner = value.owner
-        if owner not in selected:
+        if owner is None or owner not in selected:
             return frozenset(), frozenset()
-        owner = cast(Operation, owner)
         if owner in anchor_ids:
             return frozenset(), frozenset((anchor_ids[owner],))
-        nodes: set[Operation] = set()
+        nodes: set[RegionOperation] = set()
         dependencies: set[int] = set()
         for operand in owner.operands:
             pure, prior = expression(operand)
@@ -338,14 +328,7 @@ def _fusion_qualified(
 
     inputs = tuple(expression(op.operands[0]) for op in anchors)
     prefix_nodes = frozenset().union(*(nodes for nodes, _ in inputs))
-    detached = all(op.parent_block() is None for op in operations)
-    outputs = tuple(
-        expression(value)
-        for op in operations
-        for value in op.results
-        if (detached and not value.uses)
-        or any(use.operation not in selected for use in value.uses)
-    )
+    outputs = tuple(expression(value) for value in region.outputs)
     if (
         all(plan is not None and plan.intervals for plan in schedules)
         and len(set(sizes)) == 1
@@ -366,7 +349,7 @@ def _fusion_qualified(
             )
         }
         first = min(completed, key=completed.__getitem__)
-        stores: list[set[Operation]] = [set() for _ in anchors]
+        stores: list[set[RegionOperation]] = [set() for _ in anchors]
         for nodes, dependencies in outputs:
             ready = max(dependencies, key=completed.__getitem__, default=first)
             # Recomputing an already materialized prologue for an external use
@@ -375,7 +358,7 @@ def _fusion_qualified(
         for step in steps:
             if step.native:
                 continue
-            group: set[Operation] = set()
+            group: set[RegionOperation] = set()
             for endpoint in step.endpoints:
                 if endpoint.transform:
                     group.add(anchors[endpoint.anchor])
@@ -399,7 +382,7 @@ def _fusion_qualified(
         for i, (nodes, _) in enumerate(inputs)
     ):
         return True
-    groups: dict[frozenset[int], set[Operation]] = {}
+    groups: dict[frozenset[int], set[RegionOperation]] = {}
     for nodes, dependencies in outputs:
         group = groups.setdefault(dependencies, set())
         group.update(nodes - prefix_nodes)
@@ -640,9 +623,10 @@ def _source_at(
             for lane, index in enumerate(indices):
                 if endpoint.prologue:
                     value = emit(expression, lane)
-                    if stage is not None and isinstance(
-                        anchor.operation,
-                        ntt.CoefficientStandardToNttMontgomeryOp,
+                    if (
+                        stage is not None
+                        and anchor.operation.name
+                        == "fhelium_ntt.coefficient_standard_to_ntt_montgomery"
                     ):
                         converted = stage.name("montgomery")
                         lines.append(
@@ -676,9 +660,9 @@ def _source_at(
                         f"{normalized} = montgomery_mul({value}, ninv, q, k, RADIX)"
                     )
                     value = normalized
-                    if isinstance(
-                        anchor.operation,
-                        ntt.NttMontgomeryToCoefficientStandardOp,
+                    if (
+                        anchor.operation.name
+                        == "fhelium_ntt.ntt_montgomery_to_coefficient_standard"
                     ):
                         standard = stage.name("standard")
                         lines.extend(
@@ -1225,7 +1209,7 @@ class NttExecution:
             strides.append(tuple(tuple(t.stride()) for t in selected))
             complete.append(
                 prepare_transition(
-                    _TRANSITIONS[type(anchor.operation)],
+                    _TRANSITIONS[anchor.operation.name],
                     policy.name,
                     in_place=True,
                 )

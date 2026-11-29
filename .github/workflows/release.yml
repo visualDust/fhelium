@@ -180,6 +180,12 @@ jobs:
             --index-url "$torch_index_url" "$torch_requirement"
           "$verification_python" -I -m pip install \
             --group build --group dev --no-build-isolation
+          # The runner keeps the pinned LLVM/MLIR between runs.
+          mlir_prefix="$RUNNER_TOOL_CACHE/fhelium-mlir"
+          "$verification_python" -I packaging/build_mlir.py \
+            --prefix "$mlir_prefix" \
+            --work-dir "$RUNNER_TEMP/fhelium-mlir-build"
+          export FHELIUM_MLIR_DIR="$mlir_prefix/lib/cmake/mlir"
           "$verification_python" -I -m pip install \
             --editable . --no-build-isolation --no-cache-dir
           "$verification_python" -I -m ruff check \
@@ -221,6 +227,7 @@ jobs:
           "$driver_python" -I -m pip install --only-binary=:all: \
             "build==1.5.0" \
             "jsonschema==4.26.0" \
+            "nanobind==2.15.0" \
             "scikit-build-core==1.0.3" \
             "twine==6.2.0"
           docker build --file packaging/manylinux_2_28.Dockerfile \
@@ -338,6 +345,7 @@ jobs:
                 --python-abi $cell.python_abi `
                 --python $python `
                 --work-root $workRoot `
+                --mlir-prefix (Join-Path $env:RUNNER_TOOL_CACHE 'fhelium-mlir') `
                 --output $env:RELEASE_OUTPUT `
                 --verify-install
               if ($LASTEXITCODE -ne 0) {

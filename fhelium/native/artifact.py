@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import os
-import struct
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any, cast
 
@@ -28,11 +27,17 @@ def _io() -> Any:
 
 
 def native_identity() -> dict[str, str]:
-    """Return the identity of the loaded native library and Triton that artifacts record and loaders compare."""
-    import triton
+    """Return the identity of the loaded native library and Triton that artifacts record and loaders compare.
 
+    ``triton_version`` is empty in environments without Triton, such as CPU-only Torch installations.
+    """
     identity = json.loads(_io().native_identity())
-    identity["triton_version"] = triton.__version__
+    try:
+        import triton
+    except ImportError:
+        identity["triton_version"] = ""
+    else:
+        identity["triton_version"] = triton.__version__
     return identity
 
 
@@ -90,11 +95,28 @@ def save_artifact(
 
 
 def load_artifact(
-    path: str | os.PathLike[str], device: torch.device | str
+    path: str | os.PathLike[str],
+    device: torch.device
+    | str
+    | Mapping[torch.device | str, torch.device | str],
 ) -> Any:
-    """Load an artifact for execution on ``device`` as ``torch.classes.fhelium.Artifact``."""
+    """Load an artifact as ``torch.classes.fhelium.Artifact``.
+
+    A single ``device`` places the artifact's execution device there; a mapping places each artifact CUDA device it names on the CUDA device it maps to. Other CUDA devices of the artifact keep their indices.
+    """
     _io()
-    return torch.classes.fhelium.Artifact(os.fspath(path), torch.device(device))
+    if isinstance(device, Mapping):
+        return torch.classes.fhelium.Artifact(
+            os.fspath(path),
+            None,
+            {
+                str(torch.device(source)): str(torch.device(target))
+                for source, target in device.items()
+            },
+        )
+    return torch.classes.fhelium.Artifact(
+        os.fspath(path), torch.device(device), {}
+    )
 
 
 Binding = Mapping[object, str] | Callable[[object], str | None]
@@ -111,13 +133,16 @@ class ArtifactWriter:
         self.targets = tuple(targets)
         self._entries: dict[str, dict[str, Any]] = {}
         self._kernels: list[dict[str, Any]] = []
-        self._kernel_ids: dict[tuple[int, tuple[object, ...]], int] = {}
+        self._kernel_ids: dict[tuple[object, object], int] = {}
         self._constants: list[dict[str, Any]] = []
         self._constant_ids: dict[tuple[object, ...], int] = {}
         self._tensors: dict[str, torch.Tensor] = {}
         self._keep: list[object] = []
-        self._callees: dict[int, str] = {}
+        self._callees: dict[object, str] = {}
         self._python: list[str] = []
+        # CUDA devices of the entries and constants; a caller adds those of
+        # the material records it writes.
+        self.devices: set[torch.device] = set()
 
     def entry(self, name: str, schedule: Any, *, binding: Binding) -> str:
         """Encode ``schedule`` as entry ``name`` and return the name.
@@ -133,13 +158,25 @@ class ArtifactWriter:
             )
         return name
 
-    def build(self) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
-        """Return the manifest fields ``entries``, ``kernels`` and ``constants`` and the tensors they name."""
+    def build(
+        self, device: torch.device
+    ) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+        """Return the manifest fields ``entries``, ``kernels``, ``constants`` and ``devices`` and the tensors they name.
+
+        ``devices`` records ``device``, the device the entries' Ciphertext payloads lie on, as ``execution`` and the further CUDA devices in :attr:`devices` as ``other``.
+        """
+        execution = torch.device(device)
+        if execution.type == "cuda" and execution.index is None:
+            execution = torch.device("cuda", torch.cuda.current_device())
         return (
             {
                 "entries": dict(self._entries),
                 "kernels": list(self._kernels),
                 "constants": list(self._constants),
+                "devices": {
+                    "execution": str(execution),
+                    "other": sorted(str(d) for d in self.devices - {execution}),
+                },
             },
             dict(self._tensors),
         )
@@ -151,7 +188,6 @@ class ArtifactWriter:
             CalledSchedule,
             Constant,
             Material,
-            ObjectRef,
             PythonCallee,
             Schedule,
         )
@@ -161,78 +197,19 @@ class ArtifactWriter:
         else:
             schedule = source._schedule()
             plan = source.plan
-        strings: dict[str, int] = {}
-
-        def string(text: str) -> int:
-            return strings.setdefault(text, len(strings))
-
-        buffers: list[int] = [len(schedule.buffers)]
-        for storage, sizes, strides, dtype, device in schedule.buffers:
-            buffers.append(string(storage))
-            for values in (sizes, strides):
-                if values is None:
-                    buffers.append(-1)
-                else:
-                    buffers.append(len(values))
-                    buffers.extend(values)
-            buffers.append(-1 if dtype is None else string(str(dtype)))
-            buffers.append(-1 if device is None else string(str(device)))
-
-        code: list[int] = [len(schedule.instructions)]
-
-        def value(item: object) -> None:
-            if item is None:
-                code.append(0)
-            elif isinstance(item, bool):
-                code.extend((3, int(item)))
-            elif isinstance(item, int):
-                code.extend((1, item))
-            elif isinstance(item, float):
-                code.extend(
-                    (2, struct.unpack("<q", struct.pack("<d", item))[0])
-                )
-            elif isinstance(item, str):
-                code.extend((4, string(item)))
-            elif isinstance(item, (list, tuple)):
-                code.extend((5, len(item)))
-                for element in item:
-                    value(element)
-            elif isinstance(item, torch.dtype):
-                code.extend((6, string(str(item))))
-            elif isinstance(item, torch.device):
-                code.extend((7, string(str(item))))
-            elif isinstance(item, torch.memory_format):
-                code.extend((10, string(str(item).removeprefix("torch."))))
-            elif isinstance(item, torch.layout):
-                code.extend((11, string(str(item).removeprefix("torch."))))
-            else:
-                raise ExportError(
-                    f"Entry {name} has a builder argument of type {type(item).__name__}"
-                )
-
+        code = schedule.code
+        kernels: list[tuple[int, tuple[int, ...]]] = []
         callees: list[str] = []
-        for instruction in schedule.instructions:
-            method = cast(str, instruction[0])
-            arguments: list[Any] = list(instruction[1:])
-            if method == "launch":
-                reference, device, grid, kinds, values, signature = arguments
-                kernel = schedule.objects[cast(ObjectRef, reference).index]
-                index, positions = self._kernel(kernel, tuple(signature))
-                code.extend((string(method), 5, 8, index))
-                for item in (
-                    device,
-                    grid,
-                    [kinds[i] for i in positions],
-                    [values[i] for i in positions],
-                ):
-                    value(item)
-                continue
-            if method == "call":
-                callee = cast(
-                    CalledSchedule,
-                    schedule.objects[cast(ObjectRef, arguments[0]).index],
+        for event in code.references():
+            if event[0] == "launch":
+                _, index, signature = event
+                kernels.append(
+                    self._kernel(schedule.objects[index], tuple(signature))
                 )
-                function = callee.function
+            elif event[0] == "call":
+                function = cast(
+                    CalledSchedule, schedule.objects[event[1]]
+                ).function
                 callee_name = self._callees.get(id(function))
                 if callee_name is None:
                     callee_name = f"{name}/call{len(callees)}"
@@ -240,25 +217,19 @@ class ArtifactWriter:
                     self._keep.append(function)
                     self._entry(callee_name, function, binding)
                 callees.append(callee_name)
-                code.extend(
-                    (string(method), len(arguments), 9, string(callee_name))
-                )
-                for item in arguments[1:]:
-                    value(item)
-                continue
-            if method == "python_call":
-                callee = cast(
-                    PythonCallee,
-                    schedule.objects[cast(ObjectRef, arguments[0]).index],
-                )
-                function = callee.function
+            else:
+                function = cast(
+                    PythonCallee, schedule.objects[event[1]]
+                ).function
                 self._python.append(
                     getattr(function, "__qualname__", repr(function))
                 )
-                continue
-            code.extend((string(method), len(arguments)))
-            for item in arguments:
-                value(item)
+        if self._python:
+            return
+        buffers, stream, strings, streams, devices = code.encode(
+            kernels, callees
+        )
+        self.devices.update(torch.device(name) for name in devices)
 
         bindings: list[list[Any]] = []
         for buffer, bound in schedule.bindings:
@@ -288,14 +259,16 @@ class ArtifactWriter:
             outputs.append([kind, item])
 
         prefix = f"entry.{name}"
-        self._tensors[f"{prefix}.buffers"] = torch.tensor(
-            buffers, dtype=torch.int64
+        self._tensors[f"{prefix}.buffers"] = torch.frombuffer(
+            bytearray(buffers), dtype=torch.int64
         )
-        self._tensors[f"{prefix}.code"] = torch.tensor(code, dtype=torch.int64)
+        self._tensors[f"{prefix}.code"] = torch.frombuffer(
+            bytearray(stream), dtype=torch.int64
+        )
         arena_bytes = None if plan is None else dict(plan.arena_bytes)
         output_bytes = None if plan is None else plan.output_bytes
         self._entries[name] = {
-            "strings": list(strings),
+            "strings": strings,
             "buffers": f"{prefix}.buffers",
             "code": f"{prefix}.code",
             "int_registers": schedule.int_registers,
@@ -314,13 +287,157 @@ class ArtifactWriter:
                 {"symbol": group.symbol, "size": group.size}
                 for group in schedule.groups
             ],
-            "streams": [
-                instruction[2]
-                for instruction in schedule.instructions
-                if instruction[0] == "stream"
-            ]
-            or None,
+            "streams": streams,
         }
+
+    def copy(
+        self,
+        name: str,
+        path: str | os.PathLike[str],
+        source: str,
+        symbols: Callable[[str], str],
+    ) -> None:
+        """Copy entry ``source`` of the artifact at ``path``, with its called entries, kernels and constants, as entry ``name``.
+
+        The planned schedule is copied as stored. ``symbols`` names the material each stored material symbol binds in this artifact.
+        """
+        tensors, metadata = load_container(path)
+        manifest = json.loads(metadata["fhelium.manifest"])
+        self._copy(name, source, manifest, tensors, os.fspath(path), symbols)
+
+    def _copy(
+        self,
+        name: str,
+        source: str,
+        manifest: Mapping[str, Any],
+        tensors: Mapping[str, torch.Tensor],
+        path: str,
+        symbols: Callable[[str], str],
+    ) -> None:
+        record = manifest["entries"][source]
+        recorded = manifest["devices"]
+        self.devices.update(
+            torch.device(name)
+            for name in (recorded["execution"], *recorded["other"])
+            if name.startswith("cuda")
+        )
+        strings = record["strings"]
+        code = tensors[record["code"]].tolist()
+        # Called entries are copied where their call appears and take names
+        # under ``name``, so kernels and constants keep the order of writing.
+        renamed: dict[str, str] = {}
+        callees: list[str] = []
+        position = 1
+
+        def value() -> None:
+            nonlocal position
+            tag = code[position]
+            position += 1
+            if tag == 0:
+                return
+            if tag == 5:
+                count = code[position]
+                position += 1
+                for _ in range(count):
+                    value()
+                return
+            if tag == 8:
+                code[position] = self._copied_kernel(
+                    manifest, tensors, path, code[position]
+                )
+            elif tag == 9:
+                callee = strings[code[position]]
+                if callee not in renamed:
+                    key = (path, callee)
+                    callee_name = self._callees.get(key)
+                    if callee_name is None:
+                        callee_name = f"{name}/call{len(callees)}"
+                        self._callees[key] = callee_name
+                        self._copy(
+                            callee_name,
+                            callee,
+                            manifest,
+                            tensors,
+                            path,
+                            symbols,
+                        )
+                    renamed[callee] = callee_name
+                callees.append(renamed[callee])
+            position += 1
+
+        for _ in range(code[0]):
+            count = code[position + 1]
+            position += 2
+            for _ in range(count):
+                value()
+        strings = [renamed.get(text, text) for text in strings]
+        bindings = [
+            [
+                buffer,
+                (
+                    {
+                        "constant": self._copied_constant(
+                            manifest, tensors, path, bound["constant"]
+                        )
+                    }
+                    if "constant" in bound
+                    else {"material": symbols(bound["material"])}
+                ),
+            ]
+            for buffer, bound in record["bindings"]
+        ]
+        prefix = f"entry.{name}"
+        self._tensors[f"{prefix}.buffers"] = tensors[record["buffers"]]
+        self._tensors[f"{prefix}.code"] = torch.tensor(code, dtype=torch.int64)
+        self._entries[name] = {
+            **record,
+            "strings": strings,
+            "buffers": f"{prefix}.buffers",
+            "code": f"{prefix}.code",
+            "bindings": bindings,
+            "callees": callees,
+        }
+
+    def _copied_kernel(
+        self,
+        manifest: Mapping[str, Any],
+        tensors: Mapping[str, torch.Tensor],
+        path: str,
+        index: int,
+    ) -> int:
+        key = (path, index)
+        found = self._kernel_ids.get(key)
+        if found is not None:
+            return found
+        found = self._kernel_ids[key] = len(self._kernels)
+        record = manifest["kernels"][index]
+        images = {}
+        for architecture, image in record["images"].items():
+            images[architecture] = f"kernel.{found}.{architecture}"
+            self._tensors[images[architecture]] = tensors[image]
+        if self.targets and any(t not in images for t in self.targets):
+            raise ExportError(
+                "Kernels copied from a stored artifact have no images for further architectures"
+            )
+        self._kernels.append({**record, "images": images})
+        return found
+
+    def _copied_constant(
+        self,
+        manifest: Mapping[str, Any],
+        tensors: Mapping[str, torch.Tensor],
+        path: str,
+        index: int,
+    ) -> int:
+        key = (path, index)
+        found = self._constant_ids.get(key)
+        if found is not None:
+            return found
+        found = self._constant_ids[key] = len(self._constants)
+        record = manifest["constants"][index]
+        self._tensors[f"const.{found}"] = tensors[record["tensor"]]
+        self._constants.append({**record, "tensor": f"const.{found}"})
+        return found
 
     # Kernels and constants -------------------------------------------------
 
@@ -406,9 +523,11 @@ class ArtifactWriter:
                 "sizes": list(tensor.shape),
                 "strides": list(tensor.stride()),
                 "offset": 0,
-                "device": "cpu" if tensor.device.type == "cpu" else "cuda",
+                "device": str(tensor.device),
             }
         )
+        if tensor.device.type == "cuda":
+            self.devices.add(tensor.device)
         return index
 
 

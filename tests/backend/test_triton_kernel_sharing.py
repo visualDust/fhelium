@@ -2,38 +2,39 @@
 
 from __future__ import annotations
 
-from xdsl.dialects.builtin import ArrayAttr, IntegerAttr, StringAttr
-from xdsl.ir import Block
+import pytest
 
+pytest.importorskip("triton")
+
+from fhelium.backend.fusion import FusedRegion, RegionValue
 from fhelium.backend.triton._expressions import (
     ExpressionGraph,
     InputLayout,
 )
 from fhelium.backend.triton._pointwise import PointwisePlan
-from fhelium.ir.dialects import fusion, rns
 
 N = 256
 
 
-def _bundle(shape: tuple[int, ...]) -> rns.RnsBundleType:
-    return rns.RnsBundleType(
-        {
-            "shape": ArrayAttr(IntegerAttr(x, 64) for x in shape),
-            "device": StringAttr("cuda:0"),
-            "dtype": StringAttr("torch.int64"),
-        }
-    )
-
-
-def _region(rows: int) -> fusion.FusedOp:
-    value = _bundle((rows, N))
-    block = Block(arg_types=(value, value, rns.RnsParametersType()))
-    x, y, parameters = block.args
-    total = rns.AddStandardOp(x, y, parameters, value)
-    product = rns.MontgomeryMultiplyOp(total, x, parameters, value)
-    block.add_ops((total, product, fusion.YieldOp((product,))))
-    outer = Block(arg_types=tuple(arg.type for arg in block.args))
-    return fusion.FusedOp(outer.args, (value,), block)
+def _region(rows: int) -> FusedRegion:
+    state = {"shape": (rows, N), "device": "cuda:0", "dtype": "torch.int64"}
+    x, y = RegionValue("polynomial", state), RegionValue("polynomial", state)
+    parameters = RegionValue("parameters", {})
+    region = FusedRegion((x, y, parameters), (), (), "triton-fused")
+    (total,) = region.add(
+        "fhelium_rns.add_standard",
+        (x, y, parameters),
+        [("polynomial", state)],
+        {},
+    ).results
+    (product,) = region.add(
+        "fhelium_rns.montgomery_multiply",
+        (total, x, parameters),
+        [("polynomial", state)],
+        {},
+    ).results
+    region.outputs = (product,)
+    return region
 
 
 def _plan(rows: int, strides: tuple[int, int]) -> PointwisePlan:

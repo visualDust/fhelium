@@ -29,11 +29,8 @@ def _message(seed: int, size: int = 32) -> torch.Tensor:
 def engine() -> Iterator[Engine]:
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
-    previous_device = torch.get_default_device()
-    torch.set_default_device("cuda:0")
     instance = Engine(Preset.slots8192_scale40_depth7)
     yield instance
-    torch.set_default_device(previous_device)
     del instance
     gc.collect()
     torch.cuda.empty_cache()
@@ -48,8 +45,8 @@ def test_cuda_graph_replays_dynamic_exact_values_at_fixed_addresses(
     prototype_messages = (_message(1), _message(2))
     prototype = {
         "operands": [
-            engine.encrypt_message(prototype_messages[0]),
-            engine.encrypt_message(prototype_messages[1]),
+            engine.encrypt_message(prototype_messages[0], device="cuda:0"),
+            engine.encrypt_message(prototype_messages[1], device="cuda:0"),
         ]
     }
 
@@ -69,8 +66,8 @@ def test_cuda_graph_replays_dynamic_exact_values_at_fixed_addresses(
     first_messages = (_message(3), _message(4))
     first_inputs = {
         "operands": [
-            engine.encrypt_message(first_messages[0]),
-            engine.encrypt_message(first_messages[1]),
+            engine.encrypt_message(first_messages[0], device="cuda:0"),
+            engine.encrypt_message(first_messages[1], device="cuda:0"),
         ]
     }
     first = program.replay(first_inputs, synchronize=True)
@@ -91,8 +88,8 @@ def test_cuda_graph_replays_dynamic_exact_values_at_fixed_addresses(
     second_messages = (_message(5), _message(6))
     second_inputs = {
         "operands": [
-            engine.encrypt_message(second_messages[0]),
-            engine.encrypt_message(second_messages[1]),
+            engine.encrypt_message(second_messages[0], device="cuda:0"),
+            engine.encrypt_message(second_messages[1], device="cuda:0"),
         ]
     }
     owned = program.replay(
@@ -136,7 +133,7 @@ def test_cuda_graph_replays_dynamic_exact_values_at_fixed_addresses(
 def test_cuda_graph_orders_pinned_transfer_before_prepared_replay(
     engine: Engine,
 ) -> None:
-    prototype = engine.encrypt_message(_message(20))
+    prototype = engine.encrypt_message(_message(20), device="cuda:0")
     program = CudaGraphProgram.capture(
         lambda value: engine.add(value, value),
         example_inputs=(prototype,),
@@ -144,7 +141,9 @@ def test_cuda_graph_orders_pinned_transfer_before_prepared_replay(
     )
     output_pointer = program.output.data.data_ptr()
     message = _message(21)
-    pinned_source = pin_value_tree(engine.encrypt_message(message).cpu())
+    pinned_source = pin_value_tree(
+        engine.encrypt_message(message, device="cuda:0").cpu()
+    )
     transfer_stream = torch.cuda.Stream(device=program.device)
     copied = program.copy_inputs_from(
         pinned_source,

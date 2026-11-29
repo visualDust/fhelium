@@ -25,17 +25,16 @@ flowchart TB
     subgraph USAGE[Usage models]
         direction TB
         EAGER[Eager<br/>operation call]
-        MANUAL[Manual Compilation<br/>and Pipeline]
-        CALLABLE[Callable capture<br/>and specialization]
+        CALLABLE[Compiled callable<br/>and specialization]
         CACHE[(Specialization cache<br/>resident or on disk<br/>artifact format)]
         CALLABLE <--> CACHE
     end
 
     subgraph PIPE[Compile pipeline]
         direction LR
-        PROGRAM[Program]
-        PASSES[Analysis and<br/>transformation passes]
-        SELECT[Implementation<br/>selection and lowering<br/>whole operation, RNS/NTT,<br/>fusion regions]
+        PROGRAM[Captured MLIR<br/>module]
+        PASSES[Caller pipeline and<br/>preparation outlining]
+        SELECT[RNS/NTT lowering,<br/>rotation hoisting,<br/>fusion regions]
         SCHED[Exec schedule<br/>operator calls, kernel<br/>launches, copies, collectives,<br/>buffers, streams]
         PROGRAM --> PASSES --> SELECT --> SCHED
     end
@@ -72,7 +71,7 @@ flowchart TB
     SYSTEMS -. application composition .-> APP
     APP --> USAGE
     SEM -. defines .-> USAGE
-    USAGE -->|cache miss or manual Program| PIPE
+    USAGE -->|new call signature| PIPE
     USAGE -->|Eager call or cache hit| EXECUTION
     PIPE -->|exec schedule, store, export| EXECUTION
     BACKEND -. lowered into .-> PIPE
@@ -89,19 +88,19 @@ A public `Ciphertext`, `Plaintext`, `CompressedPlaintext`, or key combines Tenso
 
 Registered operations define their input requirements, result types, and state effects. Selected implementations declare the numerical operands and non-Tensor execution handles they consume. These definitions establish operation meaning across every execution route.
 
-Applications enter this layer through two usage models. **Eager** applies one operation and its CKKS state transition immediately. **Compile** represents operations and values in a Program, where selected passes can analyze, schedule, preserve, or lower them before Backend linking produces an exec schedule. Manual Program/Compilation/Pipeline execution and callable specialization use the same Compile machinery. A compiled callable additionally keys each specialization by its call signature and keeps it resident and, for a cacheable source, in an on-disk entry stored in the artifact format; a hit runs the stored schedule without capture or linking. Both usage models retain the meaning declared by the registered operation catalog.
+Applications enter this layer through two usage models. **Eager** applies one operation and its CKKS state transition immediately. **Compile** captures the Engine operations of a Python function as an MLIR module of typed CKKS operations, runs a caller-selected pass pipeline on it, lowers it to residue-level operations, and links it into an exec schedule. A compiled callable keys each specialization by its call signature and keeps it resident and, with the persistent cache, in an on-disk entry stored in the artifact format; a hit runs the stored schedule without lowering or linking, and a source-key hit also skips capture. Both usage models retain the meaning declared by the registered operation catalog.
 
 ## Backend composition layer
 
-The **Backend** owns registered operation implementations and a workspace of named non-Tensor execution handles. Compile passes select implementations, prepare their numerical operands, and link the Program through the Backend's execution interface.
+The **Backend** owns registered operation implementations, keyed by MLIR operation name, and the device resources from which numerical tables are built. Eager dispatches one operation to its implementation; Compile links each lowered operation of a module to a Backend fragment of the same implementations.
 
-A Program can retain a whole CKKS operation, expose lower-level RNS/NTT operations, or group compatible operations into a fusion region. Whole implementations can compose the same RNS/NTT algorithms used by exposed operations. Generated implementations consume selected regions and produce device kernels or sequences combining generated and native stages.
+A compiled module can keep a whole CKKS operation, such as a key switch whose layout is not lowered, expose lower-level RNS/NTT operations, or group compatible RNS/NTT operations into a fused region. Whole implementations compose the same RNS/NTT algorithms used by exposed operations. Generated implementations consume fused regions and produce Triton device kernels.
 
-Keys, arithmetic parameters, transform tables, and rounding state are Tensor operands supplied through `Compilation.material_bindings` for Compile or direct arguments for Eager. Process groups and encryption samplers are non-Tensor handles supplied through Backend resource bindings. These inputs preserve their respective data and execution lifetimes.
+Keys and public Tensors reach a compiled function as materials: objects the function reads, bound by symbol and located again on each call. Arithmetic parameters and transform tables are built from the Backend's device resources from table descriptions in the lowered module. Eager receives the same values as direct arguments.
 
 ## Execution layer
 
-Eager resolves and caches one device-local call at a time and invokes the registered implementation directly. Compile lowers the selected implementations into an exec schedule: operator calls, generated-kernel launches, views and copies, collectives, schedule calls, and host control flow over buffers with assigned storage and streams. The libfhelium Runner executes the schedule from native code. It places temporaries in a per-device arena, captures capture-safe segments as CUDA Graphs on CUDA, overlaps host-device transfers with computation, and runs consecutive CPU instructions as tasks on a CPU worker lane. Manual execution, compiled callables, `fhelium.compile.load` in Python, and `fhelium::Artifact` in C++ run schedules through this Runner; an exported artifact stores the linked schedules so that another process runs them without capture or linking.
+Eager resolves and caches one device-local call at a time and invokes the registered implementation directly. Compile lowers the selected implementations into an exec schedule: operator calls, generated-kernel launches, views and copies, collectives, schedule calls, and host control flow over buffers with assigned storage and streams. The libfhelium Runner executes the schedule from native code. It places temporaries in a per-device arena, captures capture-safe segments as CUDA Graphs on CUDA, overlaps host-device transfers with computation, and runs consecutive CPU instructions as tasks on a CPU worker lane. Compiled callables, `fhelium.compile.load` in Python, and `fhelium::Artifact` in C++ run schedules through this Runner; an exported artifact stores the linked schedules so that another process runs them without capture or linking.
 
 ## Native CPU and GPU layers
 
@@ -117,7 +116,7 @@ The operation path composes with several system owners:
 - `fhelium.compile` also supplies callable specialization, the persistent compile cache, and export and loading of compiled artifacts;
 - `fhelium.distributed` supplies process setup, typed value transport, and CKKS-aware collectives for rank-local execution;
 - `fhelium.residency` owns live materializations, byte accounting, placement admission, and asynchronous lifetimes;
-- serialization preserves public values or Program text with selected Tensor bindings, and `fhelium.store` manages named generations of those persistent representations.
+- serialization preserves public values in value files, and `fhelium.store` manages named generations of stored values.
 
 Applications compose these mechanisms around Eager calls and compiled calls: buffers stage the next request while the current one runs, Residency holds keys and weights between calls, process groups carry the collectives compiled into rank-local schedules, and artifacts carry schedules to other processes. They select devices, keys, placement policies, distributed schedules, and persistence behavior according to the workload.
 
@@ -127,15 +126,14 @@ Applications compose these mechanisms around Eager calls and compiled calls: buf
 | --- | --- |
 | `fhelium.values` | Public payload-bearing values, represented CKKS state, and keys |
 | `fhelium.eager` | Immediate operation transitions, key inventory, and device-local direct dispatch |
-| `fhelium.ir` | Program structure, registered operation semantics, types, and analyses |
-| `fhelium.compile` | Source capture, Compilation materials/workspaces, passes, lowering, implementation selection, preparation, linking, the compile cache, and export and loading of compiled artifacts |
-| `fhelium.backend` | Implementation registry, numerical execution and kernel generation, non-Tensor resource workspace, exec schedules, and the Runner with its arena and Graph segments |
+| `fhelium.compile` | Capture, the MLIR pass pipeline, preparation outlining, lowering, linking, specialization reuse, the persistent cache, and export and loading of compiled artifacts |
+| `fhelium.backend` | Implementation registry, numerical execution and kernel generation, device resources, exec schedules, and the Runner with its arena and Graph segments |
 | `fhelium.native` | Native extension loading, application binary interface (ABI) diagnostics, typed wrappers, and device inspection |
 | `fhelium.runtime` | Hardware and memory observations, reusable and double-buffered device storage, and manual CUDA Graph capture |
 | `fhelium.compile.CompiledCallable` | Input specialization, preparation and executable reuse over the Compile pipeline |
 | `fhelium.distributed` | Process setup, typed transport, and CKKS-aware collectives |
 | `fhelium.residency` | Live-value ownership, byte accounting, placement admission, and lifetimes |
-| `fhelium.serialization` and `fhelium.store` | Durable value and Compilation representation, logical names, and generation management |
+| `fhelium.serialization` and `fhelium.store` | Durable value representation, logical names, and generation management |
 
 Applications compose these owners by selecting passes, implementations, resources, devices, keys, placement policies, and distributed schedules. This keeps research choices visible at the layer where they are made and allows their effects to be measured across the complete workload.
 
@@ -143,7 +141,7 @@ Applications compose these owners by selecting passes, implementations, resource
 
 - CKKS values: [Value model and identity](../ckks/value-model-and-identity.md)
 - Operation effects: [Evaluator operation transitions](../ckks/evaluator-operation-transitions.md)
-- Program representation: [Neutral IR programs](../neutral-ir-programs.md)
-- Compile lifecycle: [Open compiler stack](../open-compiler-stack.md)
+- Compiled representation: [Compiler IR](../compiler-ir.md)
+- Compile lifecycle: [Compile pipeline](../compile-pipeline.md)
 - Runtime ownership: [Ownership and responsibilities](ownership-and-responsibilities.md)
 - Execution lifetimes: [Signatures and buffers](../execution/signatures-and-buffers.md)

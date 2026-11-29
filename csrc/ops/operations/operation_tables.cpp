@@ -505,51 +505,22 @@ void fill_key_switch_ntt_tables(KeySwitchTables& tables,
 void add_rotation_sum_tables(KeySwitchTables& tables,
                              const RnsBasis& basis,
                              const KeySwitchTableSpec& spec,
-                             c10::IntArrayRef next_prime_ids,
                              std::string_view rounding) {
   check_rounding(rounding);
   const Context context(basis);
   const auto& q = spec.q_prime_ids;
   const auto& p = spec.p_prime_ids;
-  const std::vector<int64_t> next =
-      next_prime_ids.empty() ? q : next_prime_ids.vec();
-  std::vector<int64_t> dropped;
-  for (const auto id : q) {
-    if (!contains(next, id)) {
-      dropped.push_back(id);
-    }
-  }
-  for (const auto id : next) {
-    TORCH_CHECK_VALUE(
-        contains(q, id),
-        "Rotation-sum rescale requires a transition that only drops Q rows");
-  }
-  TORCH_CHECK_VALUE(
-      next_prime_ids.empty() || !dropped.empty(),
-      "Rotation-sum rescale requires a transition that only drops Q rows");
   const auto P = context.moduli(p);
-  const auto M = context.moduli(dropped);
+  const auto qp = concat({q, p});
   tables.sum_p_montgomery = context.on_device(
       rns::product_residues(P, context.moduli(q), 1, true, context.dtype));
-  const auto quotient_ids = concat({next, dropped, p});
-  tables.sum_quotient_inverses = context.trailing_inverses(
-      quotient_ids, static_cast<int64_t>(p.size() + dropped.size()));
+  tables.sum_quotient_inverses =
+      context.trailing_inverses(qp, static_cast<int64_t>(p.size()));
   if (rounding == "nearest") {
-    tables.sum_quotient_half = context.on_device(rns::half_product_residues(
-        concat({P, M}), context.moduli(quotient_ids), context.dtype));
+    tables.sum_quotient_half = context.on_device(
+        rns::half_product_residues(P, context.moduli(qp), context.dtype));
   }
-  const auto& qp_parameters = tables.qp_parameters;
-  if (dropped.empty()) {
-    tables.sum_quotient_parameters = qp_parameters;
-    return;
-  }
-  auto order = positions(concat({next, dropped}), q);
-  for (size_t i = 0; i < p.size(); ++i) {
-    order.push_back(static_cast<int64_t>(q.size() + i));
-  }
-  tables.sum_quotient_order = index_tensor(order, context.device);
-  tables.sum_quotient_parameters =
-      qp_parameters.index_select(1, tables.sum_quotient_order);
+  tables.sum_quotient_parameters = tables.qp_parameters;
 }
 
 RescaleTables build_rescale_tables(const RnsBasis& basis,
@@ -932,7 +903,6 @@ rotation_sum_table_set(const at::Tensor& parameters,
                        int64_t log_n,
                        c10::IntArrayRef q_prime_ids,
                        c10::IntArrayRef p_prime_ids,
-                       c10::IntArrayRef next_prime_ids,
                        std::string_view rounding) {
   const auto rns = basis(parameters, moduli, log_n);
   fhelium::KeySwitchTableSpec spec;
@@ -942,7 +912,7 @@ rotation_sum_table_set(const at::Tensor& parameters,
   qp.insert(qp.end(), p_prime_ids.begin(), p_prime_ids.end());
   fhelium::KeySwitchTables tables;
   tables.qp_parameters = fhelium::select_rns_parameters(rns, qp);
-  fhelium::add_rotation_sum_tables(tables, rns, spec, next_prime_ids, rounding);
+  fhelium::add_rotation_sum_tables(tables, rns, spec, rounding);
   tables.qp_parameters = at::Tensor();
   return fhelium::defined_table_slots(std::move(tables));
 }

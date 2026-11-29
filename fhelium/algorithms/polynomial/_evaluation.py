@@ -77,11 +77,7 @@ def _validate_encrypted_evaluation(
     """Validate all polynomial-evaluator entry requirements."""
 
     _validate_polynomial_coefficients(polynomial)
-    if not isinstance(ciphertext, Ciphertext):
-        raise TypeError(
-            f'{evaluator_name} expects Ciphertext, '
-            f'got {type(ciphertext).__name__}'
-        )
+    engine.validate_ciphertext(ciphertext)
     if (
         ciphertext.polynomial_domain,
         ciphertext.residue_representation,
@@ -91,7 +87,6 @@ def _validate_encrypted_evaluation(
             'NTT/Montgomery ciphertext input'
         )
     ciphertext.assert_state(modulus_basis='Q', components=2)
-    engine.validate_ciphertext(ciphertext)
     output_depth = ciphertext.depth + required_depths
     if output_depth > engine.max_depth:
         raise ValueError(

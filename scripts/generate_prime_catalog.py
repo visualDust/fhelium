@@ -185,7 +185,9 @@ def generate_scaling_catalog() -> PrimeTable:
         if primes:
             catalog[scaling_bits, degree] = primes
         if completed % 5 == 0 or completed == len(inputs):
-            print(f"Generated scaling-prime candidates {completed}/{len(inputs)}")
+            print(
+                f"Generated scaling-prime candidates {completed}/{len(inputs)}"
+            )
 
     failures = sorted(
         (bits, degree)
@@ -250,7 +252,9 @@ def render_catalog(scaling: PrimeTable, special: PrimeTable) -> str:
     def entries(catalog: PrimeTable) -> list[str]:
         rows = []
         for (bits, degree), primes in sorted(catalog.items()):
-            rows.append(f"    {{{bits}, {degree}, {len(values)}, {len(primes)}}},")
+            rows.append(
+                f"    {{{bits}, {degree}, {len(values)}, {len(primes)}}},"
+            )
             values.extend(primes)
         return rows
 

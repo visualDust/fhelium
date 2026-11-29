@@ -1,6 +1,6 @@
 # Compressed plaintext storage and execution
 
-`CompressedPlaintext` represents an RNS plaintext through compact coefficient or NTT rows and an encoded-axis expansion rule. FHElium can check and compress existing dense encoded data or prepare compact data directly from one period of message slots. Eager, captured Programs, and generated arithmetic consume the compact storage through the same represented layouts.
+`CompressedPlaintext` represents an RNS plaintext through compact coefficient or NTT rows and an encoded-axis expansion rule. FHElium can check and compress existing dense encoded data or prepare compact data directly from one period of message slots. Eager, compiled functions, and generated arithmetic consume the compact storage through the same represented layouts.
 
 ## What is stored?
 
@@ -59,7 +59,7 @@ The smaller FFT and a full-ring FFT can have different floating-point roundoff n
 
 ## How do addition and multiplication read compact data?
 
-`backend/ckks/arithmetic.py` implements `NativeCompressedPlaintextImplementation`. Eager dispatches `ckks.AddCompressedPlaintextOp` or `ckks.MultiplyCompressedPlaintextOp`; linked Programs resolve those same operations. All three layouts support the following arithmetic:
+`backend/ckks/arithmetic.py` implements `NativeCompressedPlaintextImplementation`. It implements `fhelium_rns.add_compressed_plaintext` and `fhelium_rns.multiply_compressed_plaintext`, which Eager dispatches for `add_plaintext` and `multiply_plaintext` with a compressed operand and to which `fhelium-lower-ckks-to-rns` lowers the corresponding `fhelium_ckks` operations of compiled functions. All three layouts support the following arithmetic:
 
 | Operation | Input state | Effect |
 | --- | --- | --- |
@@ -75,9 +75,9 @@ Cyclic and contiguous paths use named indexed native schemas. Sparse addition re
 flowchart LR
     VALUE[Compact data and optional implicit data]
     EAGER[Eager metadata and dispatch]
-    PROGRAM[Captured or constructed Program]
+    PROGRAM[Captured fhelium_ckks function]
     NATIVE[Registered compact implementation]
-    FUSION[Compile fusion region]
+    FUSION[fhelium_rns.fused region]
     EXPR[Backend compact indexing expressions]
     OPS[CPU/CUDA native operators]
     VALUE --> EAGER --> NATIVE --> OPS
@@ -93,9 +93,7 @@ The expression graph preserves input strides, batch mapping, and escaping result
 
 ## How are compact values captured and returned?
 
-`compile/frontend/_eager_capture.py` captures direct periodic preparation as `PrepareCompressedPlaintextOp` with supplied compact table and rounding-state operands. Coefficient preparation has separate compact and implicit results; NTT preparation has one compact result. Captured arithmetic retains the layout, represented value state, and both numerical inputs when implicit data is present.
-
-Captured inputs can carry compact and implicit Tensor leaves. Structured outputs use a `compressed_plaintext` descriptor containing metadata and separate data/implicit references; `compile/_preparation.py::restore_output` rebuilds the public value within tuple, list, or mapping outputs. Updating compact data while dropping the implicit leaf would change the represented plaintext.
+`compile/mlir/_capture.py` captures direct periodic preparation as `fhelium_ckks.prepare_compressed` on the message Tensor, whose result type `!fhelium_ckks.compressed_plaintext` records the layout, period, and value state. The operation does not depend on a ciphertext, so compilation outlines it into the preparation function, which encodes the compact plaintext once per specialization and again when the message Tensor is replaced or modified. A compressed plaintext that the function reads becomes a material of its compressed type, whose layout includes the implicit row Tensor of a sparse value. Captured arithmetic retains the layout and value state.
 
 ## How are grouped matrix products composed?
 
@@ -109,7 +107,7 @@ The output inserts the group axis as the first batch axis, preserves depth and r
 
 `sum_rotated_plaintext_product_groups` first forms the caller's direct rotation group, retaining NTT/Montgomery outputs, then applies the same grouped plaintext matrix. A `None` key denotes the unrotated term. The compressed path reuses those rotated terms across groups and keeps compact plaintext storage throughout.
 
-Capture expands the grouped APIs into visible multiplication, addition, rotation, and batch-composition operations. The ordinary Compile passes can then select compatible fusion and reuse. These APIs execute the supplied grouping; the caller or a linear-transform pass supplies matrix layout and rotation membership. `fhelium/algorithms/linear/_evaluators.py` is one consumer of the grouped interfaces.
+Capture records `sum_plaintext_product_groups` as one `fhelium_ckks.sum_plaintext_products` with a `group_count` attribute, and the rotated variant additionally records its rotations; lowering produces the weighted-sum and compact operations that fusion can combine. These APIs execute the supplied grouping; the caller or a linear-transform pass supplies matrix layout and rotation membership. `fhelium/algorithms/linear/_evaluators.py` is one consumer of the grouped interfaces.
 
 ## Source and related mechanisms
 
@@ -120,7 +118,7 @@ Capture expands the grouped APIs into visible multiplication, addition, rotation
 | Strided rounding-stream selection | `fhelium/backend/random/stream.py` |
 | Native compact arithmetic | `fhelium/backend/ckks/arithmetic.py` |
 | Generated compact expressions | `fhelium/backend/triton/_expressions.py` |
-| Capture and structured output restoration | `fhelium/compile/frontend/_eager_capture.py`, `fhelium/compile/_preparation.py` |
+| Capture | `fhelium/compile/mlir/_capture.py` |
 | Public-value wire metadata | `fhelium/serialization/value.py` |
 
-[Encoding and key construction](encoding-randomness-and-keys.md) defines the general embedding, [generated kernels](compiled-execution-and-kernels.md) explains fusion ownership, and [materials and preparation](materials-and-preparation.md) describes how compact preparation operands remain live through Compile.
+[Encoding and key construction](encoding-randomness-and-keys.md) defines the general embedding, [generated kernels](compiled-execution-and-kernels.md) explains fusion ownership, and [materials and preparation functions](materials-and-preparation.md) describes the preparation function that computes compact plaintexts in compiled functions.

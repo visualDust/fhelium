@@ -346,6 +346,18 @@ at::Tensor key_switch_op(const at::Tensor& source,
                                    optional_galois(conjugation));
 }
 
+// Joint rescale fields of a rotation sum whose ordinary components are
+// `source`.
+std::optional<fhelium::ckks::JointRescaleOptions> rotation_sum_rescale(
+    const at::Tensor& source,
+    bool rescale,
+    int64_t joint_drop_count,
+    bool joint_drop_is_prefix) {
+  if (!rescale) return std::nullopt;
+  return fhelium::ckks::JointRescaleOptions{
+      source.size(-2), joint_drop_count, joint_drop_is_prefix};
+}
+
 at::Tensor relinearize_op(const at::Tensor& source,
                           const at::Tensor& key,
                           const TableSlots& tables,
@@ -452,38 +464,52 @@ void rotation_sum_finish_out_op(at::Tensor& ordinary,
                                 at::Tensor& products,
                                 const TableSlots& tables,
                                 FHELIUM_KEY_SWITCH_PARAMETERS,
-                                int64_t remaining_q_count,
+                                bool rescale,
+                                int64_t joint_drop_count,
+                                bool joint_drop_is_prefix,
                                 at::Tensor& out,
                                 const std::optional<at::Tensor>& workspace) {
-  fhelium::ckks::rotation_sum_finish_out_(ordinary,
-                                          products,
-                                          key_switch_tables(tables),
-                                          FHELIUM_KEY_SWITCH_OPTIONS,
-                                          remaining_q_count,
-                                          out,
-                                          workspace.value_or(at::Tensor()));
+  fhelium::ckks::rotation_sum_finish_out_(
+      ordinary,
+      products,
+      key_switch_tables(tables),
+      FHELIUM_KEY_SWITCH_OPTIONS,
+      rotation_sum_rescale(
+          ordinary, rescale, joint_drop_count, joint_drop_is_prefix),
+      out,
+      workspace.value_or(at::Tensor()));
 }
 
 int64_t rotation_sum_finish_workspace_bytes_op(const at::Tensor& ordinary,
                                                const at::Tensor& products,
                                                const TableSlots& tables,
                                                FHELIUM_KEY_SWITCH_PARAMETERS,
-                                               int64_t remaining_q_count) {
-  (void)ordinary;
+                                               bool rescale,
+                                               int64_t joint_drop_count,
+                                               bool joint_drop_is_prefix) {
   return fhelium::ckks::rotation_sum_finish_workspace_bytes(
-      products, key_switch_tables(tables), remaining_q_count);
+      ordinary,
+      products,
+      key_switch_tables(tables),
+      FHELIUM_KEY_SWITCH_OPTIONS,
+      rotation_sum_rescale(
+          ordinary, rescale, joint_drop_count, joint_drop_is_prefix));
 }
 
 at::Tensor rotation_sum_finish__op(at::Tensor& ordinary,
                                    at::Tensor& products,
                                    const TableSlots& tables,
                                    FHELIUM_KEY_SWITCH_PARAMETERS,
-                                   int64_t remaining_q_count) {
-  return fhelium::ckks::rotation_sum_finish_(ordinary,
-                                             products,
-                                             key_switch_tables(tables),
-                                             FHELIUM_KEY_SWITCH_OPTIONS,
-                                             remaining_q_count);
+                                   bool rescale,
+                                   int64_t joint_drop_count,
+                                   bool joint_drop_is_prefix) {
+  return fhelium::ckks::rotation_sum_finish_(
+      ordinary,
+      products,
+      key_switch_tables(tables),
+      FHELIUM_KEY_SWITCH_OPTIONS,
+      rotation_sum_rescale(
+          ordinary, rescale, joint_drop_count, joint_drop_is_prefix));
 }
 
 at::Tensor rotation_sum_op(at::TensorList sources,
@@ -492,14 +518,18 @@ at::Tensor rotation_sum_op(at::TensorList sources,
                            const TableSlots& galois,
                            const TableSlots& tables,
                            FHELIUM_KEY_SWITCH_PARAMETERS,
-                           int64_t remaining_q_count) {
-  return fhelium::ckks::rotation_sum(sources,
-                                     keys,
-                                     steps,
-                                     fhelium::unflatten_galois_tables(galois),
-                                     key_switch_tables(tables),
-                                     FHELIUM_KEY_SWITCH_OPTIONS,
-                                     remaining_q_count);
+                           bool rescale,
+                           int64_t joint_drop_count,
+                           bool joint_drop_is_prefix) {
+  return fhelium::ckks::rotation_sum(
+      sources,
+      keys,
+      steps,
+      fhelium::unflatten_galois_tables(galois),
+      key_switch_tables(tables),
+      FHELIUM_KEY_SWITCH_OPTIONS,
+      rotation_sum_rescale(
+          sources[0], rescale, joint_drop_count, joint_drop_is_prefix));
 }
 
 at::Tensor grouped_rotation_weighted_sum_op(const at::Tensor& source,
@@ -671,16 +701,20 @@ void rotation_sum_out_op(at::TensorList sources,
                          const TableSlots& galois,
                          const TableSlots& tables,
                          FHELIUM_KEY_SWITCH_PARAMETERS,
-                         int64_t remaining_q_count,
+                         bool rescale,
+                         int64_t joint_drop_count,
+                         bool joint_drop_is_prefix,
                          at::Tensor& out) {
-  fhelium::ckks::rotation_sum_out(sources,
-                                  keys,
-                                  steps,
-                                  fhelium::unflatten_galois_tables(galois),
-                                  key_switch_tables(tables),
-                                  FHELIUM_KEY_SWITCH_OPTIONS,
-                                  remaining_q_count,
-                                  out);
+  fhelium::ckks::rotation_sum_out(
+      sources,
+      keys,
+      steps,
+      fhelium::unflatten_galois_tables(galois),
+      key_switch_tables(tables),
+      FHELIUM_KEY_SWITCH_OPTIONS,
+      rotation_sum_rescale(
+          sources[0], rescale, joint_drop_count, joint_drop_is_prefix),
+      out);
 }
 
 void grouped_rotation_weighted_sum_out_op(const at::Tensor& source,
@@ -903,20 +937,25 @@ TORCH_LIBRARY_FRAGMENT(fhelium_ckks_ops, m) {
   m.def(
       "rotation_sum_finish_(Tensor(a!) ordinary, Tensor(b!) products, "
       "Tensor?[] tables, " FHELIUM_KEY_SWITCH_SCHEMA
-      ", int remaining_q_count) -> Tensor");
+      ", bool rescale, int joint_drop_count, bool joint_drop_is_prefix) -> "
+      "Tensor");
   m.def(
       "rotation_sum_finish_out_(Tensor(a!) ordinary, Tensor(b!) products, "
       "Tensor?[] tables, " FHELIUM_KEY_SWITCH_SCHEMA
-      ", int remaining_q_count, Tensor(c!) out, Tensor(d!)? workspace=None) "
+      ", bool rescale, int joint_drop_count, bool joint_drop_is_prefix, "
+      "Tensor(c!) out, "
+      "Tensor(d!)? workspace=None) "
       "-> ()");
   m.def(
       "rotation_sum_finish_workspace_bytes(Tensor ordinary, Tensor products, "
       "Tensor?[] tables, " FHELIUM_KEY_SWITCH_SCHEMA
-      ", int remaining_q_count) -> int");
+      ", bool rescale, int joint_drop_count, bool joint_drop_is_prefix) -> "
+      "int");
   m.def(
       "rotation_sum(Tensor[] sources, Tensor[] keys, int[] steps, "
       "Tensor?[] galois, Tensor?[] tables, " FHELIUM_KEY_SWITCH_SCHEMA
-      ", int remaining_q_count) -> Tensor");
+      ", bool rescale, int joint_drop_count, bool joint_drop_is_prefix) -> "
+      "Tensor");
   m.def(
       "grouped_rotation_weighted_sum(Tensor source, Tensor[] keys, "
       "int[] baby_steps, Tensor?[] galois, Tensor[] plaintexts, "
@@ -1022,7 +1061,8 @@ TORCH_LIBRARY_FRAGMENT(fhelium_ckks_ops, m) {
   m.def(
       "rotation_sum_out(Tensor[] sources, Tensor[] keys, int[] steps, "
       "Tensor?[] galois, Tensor?[] tables, " FHELIUM_KEY_SWITCH_SCHEMA
-      ", int remaining_q_count, Tensor(a!) out) -> ()");
+      ", bool rescale, int joint_drop_count, bool joint_drop_is_prefix, "
+      "Tensor(a!) out) -> ()");
   m.def(
       "grouped_rotation_weighted_sum_out(Tensor source, Tensor[] keys, "
       "int[] baby_steps, Tensor?[] galois, Tensor[] plaintexts, "

@@ -104,9 +104,7 @@ class BalancedPowerPlan:
             alignment_multiplications=alignment_multiplications,
         )
 
-    def operation_inventory(
-        self, polynomial: Polynomial
-    ) -> dict[str, int]:
+    def operation_inventory(self, polynomial: Polynomial) -> dict[str, int]:
         """Return multiplying operations in the shared power schedule."""
         return self._schedule(polynomial)[1]
 
@@ -250,9 +248,7 @@ class HornerPlan:
         self.required_depths(polynomial)
         return tuple(range(input_depth + 1, input_depth + polynomial.degree))
 
-    def operation_inventory(
-        self, polynomial: Polynomial
-    ) -> dict[str, int]:
+    def operation_inventory(self, polynomial: Polynomial) -> dict[str, int]:
         """Return the corrected-Horner multiplication inventory."""
 
         required_depths = self.required_depths(polynomial)
@@ -372,9 +368,7 @@ class PatersonStockmeyerPlan:
         """Return output depth, operation counts and relinearization consumers."""
 
         if polynomial.basis != 'power':
-            raise ValueError(
-                'PatersonStockmeyerPlan requires power basis'
-            )
+            raise ValueError('PatersonStockmeyerPlan requires power basis')
         degree = polynomial.degree
         if degree == 0:
             return (
@@ -494,9 +488,7 @@ class PatersonStockmeyerPlan:
 
         return self._schedule(polynomial)[0]
 
-    def operation_inventory(
-        self, polynomial: Polynomial
-    ) -> dict[str, int]:
+    def operation_inventory(self, polynomial: Polynomial) -> dict[str, int]:
         """Return ciphertext, coefficient, and alignment counts."""
 
         return self._schedule(polynomial)[1]

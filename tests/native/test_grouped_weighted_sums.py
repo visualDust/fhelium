@@ -195,7 +195,6 @@ def test_represented_weighted_sums_preserve_mixed_layouts_and_strides(
         # A new parameter-table row stride changes the launch ABI, not its values.
         from fhelium.backend.implementation import OperationInvocation
         from fhelium.backend.lowering import LoweredCall
-        from fhelium.ir.dialects import rns
 
         dispatcher = engine._dispatcher_for(device)
         parameters = dispatcher.rns_context.rns_parameters_for_prime_ids((0, 1))
@@ -227,7 +226,7 @@ def test_represented_weighted_sums_preserve_mixed_layouts_and_strides(
             + [rebound]
         )
         invocation = OperationInvocation._from_eager(
-            rns.MontgomeryWeightedSumsOp,
+            "fhelium_rns.montgomery_weighted_sums",
             len(operands),
             1,
             {
@@ -237,8 +236,8 @@ def test_represented_weighted_sums_preserve_mixed_layouts_and_strides(
                 "term_chunk_size": 3,
             },
         )
-        consumer = dispatcher.backend.registry.resolve_type(
-            rns.MontgomeryWeightedSumsOp,
+        consumer = dispatcher.backend.registry.resolve(
+            "fhelium_rns.montgomery_weighted_sums",
             requested=implementation,
             in_place=False,
         )

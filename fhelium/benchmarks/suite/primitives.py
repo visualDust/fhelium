@@ -7,7 +7,9 @@ import torch
 from fhelium.config import CkksConfig
 
 
-def analytic_ntt_rows(config: CkksConfig, radix: int) -> tuple[torch.Tensor, torch.Tensor]:
+def analytic_ntt_rows(
+    config: CkksConfig, radix: int
+) -> tuple[torch.Tensor, torch.Tensor]:
     r"""Return $Rz_k$ and $Rz_k^2$ for the bit-reversed odd roots of each Q prime.
 
     With $z_k=\psi^{2\operatorname{br}(k)+1}$, these rows evaluate the
@@ -32,8 +34,14 @@ def analytic_ntt_rows(config: CkksConfig, radix: int) -> tuple[torch.Tensor, tor
             odd_roots.append(value)
             value = value * step % q
         ordered = [odd_roots[k] for k in reverse]
-        linear.append(torch.tensor([z * radix % q for z in ordered], dtype=torch.int64))
-        square.append(torch.tensor([z * z * radix % q for z in ordered], dtype=torch.int64))
+        linear.append(
+            torch.tensor([z * radix % q for z in ordered], dtype=torch.int64)
+        )
+        square.append(
+            torch.tensor(
+                [z * z * radix % q for z in ordered], dtype=torch.int64
+            )
+        )
     return torch.stack(linear), torch.stack(square)
 
 
@@ -47,11 +55,15 @@ def ntt_operands(
     r"""Construct $a_b(X)=(b+1)+X-X^2$ and its analytic Montgomery NTT."""
     q = torch.tensor(moduli, dtype=torch.int64).view(1, -1, 1)
     members = torch.arange(1, batch + 1, dtype=torch.int64).view(-1, 1, 1)
-    coefficient = torch.zeros((batch, len(moduli), linear.shape[-1]), dtype=torch.int64)
+    coefficient = torch.zeros(
+        (batch, len(moduli), linear.shape[-1]), dtype=torch.int64
+    )
     coefficient[:, :, 0] = members[:, :, 0]
     coefficient[:, :, 1] = 1
     coefficient[:, :, 2] = q[0, :, 0] - 1
-    r = torch.tensor([radix % modulus for modulus in moduli], dtype=torch.int64).view(1, -1, 1)
+    r = torch.tensor(
+        [radix % modulus for modulus in moduli], dtype=torch.int64
+    ).view(1, -1, 1)
     transformed = (members * r + linear[None] - square[None]).remainder(q)
     return coefficient, transformed
 
@@ -71,7 +83,9 @@ def rns_operands(
     lhs = q - k
     if multiply:
         t = k.remainder(17) + 1
-        r = torch.tensor([radix % modulus for modulus in moduli], dtype=torch.int64).view(1, -1, 1)
+        r = torch.tensor(
+            [radix % modulus for modulus in moduli], dtype=torch.int64
+        ).view(1, -1, 1)
         rhs = (t * r).remainder(q)
         expected = (-k * t).remainder(q)
     else:

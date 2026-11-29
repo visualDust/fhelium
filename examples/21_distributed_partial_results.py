@@ -31,13 +31,16 @@ from fhelium.eager import Engine
 import fhelium.distributed as dist
 
 
-def _matrix_and_vector(size: int) -> tuple[torch.Tensor, torch.Tensor]:
-    row = torch.arange(size, dtype=torch.float64).view(-1, 1)
-    column = torch.arange(size, dtype=torch.float64).view(1, -1)
+def _matrix_and_vector(
+    size: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    positions = torch.arange(size, dtype=torch.float64, device=device)
+    row = positions.view(-1, 1)
+    column = positions.view(1, -1)
     matrix = 0.018 * torch.sin((row + 1) * (column + 2) * 0.17)
     matrix += 0.007 * torch.cos((row + column + 1) * 0.23)
-    vector = 0.025 * torch.cos(torch.arange(size, dtype=torch.float64) * 0.31)
-    vector -= 0.009 * torch.sin(torch.arange(size, dtype=torch.float64) * 0.19)
+    vector = 0.025 * torch.cos(positions * 0.31)
+    vector -= 0.009 * torch.sin(positions * 0.19)
     return matrix, vector
 
 
@@ -105,7 +108,7 @@ def main() -> None:
 
     dist.init()
     try:
-        torch.set_default_device(dist.local_device())
+        device = dist.local_device()
         engine = Engine(
             args.preset,
             allow_automatic_key_generation=False,
@@ -119,9 +122,9 @@ def main() -> None:
                 f"world_size={dist.get_world_size()} exceeds size={args.size}"
             )
 
-        matrix, vector = _matrix_and_vector(args.size)
+        matrix, vector = _matrix_and_vector(args.size, device)
         if dist.get_rank() == 0:
-            secret_key = engine.create_secret_key()
+            secret_key = engine.create_secret_key(device=device)
             public_key = engine.create_public_key(secret_key)
             root_source = engine.encrypt_message(
                 _periodic_slots(vector, engine.num_slots),

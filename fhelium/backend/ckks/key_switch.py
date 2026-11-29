@@ -5,19 +5,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-from xdsl.ir import Operation
 from fhelium.backend.implementation import OperationInvocation
 from fhelium.backend.resources import BoundResource, ResourceRequirement
-from fhelium.backend._native_operands import named_tables, seeded_key_operands
-from fhelium.native.tables import conjugation_slots, table_slots
-from fhelium.ir.dialects import ckks
+from fhelium.backend._native_operands import (
+    galois_operands,
+    named_tables,
+    seeded_key_operands,
+)
+from fhelium.native.tables import table_slots
 from fhelium.native.wrapper import ckks_ops
 
 from fhelium.backend.lowering import ExecBuilder
-from ._key_switch_preparation import (
-    native_key_switch_requirements,
-    prepare_native_key_switch,
-)
 
 
 @dataclass(frozen=True)
@@ -32,13 +30,10 @@ class NativeKeySwitchImplementation:
 
     supports_in_place: bool = False
     name: str = "native-key-switch-streaming"
-    operation_types: tuple[type[Operation], ...] = (
-        ckks.SwitchKeyOp,
-        ckks.ConjugateOp,
+    operations: tuple[str, ...] = (
+        "fhelium_ckks.switch_key",
+        "fhelium_ckks.conjugate",
     )
-
-    tensor_requirements = staticmethod(native_key_switch_requirements)
-    prepare_operation = prepare_native_key_switch
 
     def resource_requirements(
         self, invocation: OperationInvocation
@@ -63,8 +58,8 @@ class NativeKeySwitchImplementation:
                 named_tables(
                     "key_switch", attributes["parameter_names"], inputs[end:]
                 ),
-                conjugation_slots(inputs[0].size(-1), inputs[0].device)
-                if invocation.operation_type is ckks.ConjugateOp
+                galois_operands(inputs, end, 1)[0]
+                if invocation.operation == "fhelium_ckks.conjugate"
                 else [],
                 **options,
             ),
@@ -77,10 +72,7 @@ class NativeRelinearizeImplementation:
 
     supports_in_place: bool = False
     name: str = "native-relinearize-streaming"
-    operation_types: tuple[type[Operation], ...] = (ckks.RelinearizeOp,)
-
-    tensor_requirements = staticmethod(native_key_switch_requirements)
-    prepare_operation = prepare_native_key_switch
+    operations: tuple[str, ...] = ("fhelium_ckks.relinearize",)
 
     def resource_requirements(
         self, invocation: OperationInvocation

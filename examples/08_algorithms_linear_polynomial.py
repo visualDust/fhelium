@@ -96,7 +96,8 @@ def main() -> None:
 
     # Key provisioning: the linear plan reports its rotation steps and the
     # polynomial needs one relinearization key.
-    secret_key = engine.create_secret_key()
+    device = torch.device(args.device)
+    secret_key = engine.create_secret_key(device=device)
     public_key = engine.create_public_key(secret_key)
     steps = linear_plan.required_rotation_offsets(transform)
     keys = EvaluationKeySet(
@@ -105,7 +106,9 @@ def main() -> None:
     )
 
     x = engine.encrypt_message(
-        torch.as_tensor(np.resize(features, slots), dtype=torch.float64),
+        torch.as_tensor(
+            np.resize(features, slots), dtype=torch.float64, device=device
+        ),
         public_key,
     )
 
@@ -159,7 +162,6 @@ def main() -> None:
         rows.append([label, f"{error['max_abs']:.3e}", f"{error['rms']:.3e}"])
     print_table(["path", "max abs error", "rms error"], rows)
 
-    device = torch.get_default_device()
     eager_time, _ = time_ms(lambda: layer(x), device=device)
     compiled_time, _ = time_ms(lambda: compiled_layer(x), device=device)
     print_table(

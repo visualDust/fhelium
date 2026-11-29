@@ -85,4 +85,4 @@ The repository example [`examples/cpp`](https://github.com/VisualDust/fhelium/tr
 
 ## Run compiled schedules
 
-`FHElium::torch` adds the Runner and the artifact loader to the same SDK. [Deploy a compiled callable](deploy-compiled-callable.md) loads a file written by `fhelium.compile.export` with `fhelium::Artifact`, and [Linking, exec schedules, and the Runner](../developer/linking-and-runner.md) describes how to build and run an exec schedule directly with `fhelium::exec::Runner`.
+`FHElium::torch` adds the Runner and the artifact loader to the same SDK. [Deploy a compiled callable](deploy-compiled-callable.md) loads a file written by `fhelium.compile.export` with `fhelium::Artifact`, binds its keys, seeds its rounding streams, and runs its per-call preparation entries with `refresh`, and [Lowering, linking, and the Runner](../developer/linking-and-runner.md) describes how to build and run an exec schedule directly with `fhelium::exec::Runner`.

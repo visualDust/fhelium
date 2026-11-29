@@ -1,13 +1,12 @@
 # Persistence and artifacts
 
-Persistence records a value or computation so it can be reconstructed in another execution. FHElium has four stored forms: a *value file* holds one typed value as metadata and Tensor payloads; a *Program file* holds a Compilation's Program with optional numerical materials; a *compiled artifact* holds the linked execution of a compiled callable; and a *value store* catalogs value files and Program files under logical names with generation identities. All four use one container layout, a safetensors file whose metadata names its format.
+Persistence records a value or computation so it can be reconstructed in another execution. FHElium has three stored forms: a *value file* holds one typed value as metadata and Tensor payloads; a *compiled artifact* holds the planned execution of a compiled callable; and a *value store* catalogs value files under logical names with generation identities. All three use one container layout, a safetensors file whose metadata names its format.
 
 | Form | Contents | Reconstructed as | Keys |
 | --- | --- | --- | --- |
 | Value file | Type, value metadata, Tensor payloads | A live value on a chosen device | A key file holds one key |
-| Program file | Program text, material descriptions, selected Tensor bindings | A Compilation to transform and link | Stored only when selected |
-| Compiled artifact | Runner schedules, kernel images, constants, table recipes, stored weights, call signatures | A callable that runs without capture or linking | Recorded by role and layout, bound by the loading process |
-| Value store entry | One value file or Program file under a logical name | The stored object, checked against its generation | As in the stored object |
+| Compiled artifact | Runner schedules, kernel images, constants, table recipes, embedded materials, call signatures | A callable that runs without capture or linking | Recorded by role and layout, bound by the loading process |
+| Value store entry | One value file under a logical name | The stored value, checked against its generation | As in the stored value |
 
 ## Direct value files
 
@@ -59,43 +58,22 @@ graph LR
 
 Loading allocates the reconstructed value on the selected device. The stored arithmetic state determines how subsequent operations interpret its Tensor data.
 
-## Programs and selected numerical materials
-
-A Program records operation structure, value types, attributes, and symbolic references. A Compilation pairs it with a symbol-to-Tensor material dictionary and the workspace used during preparation. A material symbol identifies an operand slot in the Program; its optional description explains its purpose, and its binding supplies the current Tensor.
-
-Compilation persistence stores the Program and descriptions together with none, some, or all of the bound numerical materials. A file can therefore contain a portable graph whose keys and tables will be supplied later, or a graph with selected weights and tables already present. Saving a subset leaves the remaining symbols unresolved. Loading restores the graph and selected bindings; the execution site supplies missing data and prepares the executable.
-
-```mermaid
-flowchart LR
-    C[Compilation]
-    P[Program and material descriptions]
-    T[Selected Tensor bindings]
-    F[Compilation file]
-    L[Loaded Program and bindings]
-    S[Execution-site data and handles]
-    E[Prepared executable]
-    C --> P --> F
-    C --> T --> F
-    F --> L --> E
-    S --> E
-```
-
-The Compilation storage format preserves sharing between saved Tensor views, including their strides and offsets. Reconstruction creates new storage on the selected device. Saving one typed value instead creates a snapshot of that value's payloads; it does not preserve aliases to other live values. Runtime workspaces, process groups, sampler objects, and executable caches are recreated at the execution site.
-
-A loaded material dictionary can combine saved data with new bindings. Each symbol remains an independent assignment, even when two descriptions are identical. Linked calls retain the supplied Tensor objects: in-place data updates become visible to those calls, while replacing a dictionary entry takes effect after linking again. [Program representation](../neutral-ir-programs.md) and the [Compile lifecycle](../open-compiler-stack.md) explain these stages.
-
 ## Compiled artifacts
 
-A compiled artifact stores, for each exported call signature, the specialization's exec schedule planned without and with CUDA Graph segments, the kernel images it launches for one or more GPU architectures, its link-time constants, and the value type and metadata of its results. It records the identity of the producing native library and Triton version, and a loader with a different identity rejects it. Each material of the schedules has a binding:
+A compiled artifact stores, for each exported call signature, the specialization's exec schedule planned without and with CUDA Graph segments, the kernel images it launches for one or more GPU architectures, its link-time constants, the argument structure and conditions that select it, and the value type and metadata of its results. It records the identity of the producing native library and Triton version, and a loader with a different identity rejects it. Each material of the schedules has a binding:
 
 | Binding | Supplied by |
 | --- | --- |
-| `caller` | The loading process: evaluation keys, matched by role and layout, and the seed of the rounding stream. |
-| `built` | Builder calls stored in the artifact, run once at load: NTT, RNS, and key-switching tables. |
-| `prepare` | Prepare entries run at load, or before a call whose argument weights changed: plaintexts encoded from stored raw weights. |
-| `embedded` | Tensors stored in the file: encoded plaintexts, tables produced outside builders. |
+| `caller` | The loading process: evaluation keys, matched by role and prime and digit layout, and one random rounding stream per device for plaintext encoding and real-scalar arithmetic in the schedules, derived from a load seed as an Engine derives it from `rng_seed`, or from the operating system. |
+| `built` | Builder calls stored in the artifact, run once at load on fresh Backend resources: NTT, RNS, and key-switching tables. |
+| `embedded` | Tensors stored in the file: the prepared materials computed by a preparation function that reads only materials of the function, the other non-key materials the entry reads, and tables that builder calls do not reproduce. |
+| `prepare` | The outputs of the signature's per-call preparation entry, computed from Tensors of the call arguments. |
 
-An artifact therefore depends neither on the source of the compiled function nor on a Program; it contains no key data and may contain application weights. The persistent compile cache stores each specialization in the same format, with the captured Program added and every material, including keys and tables, recorded as `caller` with the path by which the current source provides it, so a cache hit binds the current materials of the source.
+When the preparation function reads a material located in the call arguments, such as a weight or mask Tensor that the function encodes, the artifact stores that function as the per-call preparation entry of the signature. The entry reads the caller's Tensors and the embedded materials and writes the `prepare` materials; the loaded callable runs it before a call when one of the Tensors it reads was replaced or modified since its last run. Its encoding advances the artifact's rounding stream, so with a load seed it draws the stream that an Engine with that `rng_seed` draws on the device. A material located in the call arguments that the schedule itself reads is embedded, and the loaded callable binds the corresponding argument of each call in its place; `LoadedFunction.bind` replaces other embedded materials.
+
+An artifact therefore depends neither on the source of the compiled function nor on the compiler; it contains no key data and may contain application weights and encoded plaintexts. Export compiles the example calls without running them, so the example calls may read keys declared by role and layout without key data; compact keys are rejected.
+
+The persistent compile cache stores each specialization in the same container format, with the MLIR bytecode of its pipelined module beside it. A cache entry records the locations of its materials instead of their contents, so a hit binds the current materials of the source and reruns the preparation function on them.
 
 ## Deployment-managed persistence policy
 
@@ -103,13 +81,13 @@ Direct serialization defines one value file. Deployment infrastructure supplies 
 
 ## `ValueStore` as a local repository
 
-`ValueStore` is a local repository for named typed values and Compilations. A SQLite catalog owns each logical name's current generation and transactional metadata, while store-controlled immutable safetensors files hold the tensor payloads produced by the serialization layer.
+`ValueStore` is a local repository for named typed values. A SQLite catalog owns each logical name's current generation and transactional metadata, while store-controlled immutable safetensors files hold the tensor payloads produced by the serialization layer.
 
-A put operation publishes one stored object under a logical name and returns a `StoredValueRef`. A get operation resolves that name or reference and reconstructs the object. The returned object owns live data; the reference is a Tensor-free identity for the published generation.
+A put operation publishes one value under a logical name and returns a `StoredValueRef`. A get operation resolves that name or reference and reconstructs the value. The returned object owns live data; the reference is a Tensor-free identity for the published generation.
 
 ```mermaid
 graph LR
-    VALUE[typed value or Compilation]
+    VALUE[typed value]
     PUT[ValueStore.put logical name]
     OBJECT[immutable UUID object<br/>payload.safetensors]
     CATALOG[SQLite catalog<br/>name → current generation]
@@ -155,7 +133,7 @@ The same typed value format can therefore be used directly by a research script 
 
 ## Sensitive stored data
 
-Value files, Program files, and compiled artifacts store unencrypted data. Typed secret-key serialization requires `allow_secret=True`. A Compilation can include arbitrary Tensor materials, so the selected bindings must be checked for secret keys, plaintexts, and random-generator state. Restoring a saved stream state can repeat randomness. Storage encryption remains a deployment responsibility.
+Value files and compiled artifacts store unencrypted data. Typed secret-key serialization requires `allow_secret=True`. An artifact embeds the Tensors and plaintexts its function reads, so the exported function determines which application data the file contains. Storage encryption remains a deployment responsibility.
 
 A stored value's `sensitivity="secret"` label provides descriptive classification metadata. The payload SHA-256 detects accidental corruption. Production deployments supply authenticated integrity and:
 
@@ -186,7 +164,6 @@ File operations return application-owned values. Managed residency transitions o
 | --- | --- |
 | Save/load one known path | `save_value` / `load_value` |
 | Inspect value metadata before loading | `inspect_value` |
-| Save/load a Program with selected Tensor bindings | `save_compilation` / `load_compilation` |
 | Run a compiled callable in another process | `fhelium.compile.export` / `fhelium.compile.load` |
 | Local logical names, checked generations, collections, checksums | `ValueStore` |
 | Local pageable/pinned/CUDA materializations, lifetimes, and optional admission budgets | `ResidencyManager` |

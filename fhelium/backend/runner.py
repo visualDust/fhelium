@@ -1,6 +1,6 @@
 """Build exec schedules into libfhelium Runners and execute them.
 
-A :class:`Schedule` is the Runner construction of one exec block: its buffers with storage classes and layouts, its host integer and float registers, and the ordered builder calls that append operations and structured control flow. Translating a block resolves operator arguments, kernel launch parameters, loop-carried values and results once; realizing the schedule replays the builder calls on a ``torch.classes.fhelium.Runner`` and binds materials, link-time constants and mutable resource state to their buffers. Execution passes the Tensor, integer and float inputs to the Runner and returns its output buffers. Python implementations run between Runner instructions: an execution pauses at each ``exec.python_call``, the driver calls the function with the instruction's operands and resumes the execution with its results.
+A :class:`Schedule` is the Runner construction of one exec block: its buffers with storage classes and layouts, its host integer and float registers, and the ordered builder calls that append operations and structured control flow, held natively. Translating a block resolves operator arguments, kernel launch parameters, loop-carried values and results once; realizing the schedule encodes the builder calls as an artifact entry does, and libfhelium decodes them and builds a ``torch.classes.fhelium.Runner`` with the kernels, called Runners and process groups they name and the materials, link-time constants and mutable resource state bound to their buffers. Execution passes the Tensor, integer and float inputs to the Runner and returns its output buffers. Python implementations run between Runner instructions: an execution pauses at each ``exec.python_call``, the driver calls the function with the instruction's operands and resumes the execution with its results.
 """
 
 from __future__ import annotations
@@ -15,30 +15,8 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 import torch
-from xdsl.dialects import arith, scf
-from xdsl.dialects.builtin import (
-    ArrayAttr,
-    FloatAttr,
-    IndexType,
-    IntegerAttr,
-    IntegerType,
-    NoneAttr,
-    StringAttr,
-    UnrealizedConversionCastOp,
-    _FloatType,
-)
-from xdsl.dialects.func import ReturnOp
-from xdsl.ir import Attribute, Block, Operation, SSAValue
 
-from fhelium.ir.dialects import core, distributed, fusion
-from fhelium.ir.dialects import exec as ex
-
-from .lowering import (
-    LoweringError,
-    TorchConstant,
-    resolve_operator,
-    torch_constant_value,
-)
+from .lowering import resolve_operator
 
 BUFFER = 1
 BUFFER_LIST = 2
@@ -101,7 +79,7 @@ class State:
 
 @dataclass(frozen=True)
 class Group:
-    """A process group of a schedule: its Program resource symbol, the group size the schedule was lowered for, and the bound resource whose group the Runner uses."""
+    """A process group of a schedule: its resource symbol, the group size the schedule was lowered for, and the bound resource whose group the Runner uses."""
 
     symbol: str
     size: int
@@ -136,13 +114,6 @@ def release_groups(name: str | None = None) -> None:
 atexit.register(release_groups)
 
 
-@dataclass(frozen=True)
-class ObjectRef:
-    """Builder-call argument naming ``Schedule.objects[index]``."""
-
-    index: int
-
-
 # Schedule ---------------------------------------------------------------------
 
 
@@ -150,42 +121,27 @@ class ObjectRef:
 class PythonCallee:
     """Python function of one ``exec.python_call`` and its operand order.
 
-    ``kinds`` lists the operand kinds in call order (``BUFFER``, ``INT_REGISTER`` or ``FLOAT_REGISTER``); the Runner passes each kind as a separate list. With ``bodies`` the function receives the operand tuple and one callable per body; each body is a schedule whose inputs are its region arguments followed by the values it reads from the enclosing schedule. ``captured`` gives the kinds of those values for each body; they follow the operands in call order.
+    ``kinds`` lists the operand kinds in call order (``BUFFER``, ``INT_REGISTER`` or ``FLOAT_REGISTER``); the Runner passes each kind as a separate list.
     """
 
     function: Callable[..., Sequence[torch.Tensor]]
     kinds: tuple[int, ...]
-    bodies: tuple[Schedule, ...] = ()
-    captured: tuple[tuple[int, ...], ...] = ()
 
 
 @dataclass(frozen=True)
 class CalledSchedule:
-    """Callee of ``exec.call``: a linked executable lowered for fixed input layouts."""
+    """Callee of ``exec.call``: the function ``name`` of a translated ``exec`` module, in destination form for ``destinations``.
 
-    executable: Any
-    layouts: tuple[object, ...]
+    ``module`` returns the schedule function of a function name and destination positions; the destination form writes the results at those positions into storage the caller passes as trailing Tensor arguments.
+    """
+
+    module: Any
+    name: str
     destinations: tuple[int, ...] = ()
-    """Positions of the results whose storage the caller passes as trailing Tensor arguments (:func:`~fhelium.backend._planning.with_destinations`)."""
 
     @property
     def function(self) -> ScheduleFunction:
-        function = self.executable._lowered[self.layouts].function
-        if not self.destinations:
-            return function
-        forms = _DESTINATION_FORMS.setdefault(function, {})
-        form = forms.get(self.destinations)
-        if form is None:
-            from ._planning import with_destinations
-
-            form = forms[self.destinations] = ScheduleFunction(
-                with_destinations(function.schedule, self.destinations),
-                function.materials,
-                function.resources,
-                arena=True,
-                shared=True,
-            )
-        return form
+        return self.module.function(self.name, self.destinations)
 
     @property
     def schedule(self) -> Schedule:
@@ -197,32 +153,16 @@ class CalledSchedule:
         return self.function.runner(private=True)
 
 
-_DESTINATION_FORMS: weakref.WeakKeyDictionary[
-    ScheduleFunction, dict[tuple[int, ...], ScheduleFunction]
-] = weakref.WeakKeyDictionary()
-"""Called schedules in destination form, by the lowered function and result positions."""
-
-
 @dataclass(frozen=True)
 class Schedule:
     """Runner construction of one exec block.
 
-    ``buffers`` gives each buffer's storage class and optional sizes, strides, dtype and device. ``instructions`` are builder calls ``(method, *arguments)`` in block order; :class:`ObjectRef` arguments name kernels, Python callees and called schedules in ``objects``. ``inputs`` lists the kind and buffer or register of each argument, ``outputs`` the result of each schedule result (``("buffer", position)`` among the Runner outputs, ``("input", index)`` or ``("value", object)``), and ``bindings`` the bound value of material and state buffers.
+    ``code`` is the native construction (``fhelium._mlir._mlir_libs._fhelium_schedule.Code``): buffers with storage classes and optional layouts, and builder calls in block order whose kernels, called schedules and Python callees are indices of ``objects``. ``inputs`` lists the kind and buffer or register of each argument, ``outputs`` the result of each schedule result (``("buffer", position)`` among the Runner outputs, ``("input", index)`` or ``("value", object)``), and ``bindings`` the bound value of material and state buffers.
     """
 
-    buffers: tuple[
-        tuple[
-            str,
-            tuple[int, ...] | None,
-            tuple[int, ...] | None,
-            torch.dtype | None,
-            torch.device | None,
-        ],
-        ...,
-    ]
+    code: Any
     int_registers: int
     float_registers: int
-    instructions: tuple[tuple[object, ...], ...]
     inputs: tuple[tuple[str, int], ...]
     output_buffers: tuple[int, ...]
     outputs: tuple[tuple[str, object], ...]
@@ -236,748 +176,25 @@ class Schedule:
     """The structured control flow of the schedule, or of a schedule it calls, was expanded for the process rank it was lowered on."""
     read_in_place: tuple[int, ...] = ()
     """Input buffers whose contents stay at their address across calls, such as keys and plaintexts; Graph segments read them in place rather than through staging storage."""
+    _construction: list[Any] = field(
+        default_factory=list, compare=False, repr=False
+    )
+    """The ``torch.classes.fhelium.ScheduleCode`` with its kernels and called objects once encoded."""
 
     @property
     def python_calls(self) -> bool:
-        return any(
-            instruction[0] == "python_call" for instruction in self.instructions
-        )
-
-    @property
-    def launches(self) -> tuple[tuple[Any, tuple[object, ...]], ...]:
-        """Kernels launched by this schedule and its bodies with their warm signatures."""
-        found = []
-        for instruction in self.instructions:
-            if instruction[0] == "launch":
-                kernel = self.objects[cast(ObjectRef, instruction[1]).index]
-                found.append((kernel, cast(tuple, instruction[-1])))
-        for item in self.objects:
-            if isinstance(item, PythonCallee):
-                for body in item.bodies:
-                    found.extend(body.launches)
-        return tuple(found)
-
-
-# Translation ------------------------------------------------------------------
-
-_BINARY = {
-    arith.AddiOp: "add",
-    arith.SubiOp: "sub",
-    arith.MuliOp: "mul",
-    arith.DivUIOp: "div",
-    arith.DivSIOp: "div",
-    arith.FloorDivSIOp: "div",
-    arith.RemUIOp: "rem",
-    arith.RemSIOp: "rem",
-    arith.MinUIOp: "min",
-    arith.MaxUIOp: "max",
-    arith.MinSIOp: "min",
-    arith.MaxSIOp: "max",
-}
-_PREDICATES = ("eq", "ne", "lt", "le", "gt", "ge", "lt", "le", "gt", "ge")
-_TERMINATORS = (
-    ReturnOp,
-    scf.YieldOp,
-    ex.YieldOp,
-    distributed.YieldOp,
-    fusion.YieldOp,
-)
-
-
-def _torch_dtype(name: str) -> torch.dtype | None:
-    return getattr(torch, name.removeprefix("torch.")) if name else None
-
-
-def _integers(values: Attribute) -> tuple[int, ...] | None:
-    if not isinstance(values, ArrayAttr):
-        return None
-    return tuple(int(cast(IntegerAttr, v).value.data) for v in values)
-
-
-def _constant_value(attribute: Attribute) -> object:
-    if isinstance(attribute, NoneAttr):
-        return None
-    if isinstance(attribute, IntegerAttr):
-        value = int(attribute.value.data)
-        return bool(value) if attribute.type.width.data == 1 else value
-    if isinstance(attribute, FloatAttr):
-        return float(attribute.value.data)
-    if isinstance(attribute, StringAttr):
-        return attribute.data
-    if isinstance(attribute, TorchConstant):
-        return torch_constant_value(attribute)
-    if isinstance(attribute, ArrayAttr):
-        return [_constant_value(item) for item in attribute]
-    raise LoweringError(f"Unsupported exec argument {attribute}")
-
-
-@dataclass
-class _Translation:
-    """Mutable state of one block translation."""
-
-    objects_by_symbol: Mapping[str, Any]
-    constants: Mapping[str, torch.Tensor]
-    reference: Callable[[Operation], tuple[str, object]]
-    """Return ``("material", (symbol, value))`` or ``("object", value)`` for a Program reference operation."""
-    describe: Callable[[object], object]
-    """Return the recorded form of a live resource bound to state buffers."""
-    signatures: Mapping[Operation, tuple[object, ...]]
-    buffers: list = field(default_factory=list)
-    int_registers: int = 0
-    float_registers: int = 0
-    instructions: list = field(default_factory=list)
-    bindings: list = field(default_factory=list)
-    objects: list = field(default_factory=list)
-    _object_ids: dict = field(default_factory=dict)
-    groups: list = field(default_factory=list)
-    values: dict = field(default_factory=dict)
-
-    # Allocation -------------------------------------------------------------
-
-    def buffer(
-        self, buffer_type: Attribute | None, storage: str | None = None
-    ) -> int:
-        if isinstance(buffer_type, ex.BufferType):
-            spec = (
-                storage or buffer_type.storage.data,
-                _integers(buffer_type.sizes),
-                _integers(buffer_type.strides),
-                _torch_dtype(buffer_type.dtype.data),
-                torch.device(buffer_type.device.data)
-                if buffer_type.device.data
-                else None,
-            )
-        else:
-            spec = (storage or "internal", None, None, None, None)
-        self.buffers.append(spec)
-        return len(self.buffers) - 1
-
-    def register(self, kind: str) -> int:
-        if kind == "int":
-            self.int_registers += 1
-            return self.int_registers - 1
-        self.float_registers += 1
-        return self.float_registers - 1
-
-    def object(self, value: object) -> ObjectRef:
-        index = self._object_ids.get(id(value))
-        if index is None:
-            index = len(self.objects)
-            self.objects.append(value)
-            self._object_ids[id(value)] = index
-        return ObjectRef(index)
-
-    def group(self, resource: object) -> int:
-        """Return the Runner group identifier of a process-group resource, declaring it on first use."""
-        for index, group in enumerate(self.groups):
-            if group.resource is resource:
-                return index
-        value = getattr(resource, "value", resource)
-        self.groups.append(
-            Group(
-                cast(str, getattr(resource, "symbol", "world")),
-                cast(Any, value).size,
-                resource,
-            )
-        )
-        return len(self.groups) - 1
-
-    def group_of(self, value: SSAValue) -> int:
-        kind, item = self.get(value)
-        if kind != "group":
-            raise LoweringError("exec operand is not a process group")
-        return cast(int, item)
-
-    def emit(self, *instruction: object) -> None:
-        self.instructions.append(instruction)
-
-    # Values ------------------------------------------------------------------
-
-    def get(self, value: SSAValue) -> tuple[str, object]:
-        try:
-            return self.values[value]
-        except KeyError:
-            raise LoweringError(
-                f"exec value of {value.owner} has no Runner buffer"
-            ) from None
-
-    def buffer_of(self, value: SSAValue) -> int:
-        kind, item = self.get(value)
-        if kind != "buffer":
-            raise LoweringError(f"exec operand of kind {kind} is not a buffer")
-        return cast(int, item)
-
-    def scalar(self, value: SSAValue) -> tuple[int, int]:
-        """Return the argument kind and register of a host scalar."""
-        kind, item = self.get(value)
-        if kind == "int":
-            return INT_REGISTER, cast(int, item)
-        if kind == "float":
-            return FLOAT_REGISTER, cast(int, item)
-        if kind == "value" and isinstance(item, (int, float)):
-            register = self.register(
-                "float" if isinstance(item, float) else "int"
-            )
-            self.emit(
-                "float_constant" if isinstance(item, float) else "int_constant",
-                register,
-                item,
-            )
-            self.values[value] = (
-                "float" if isinstance(item, float) else "int",
-                register,
-            )
-            return (
-                FLOAT_REGISTER if isinstance(item, float) else INT_REGISTER,
-                register,
-            )
-        raise LoweringError(f"exec operand of kind {kind} is not a host scalar")
-
-    def operand(self, value: SSAValue) -> tuple[int, int]:
-        kind, item = self.get(value)
-        if kind == "buffer":
-            return BUFFER, cast(int, item)
-        return self.scalar(value)
-
-    def bind_value(self, value: SSAValue, host: object) -> None:
-        """Bind a Program value with a host constant."""
-        if isinstance(host, bool) or not isinstance(host, (int, float)):
-            self.values[value] = ("value", host)
-            return
-        kind = "float" if isinstance(host, float) else "int"
-        register = self.register(kind)
-        self.emit(f"{kind}_constant", register, host)
-        self.values[value] = (kind, register)
-
-    def like(self, source: tuple[str, object]) -> tuple[str, object]:
-        """Return a new buffer or register of the same kind."""
-        kind, item = source
-        if kind == "buffer":
-            return ("buffer", self.buffer(None))
-        if kind in ("int", "float"):
-            return (kind, self.register(kind))
-        raise LoweringError(
-            f"Structured control flow cannot carry a host {type(item).__name__}"
-        )
-
-    def assign(self, target: tuple[str, object], source: SSAValue) -> None:
-        kind, item = target
-        if kind == "buffer":
-            self.emit("assign", item, self.buffer_of(source))
-            return
-        source_kind, register = self.scalar(source)
-        if (source_kind == INT_REGISTER) != (kind == "int"):
-            raise LoweringError(
-                "Host register kinds differ across control flow"
-            )
-        self.emit("assign_register", item, register)
-
-    def assign_all(
-        self, targets: Sequence[tuple[str, object]], sources: Sequence[SSAValue]
-    ) -> None:
-        # Stage through temporaries so permuted carried values do not overwrite each other.
-        staged = []
-        for target, source in zip(targets, sources, strict=True):
-            temporary = self.like(target)
-            self.assign(temporary, source)
-            staged.append(temporary)
-        for target, temporary in zip(targets, staged, strict=True):
-            kind, item = target
-            if kind == "buffer":
-                self.emit("assign", item, temporary[1])
-            else:
-                self.emit("assign_register", item, temporary[1])
-
-    # Blocks -------------------------------------------------------------------
-
-    def block(self, block: Block) -> Operation | None:
-        """Translate the operations of ``block`` and return its terminator.
-
-        A buffer created by an operation of this block is released after the last operation of the block that reads it, counting reads inside nested regions at their enclosing operation, so temporaries do not live until the schedule returns.
-        """
-        operations = tuple(block.ops)
-        last_use: dict[SSAValue, int] = {}
-        for index, operation in enumerate(operations):
-            for nested in operation.walk():
-                for value in nested.operands:
-                    last_use[value] = index
-        owned: dict[int, list[SSAValue]] = {}
-        released: set[int] = set()
-        for index, operation in enumerate(operations):
-            if isinstance(operation, _TERMINATORS):
-                return operation
-            first = len(self.buffers)
-            self.operation(operation)
-            for result in operation.results:
-                kind, item = self.values.get(result, ("value", None))
-                if kind == "buffer" and cast(int, item) >= first:
-                    owned.setdefault(cast(int, item), []).append(result)
-            for value in operation.operands:
-                kind, item = self.values.get(value, ("value", None))
-                if kind == "buffer" and cast(int, item) in owned:
-                    # A cast result shares the buffer of its source.
-                    owned[cast(int, item)].extend(operation.results)
-            for buffer, values in owned.items():
-                if buffer in released or self.buffers[buffer][0] in (
-                    "material",
-                    "state",
-                ):
-                    continue
-                if all(last_use.get(v, index) <= index for v in values):
-                    self.emit("release", buffer)
-                    released.add(buffer)
-        return None
-
-    def operation(self, operation: Operation) -> None:
-        if isinstance(operation, ex.CallOperatorOp):
-            self.call_op(operation)
-        elif isinstance(operation, ex.LaunchOp):
-            self.launch(operation)
-        elif isinstance(operation, ex.AllocOp):
-            buffer = self.buffer(operation.result.type)
-            self.values[operation.result] = ("buffer", buffer)
-            self.emit("alloc", buffer)
-        elif isinstance(operation, ex.ViewOp):
-            buffer = self.buffer(operation.result.type)
-            self.values[operation.result] = ("buffer", buffer)
-            self.emit(
-                "view",
-                buffer,
-                self.buffer_of(operation.source),
-                list(_integers(operation.sizes) or ()),
-                list(_integers(operation.strides) or ()),
-                int(cast(IntegerAttr, operation.offset).value.data),
-            )
-        elif isinstance(operation, ex.CopyOp):
-            self.emit(
-                "copy",
-                self.buffer_of(operation.target),
-                self.buffer_of(operation.source),
-            )
-        elif isinstance(operation, ex.ZeroOp):
-            self.emit("zero", self.buffer_of(operation.target))
-        elif isinstance(operation, ex.MaterialOp):
-            buffer = self.buffer(operation.result.type, "material")
-            self.values[operation.result] = ("buffer", buffer)
-            self.bindings.append(
-                (buffer, Constant(self.constants[operation.symbol.data]))
-            )
-        elif isinstance(operation, ex.StateOp):
-            buffer = self.buffer(operation.result.type, "state")
-            self.values[operation.result] = ("buffer", buffer)
-            resource = self.objects_by_symbol[operation.resource.data]
-            self.bindings.append(
-                (buffer, State(self.describe(resource), operation.field.data))
-            )
-        elif isinstance(operation, ex.ResourceOp):
-            resource = self.objects_by_symbol[operation.symbol.data]
-            if operation.result.type.kind.data == "process-group":
-                self.values[operation.result] = ("group", self.group(resource))
-            else:
-                self.values[operation.result] = ("value", resource)
-        elif isinstance(operation, ex.GroupQueryOp):
-            register = self.register("int")
-            self.emit(
-                "group_query",
-                operation.kind.data,
-                register,
-                self.group_of(operation.group),
-            )
-            self.values[operation.result] = ("int", register)
-        elif isinstance(operation, ex.CollectiveOp):
-            buffers = [self.buffer_of(value) for value in operation.buffers]
-            count = int(operation.input_count.value.data)
-            self.emit(
-                "collective",
-                operation.kind.data,
-                self.group_of(operation.group),
-                buffers[:count],
-                buffers[count:],
-                list(_integers(operation.options) or ()),
-            )
-        elif isinstance(operation, ex.CallScheduleOp):
-            self.call_schedule(operation)
-        elif isinstance(operation, ex.PythonCallOp):
-            self.python_call(operation)
-        elif isinstance(operation, UnrealizedConversionCastOp):
-            for source, result in zip(
-                operation.inputs, operation.outputs, strict=True
-            ):
-                self.values[result] = self.values.get(source, ("value", None))
-        elif isinstance(operation, (core.MaterialRefOp, core.ResourceRefOp)):
-            kind, item = self.reference(operation)
-            result = operation.results[0]
-            if kind == "material":
-                symbol, value = cast(tuple[str, object], item)
-                if isinstance(value, torch.Tensor):
-                    buffer = self.buffer(None, "material")
-                    self.buffers[buffer] = (
-                        "material",
-                        tuple(value.shape),
-                        tuple(value.stride()),
-                        value.dtype,
-                        value.device,
-                    )
-                    self.values[result] = ("buffer", buffer)
-                    self.bindings.append((buffer, Material(symbol)))
-                else:
-                    self.values[result] = ("value", value)
-            else:
-                self.values[result] = ("value", item)
-        elif isinstance(operation, core.ConstantOp):
-            from fhelium.compile.passes.codegen._common import constant_literal
-
-            self.bind_value(operation.results[0], constant_literal(operation))
-        elif isinstance(operation, arith.ConstantOp):
-            self.bind_value(
-                operation.results[0],
-                cast(IntegerAttr | FloatAttr, operation.value).value.data,
-            )
-        elif type(operation) in _BINARY:
-            self.binary(_BINARY[type(operation)], operation)
-        elif isinstance(operation, arith.CmpiOp):
-            self.binary(_PREDICATES[operation.predicate.value.data], operation)
-        elif isinstance(operation, arith.IndexCastOp):
-            kind, register = self.scalar(operation.input)
-            target = self.register("int")
-            self.emit("assign_register", target, register)
-            self.values[operation.result] = ("int", target)
-        elif isinstance(operation, arith.SelectOp):
-            self.select(operation)
-        elif isinstance(operation, scf.ForOp):
-            self.for_(operation)
-        elif isinstance(operation, scf.IfOp):
-            self.if_(operation)
-        else:
-            raise LoweringError(f"Runner cannot execute {operation.name}")
-
-    def binary(self, name: str, operation: Operation) -> None:
-        kinds = [self.scalar(value) for value in operation.operands]
-        if any(kind != INT_REGISTER for kind, _ in kinds):
-            raise LoweringError(f"{operation.name} requires integer registers")
-        target = self.register("int")
-        self.emit("int_binary", name, target, kinds[0][1], kinds[1][1])
-        self.values[operation.results[0]] = ("int", target)
-
-    def select(self, operation: arith.SelectOp) -> None:
-        _, condition = self.scalar(operation.cond)
-        if self.get(operation.lhs)[0] == "buffer":
-            raise LoweringError("Runner selects host registers only")
-        kind, lhs = self.scalar(operation.lhs)
-        _, rhs = self.scalar(operation.rhs)
-        target = self.register("int" if kind == INT_REGISTER else "float")
-        self.emit("select", target, condition, lhs, rhs)
-        self.values[operation.result] = (
-            "int" if kind == INT_REGISTER else "float",
-            target,
-        )
-
-    def for_(self, operation: scf.ForOp) -> None:
-        bounds = [
-            self.scalar(value)[1]
-            for value in (operation.lb, operation.ub, operation.step)
-        ]
-        body = operation.body.block
-        induction = self.register("int")
-        self.values[body.args[0]] = ("int", induction)
-        carried = [self.like(self.get(value)) for value in operation.iter_args]
-        self.assign_all(carried, tuple(operation.iter_args))
-        for argument, target in zip(body.args[1:], carried, strict=True):
-            self.values[argument] = target
-        self.emit("begin_for", induction, *bounds)
-        terminator = self.block(body)
-        assert terminator is not None
-        self.assign_all(carried, tuple(terminator.operands))
-        self.emit("end_for")
-        for result, target in zip(operation.results, carried, strict=True):
-            self.values[result] = target
-
-    def if_(self, operation: scf.IfOp) -> None:
-        _, condition = self.scalar(operation.cond)
-        results: list[tuple[str, object]] | None = None
-        self.emit("begin_if", condition)
-        for index, region in enumerate(
-            (operation.true_region, operation.false_region)
-        ):
-            if index:
-                self.emit("begin_else")
-            if not region.blocks:
-                continue
-            terminator = self.block(region.block)
-            operands = tuple(terminator.operands) if terminator else ()
-            if results is None:
-                results = [self.like(self.get(value)) for value in operands]
-            self.assign_all(results, operands)
-        self.emit("end_if")
-        for result, target in zip(
-            operation.results, results or (), strict=True
-        ):
-            self.values[result] = target
-
-    # exec operations ------------------------------------------------------
-
-    def _arguments(
-        self, attributes: ArrayAttr, operands: Sequence[SSAValue]
-    ) -> tuple[list[int], list[object]]:
-        kinds: list[int] = []
-        values: list[object] = []
-        for attribute in attributes:
-            if isinstance(attribute, ex.OperandRef):
-                kind, item = self.operand(operands[attribute.index.data])
-                kinds.append(kind)
-                values.append(item)
-            elif isinstance(attribute, ArrayAttr) and any(
-                isinstance(item, ex.OperandRef) for item in attribute
-            ):
-                buffers = []
-                for item in attribute:
-                    if isinstance(item, NoneAttr):
-                        buffers.append(-1)
-                    elif isinstance(item, ex.OperandRef):
-                        buffers.append(
-                            self.buffer_of(operands[item.index.data])
-                        )
-                    else:
-                        raise LoweringError(
-                            "Runner operator lists mix buffers with constants"
-                        )
-                kinds.append(BUFFER_LIST)
-                values.append(buffers)
-            else:
-                value = _constant_value(attribute)
-                if value == []:
-                    kinds.append(EMPTY_LIST)
-                    values.append(0)
-                else:
-                    kinds.append(CONSTANT)
-                    values.append(value)
-        return kinds, values
-
-    def call_op(self, operation: ex.CallOperatorOp) -> None:
-        kinds, values = self._arguments(
-            operation.arguments, tuple(operation.inputs)
-        )
-        results = []
-        for result in operation.outputs:
-            buffer = self.buffer(result.type)
-            self.values[result] = ("buffer", buffer)
-            results.append(buffer)
-        self.emit("call_op", operation.schema.data, kinds, values, results)
-
-    def launch(self, operation: ex.LaunchOp) -> None:
-        symbol = operation.kernel.data
-        kernel = self.objects_by_symbol[symbol]
-        device = cast(torch.device, self.objects_by_symbol[f"{symbol}_device"])
-        kinds, values = self._arguments(
-            operation.arguments, tuple(operation.inputs)
-        )
-        grid = list(_integers(operation.grid) or ()) or list(kernel.grid)
-        self.emit(
-            "launch",
-            self.object(kernel),
-            device.index if device.index is not None else 0,
-            grid,
-            kinds,
-            values,
-            self.signatures[operation],
-        )
-
-    def call_schedule(self, operation: ex.CallScheduleOp) -> None:
-        callee = self.objects_by_symbol[operation.callee.data]
-        groups: dict[int, list[int]] = {
-            BUFFER: [],
-            INT_REGISTER: [],
-            FLOAT_REGISTER: [],
-        }
-        for value in operation.inputs:
-            kind, item = self.operand(value)
-            groups[kind].append(item)
-        results = []
-        for result in operation.outputs:
-            buffer = self.buffer(result.type)
-            self.values[result] = ("buffer", buffer)
-            results.append(buffer)
-        self.emit(
-            "call",
-            self.object(callee),
-            groups[BUFFER],
-            groups[INT_REGISTER],
-            groups[FLOAT_REGISTER],
-            results,
-        )
-
-    def python_call(self, operation: ex.PythonCallOp) -> None:
-        groups: dict[int, list[int]] = {
-            BUFFER: [],
-            INT_REGISTER: [],
-            FLOAT_REGISTER: [],
-        }
-
-        def pass_operand(value: SSAValue) -> int:
-            kind, item = self.operand(value)
-            groups[kind].append(item)
-            return kind
-
-        kinds = tuple(pass_operand(value) for value in operation.inputs)
-        bodies = []
-        captured = []
-        for region in operation.bodies:
-            block = region.block
-            defined: set[SSAValue] = set(block.args)
-            for nested in block.walk():
-                defined.update(nested.results)
-                for inner in nested.regions:
-                    for inner_block in inner.blocks:
-                        defined.update(inner_block.args)
-            # Values read from the enclosing schedule: Runner buffers and
-            # registers become body inputs, other bound values stay constant.
-            free: list[SSAValue] = []
-            for nested in block.walk():
-                for value in nested.operands:
-                    if value not in defined and value not in free:
-                        free.append(value)
-            passed = [
-                v for v in free if self.get(v)[0] in ("buffer", "int", "float")
-            ]
-            fixed = {v: self.get(v) for v in free if v not in passed}
-            schedule = translate_block(
-                block,
-                arguments=(
-                    *(("buffer", argument.type) for argument in block.args),
-                    *((self.get(v)[0], None) for v in passed),
-                ),
-                objects=self.objects_by_symbol,
-                constants=self.constants,
-                reference=self.reference,
-                describe=self.describe,
-                signatures=self.signatures,
-                block_arguments=(*block.args, *passed),
-                bound=fixed,
-            )
-            captured.append(tuple(pass_operand(v) for v in passed))
-            bodies.append(schedule)
-        callee = PythonCallee(
-            self.objects_by_symbol[operation.callee.data],
-            kinds,
-            tuple(bodies),
-            tuple(captured),
-        )
-        results = []
-        for result in operation.outputs:
-            buffer = self.buffer(result.type)
-            self.values[result] = ("buffer", buffer)
-            results.append(buffer)
-        self.emit(
-            "python_call",
-            self.object(callee),
-            groups[BUFFER],
-            groups[INT_REGISTER],
-            groups[FLOAT_REGISTER],
-            results,
-        )
-
-
-def translate_block(
-    block: Block,
-    *,
-    arguments: Sequence[tuple[str, object]],
-    objects: Mapping[str, object],
-    constants: Mapping[str, torch.Tensor],
-    reference: Callable[[Operation], tuple[str, object]] | None = None,
-    describe: Callable[[object], object] = lambda value: value,
-    signatures: Mapping[Operation, tuple[object, ...]] = {},
-    block_arguments: Sequence[SSAValue] | None = None,
-    bound: Mapping[SSAValue, tuple[str, object]] = {},
-    read_in_place: Sequence[bool] = (),
-) -> Schedule:
-    """Translate one exec block into a Runner schedule.
-
-    ``arguments`` gives the kind of each block argument: ``("buffer", type)`` for Tensors, ``("int", None)`` and ``("float", None)`` for host scalars and ``("value", None)`` for objects that the schedule passes through. ``read_in_place`` marks the Tensor arguments that Graph segments read at their address (:attr:`Schedule.read_in_place`). ``objects`` and ``constants`` resolve the builder's kernel, callable, resource and constant symbols; ``reference`` resolves Program material and resource references.
-    """
-
-    def no_reference(operation: Operation) -> tuple[str, object]:
-        raise LoweringError(f"{operation.name} has no bound value")
-
-    state = _Translation(
-        objects,
-        constants,
-        reference or no_reference,
-        describe,
-        signatures,
-    )
-    state.values.update(bound)
-    inputs = []
-    in_place: list[int] = []
-    for index, (value, (kind, value_type)) in enumerate(
-        zip(
-            block.args if block_arguments is None else block_arguments,
-            arguments,
-            strict=True,
-        )
-    ):
-        if kind == "buffer":
-            buffer = state.buffer(cast(Attribute, value_type), "input")
-            state.values[value] = ("buffer", buffer)
-            inputs.append(("buffer", buffer))
-            if index < len(read_in_place) and read_in_place[index]:
-                in_place.append(buffer)
-        elif kind in ("int", "float"):
-            register = state.register(kind)
-            state.values[value] = (kind, register)
-            inputs.append((kind, register))
-        else:
-            state.values[value] = ("input", index)
-            inputs.append(("value", index))
-    terminator = state.block(block)
-    output_buffers: list[int] = []
-    outputs: list[tuple[str, object]] = []
-    for value in terminator.operands if terminator is not None else ():
-        kind, item = state.get(value)
-        if kind == "buffer":
-            outputs.append(("buffer", len(output_buffers)))
-            output_buffers.append(cast(int, item))
-        elif kind == "input":
-            outputs.append(("input", item))
-        elif kind == "value":
-            outputs.append(("value", item))
-        else:
-            raise LoweringError("Runner schedules return Tensor buffers only")
-    return Schedule(
-        tuple(state.buffers),
-        state.int_registers,
-        state.float_registers,
-        # Groups are declared before the instructions that use them.
-        (*(("group",) for _ in state.groups), *state.instructions),
-        tuple(inputs),
-        tuple(output_buffers),
-        tuple(outputs),
-        tuple(state.bindings),
-        tuple(state.objects),
-        groups=tuple(state.groups),
-        read_in_place=tuple(in_place),
-    )
-
-
-def argument_kind(value_type: Attribute) -> str:
-    """Return the Runner argument kind of an exec block argument type."""
-    if isinstance(value_type, ex.BufferType):
-        return "buffer"
-    if isinstance(value_type, (IndexType, IntegerType)):
-        return "int"
-    if isinstance(value_type, _FloatType):
-        return "float"
-    return "value"
+        return self.code is not None and self.code.python_calls
 
 
 # Realization --------------------------------------------------------------------
 
 
-def runner_class() -> Any:
-    """Return the libfhelium Runner class registered with PyTorch."""
-    # Importing the wrapper loads libfhelium_torch, which registers the class.
+def _classes() -> Any:
+    """Return the libfhelium classes registered with PyTorch."""
+    # Importing the wrapper loads libfhelium_torch, which registers the classes.
     import fhelium.native.wrapper  # noqa: F401
 
-    return torch.classes.fhelium.Runner
+    return torch.classes.fhelium
 
 
 def _index_value(value: object) -> int:
@@ -995,7 +212,7 @@ class ScheduleFunction:
 
     ``materials`` supplies material Tensors by symbol and ``resources`` the linked resources that :class:`Resources` selections name. Kernels compile or load from Triton's cache when the Runner is built, so a caller that compiles them concurrently beforehand only loads them.
 
-    With ``arena`` the Runner keeps the schedule's non-escaping allocations in one region per device, planned when the Runner is built (:func:`~fhelium.backend._planning.plan_schedule`); the buffer stays allocated while the Runner lives. With ``shared`` as well, that buffer is the device's :func:`shared_arena`, which every shared function on the device uses for its temporaries one execution at a time. An execution that starts while another shared execution on the device has not returned, such as one made by a Python implementation inside a schedule or by another thread, runs on a Runner with a private arena instead. Eager fragments leave ``arena`` off, so their temporaries return to the caching allocator after each call. :meth:`graphed` returns the function that runs the same schedule with CUDA Graph segments.
+    With ``arena`` the Runner keeps the schedule's non-escaping allocations in one region per device, planned natively when the Runner is built (:class:`~fhelium.backend.schedule.NativeScheduleFunction`); the buffer stays allocated while the Runner lives. With ``shared`` as well, that buffer is the device's :func:`shared_arena`, which every shared function on the device uses for its temporaries one execution at a time. An execution that starts while another shared execution on the device has not returned, such as one made by a Python implementation inside a schedule or by another thread, runs on a Runner with a private arena instead. Eager fragments leave ``arena`` off, so their temporaries return to the caching allocator after each call. :meth:`graphed` returns the function that runs the same schedule with CUDA Graph segments.
     """
 
     def __init__(
@@ -1018,7 +235,7 @@ class ScheduleFunction:
         """With ``graphs``, each Graph segment keeps its graph only when its replays are faster than its direct execution."""
         self.shared = shared and self.arena
         self.plan: Any = None
-        """The :class:`~fhelium.backend._planning.PlanReport` once the schedule is planned."""
+        """The :class:`~fhelium.backend.schedule.PlanReport` once the schedule is planned."""
         self._planned: Schedule | None = None
         self._device: int | None = None
         """CUDA device index of the shared arena, once planned."""
@@ -1026,7 +243,6 @@ class ScheduleFunction:
         self._runner: Any = None
         self._arena: Any = None
         self._private: Any = None
-        self._bodies: dict[int, tuple[ScheduleFunction, ...]] = {}
         kinds = [kind for kind, _ in schedule.inputs]
         self._tensors = tuple(i for i, k in enumerate(kinds) if k == "buffer")
         self._ints = tuple(i for i, k in enumerate(kinds) if k == "int")
@@ -1068,26 +284,8 @@ class ScheduleFunction:
         return function
 
     def _schedule(self) -> Schedule:
-        planned = self._planned
-        if planned is None:
-            planned = self.schedule
-            if self.arena:
-                from ._planning import plan_schedule
-
-                planned, self.plan = plan_schedule(planned, graphs=self.graphs)
-                devices = [
-                    torch.device(name)
-                    for name, size in self.plan.arena_bytes
-                    if size
-                ]
-                if (
-                    self.shared
-                    and len(devices) == 1
-                    and devices[0].type == "cuda"
-                ):
-                    self._device = devices[0].index or 0
-            self._planned = planned
-        return planned
+        """Return the schedule the Runner executes: the planned schedule once planned, otherwise :attr:`schedule`."""
+        return self.schedule if self._planned is None else self._planned
 
     def runner(self, *, private: bool = False) -> Any:
         """Return the Runner, building it at the first request.
@@ -1197,38 +395,42 @@ class ScheduleFunction:
             FLOAT_REGISTER: iter(floats),
         }
         operands = tuple(next(iterators[kind]) for kind in callee.kinds)
-        if not callee.bodies:
-            return tuple(callee.function(*operands))
-        bodies = self._bodies.get(index)
-        if bodies is None:
-            bodies = self._bodies[index] = tuple(
-                ScheduleFunction(body, self.materials, self.resources)
-                for body in callee.bodies
-            )
-        functions = tuple(
-            _BodyCall(body, tuple(next(iterators[kind]) for kind in kinds))
-            for body, kinds in zip(bodies, callee.captured, strict=True)
-        )
-        return tuple(callee.function(operands, functions))
+        return tuple(callee.function(*operands))
 
 
 class LoadedArtifact:
-    """A loaded artifact (``torch.classes.fhelium.Artifact``) with its decoded manifest."""
+    """A loaded artifact (``torch.classes.fhelium.Artifact``) with its decoded manifest.
 
-    def __init__(self, path: str, device: torch.device) -> None:
+    ``device`` places the artifact's execution device, or maps artifact CUDA devices to CUDA devices (:func:`fhelium.native.artifact.load_artifact`). :attr:`devices` maps each device the artifact uses to the device it is placed on, the execution device first, and :attr:`device` is the placed execution device.
+    """
+
+    def __init__(
+        self,
+        path: str,
+        device: torch.device | Mapping[torch.device | str, torch.device | str],
+    ) -> None:
         import json
 
         from fhelium.native.artifact import load_artifact
 
         self.path = path
-        self.device = device
         self.artifact = load_artifact(path, device)
+        self.devices: dict[torch.device, torch.device] = {
+            torch.device(source): torch.device(target)
+            for source, target in self.artifact.devices().items()
+        }
+        self.device = next(iter(self.devices.values()))
         self.manifest: dict[str, Any] = json.loads(self.artifact.manifest())
         self.materials: dict[str, Mapping[str, Any]] = {
             record["symbol"]: record
             for records in self.manifest.get("materials", {}).values()
             for record in records
         }
+
+    def place(self, device: torch.device | str) -> torch.device:
+        """The device that artifact device ``device`` is placed on."""
+        device = torch.device(device)
+        return self.devices.get(device, device)
 
     def bind(self, materials: Mapping[str, object]) -> None:
         """Bind the Tensors of the declared material symbols in ``materials``."""
@@ -1266,10 +468,9 @@ class ArtifactFunction(ScheduleFunction):
         record = loaded.manifest["entries"][name]
         super().__init__(
             Schedule(
-                buffers=(),
+                code=None,
                 int_registers=0,
                 float_registers=0,
-                instructions=(),
                 inputs=tuple((kind, item) for kind, item in record["inputs"]),
                 output_buffers=tuple(record["output_buffers"]),
                 outputs=tuple((kind, item) for kind, item in record["outputs"]),
@@ -1285,7 +486,7 @@ class ArtifactFunction(ScheduleFunction):
         self.loaded = loaded
         self.name = name
         devices = [
-            torch.device(device)
+            loaded.place(device)
             for device, size in (record.get("arena_bytes") or {}).items()
             if size
         ]
@@ -1338,40 +539,17 @@ class ArtifactFunction(ScheduleFunction):
         return self._runner
 
 
-class _BodyCall:
-    """Call one Python-call body schedule with its captured values."""
-
-    def __init__(self, function: ScheduleFunction, captured: tuple) -> None:
-        self.function = function
-        self.captured = captured
-
-    def __call__(
-        self, values: tuple[torch.Tensor, ...]
-    ) -> tuple[torch.Tensor, ...]:
-        outputs = self.function(*values, *self.captured)
-        if any(not isinstance(output, torch.Tensor) for output in outputs):
-            raise TypeError("Operation combine regions must return Tensors")
-        return cast(tuple[torch.Tensor, ...], outputs)
-
-
-def fragment_function(schedule: Schedule) -> Callable[..., tuple[object, ...]]:
-    """Return the function of a lowered Eager fragment.
-
-    A fragment that consists of one operator call on its inputs and link-time constants and returns that call's results calls the operator directly: for such fragments the dispatcher call costs less host time than a Runner execution. Every other fragment runs on a Runner.
-    """
-    direct = _direct_call(schedule)
-    return ScheduleFunction(schedule) if direct is None else direct
-
-
-def _direct_call(
+def direct_call(
     schedule: Schedule,
 ) -> Callable[..., tuple[object, ...]] | None:
-    if (
-        len(schedule.instructions) != 1
-        or schedule.instructions[0][0] != "call_op"
-    ):
+    """Return a function that calls the single operator of ``schedule`` directly, or None.
+
+    A schedule that consists of one operator call on its inputs and link-time constants and returns that call's results needs no Runner: for such Eager fragments the dispatcher call costs less host time than a Runner execution.
+    """
+    operation = schedule.code.single_call()
+    if operation is None:
         return None
-    _, name, kinds, values, results = schedule.instructions[0]
+    name, kinds, values, results = operation
     if list(schedule.output_buffers) != list(cast(list, results)) or any(
         kind != "buffer" for kind, _ in schedule.outputs
     ):
@@ -1477,8 +655,7 @@ def shared_arena(device: int) -> Any:
     reference = _SHARED_ARENAS.get(device)
     arena = None if reference is None else reference()
     if arena is None:
-        runner_class()
-        arena = torch.classes.fhelium.Arena(device)
+        arena = _classes().Arena(device)
         _SHARED_ARENAS[device] = weakref.ref(arena)
     return arena
 
@@ -1500,78 +677,75 @@ def _realize(
     *,
     adaptive: bool = False,
 ) -> Any:
-    runner = runner_class()()
-    if schedule.graphs:
-        runner.graphs("auto" if adaptive else "on")
-        if PROFILE_SEGMENTS:
-            runner.profile_segments(True)
-    if arena is not None:
-        runner.share_arena(arena)
-    for storage, sizes, strides, dtype, device in schedule.buffers:
-        runner.buffer(
-            storage,
-            None if sizes is None else list(sizes),
-            None if strides is None else list(strides),
-            dtype,
-            device,
-        )
-    for _ in range(schedule.int_registers):
-        runner.int_register()
-    for _ in range(schedule.float_registers):
-        runner.float_register()
-    kernels: dict[
-        tuple[int, tuple[object, ...]], tuple[int, tuple[int, ...]]
-    ] = {}
-    callees: dict[int, Any] = {}
-    for instruction in schedule.instructions:
-        name = instruction[0]
-        if name == "launch":
-            reference, device, grid, kinds, values, signature = instruction[1:]
-            kernel = schedule.objects[cast(ObjectRef, reference).index]
-            key = (cast(ObjectRef, reference).index, cast(tuple, signature))
-            entry = kernels.get(key)
-            if entry is None:
-                record = kernel.record(*cast(tuple, signature))
-                entry = kernels[key] = (
-                    runner.kernel(*record.arguments()),
-                    record.runtime_positions,
-                )
-            identifier, positions = entry
-            runner.launch(
-                identifier,
-                device,
-                grid,
-                [cast(list, kinds)[i] for i in positions],
-                [cast(list, values)[i] for i in positions],
-            )
-        elif name == "call":
-            reference = cast(ObjectRef, instruction[1])
-            callee = callees.get(reference.index)
-            if callee is None:
-                callee = callees[reference.index] = cast(
-                    CalledSchedule, schedule.objects[reference.index]
-                ).runner()
-            runner.call(callee, *instruction[2:])
-        elif name == "python_call":
-            runner.python_call(
-                cast(ObjectRef, instruction[1]).index, *instruction[2:]
-            )
-        else:
-            getattr(runner, cast(str, name))(*instruction[1:])
-    runner.inputs(
-        [item for kind, item in schedule.inputs if kind == "buffer"],
-        [item for kind, item in schedule.inputs if kind == "int"],
-        [item for kind, item in schedule.inputs if kind == "float"],
+    code, kernels, calls = _construction(schedule)
+    bound = [
+        (buffer, _bound_value(binding, materials, resources))
+        for buffer, binding in schedule.bindings
+    ]
+    return code.build(
+        kernels,
+        [
+            cast(CalledSchedule, schedule.objects[index]).runner()
+            for index in calls
+        ],
+        [buffer for buffer, _ in bound],
+        [value for _, value in bound],
+        [group_name(group.resource) for group in schedule.groups],
+        arena,
+        ("auto" if adaptive else "on") if schedule.graphs else "off",
+        PROFILE_SEGMENTS,
     )
-    if schedule.read_in_place:
-        runner.read_in_place(list(schedule.read_in_place))
-    runner.outputs(list(schedule.output_buffers))
-    for buffer, binding in schedule.bindings:
-        runner.bind(buffer, _bound_value(binding, materials, resources))
-    for index, group in enumerate(schedule.groups):
-        runner.bind_group(index, group_name(group.resource))
-    runner.finalize()
-    return runner
+
+
+def _construction(schedule: Schedule) -> tuple[Any, list[Any], list[int]]:
+    """Return the ScheduleCode of ``schedule``, its kernel records and the objects of its called schedules, encoding them at the first request.
+
+    Kernels compile or load from Triton's cache here, at the first launch of each kernel and signature.
+    """
+    if schedule._construction:
+        return schedule._construction[0]
+    classes = _classes()
+    kernels: list[Any] = []
+    slots: dict[tuple[int, object], tuple[int, tuple[int, ...]]] = {}
+    launches: list[tuple[int, tuple[int, ...]]] = []
+    calls: list[int] = []
+    positions: dict[int, int] = {}
+    callees: list[str] = []
+    for event in schedule.code.references():
+        if event[0] == "launch":
+            _, index, signature = event
+            key = (index, signature)
+            slot = slots.get(key)
+            if slot is None:
+                record = schedule.objects[index].record(*signature)
+                slot = slots[key] = (len(kernels), record.runtime_positions)
+                kernels.append(classes.Kernel(*record.arguments()))
+            launches.append(slot)
+        elif event[0] == "call":
+            position = positions.get(event[1])
+            if position is None:
+                position = positions[event[1]] = len(calls)
+                calls.append(event[1])
+            callees.append(str(position))
+    buffers, code, strings, _, _ = schedule.code.encode(launches, callees)
+    construction = (
+        classes.ScheduleCode(
+            torch.frombuffer(bytearray(buffers), dtype=torch.int64),
+            torch.frombuffer(bytearray(code), dtype=torch.int64),
+            strings,
+            schedule.int_registers,
+            schedule.float_registers,
+            [item for kind, item in schedule.inputs if kind == "buffer"],
+            [item for kind, item in schedule.inputs if kind == "int"],
+            [item for kind, item in schedule.inputs if kind == "float"],
+            list(schedule.read_in_place),
+            list(schedule.output_buffers),
+        ),
+        kernels,
+        calls,
+    )
+    schedule._construction.append(construction)
+    return construction
 
 
 def _bound_value(
@@ -1599,15 +773,11 @@ __all__ = [
     "Constant",
     "LoadedArtifact",
     "Material",
-    "ObjectRef",
     "PythonCallee",
     "Resources",
     "Schedule",
     "ScheduleFunction",
     "State",
-    "argument_kind",
     "compiled_execution_bytes",
-    "fragment_function",
-    "runner_class",
-    "translate_block",
+    "direct_call",
 ]

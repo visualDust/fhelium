@@ -1,6 +1,6 @@
 # How-to guides
 
-How-to guides solve calculation, deployment, execution, and diagnosis tasks using FHElium’s current interfaces. Choose the starting representation that fits the application: [Eager operations](../tutorial/basic-ckks-workflow.md) execute CKKS steps immediately; [a constructed or captured Program](build-program-pipeline.md) supports caller-composed transformation and linking; [a compiled callable](compile-callable.md) adds specialization, CUDA Graph execution, and export over a calculation. The two Compile entry paths share Programs, passes, materials, and Backend execution.
+How-to guides solve calculation, deployment, execution, and diagnosis tasks using FHElium’s current interfaces. Choose the usage model that fits the application: [Eager operations](../tutorial/basic-ckks-workflow.md) execute CKKS steps immediately; [a compiled callable](compile-callable.md) captures the same Engine operations as an MLIR module, runs a [composable pass pipeline](compose-pass-pipeline.md) on it, and adds specialization, CUDA Graph execution, and export. Both models dispatch to the same Backend implementations.
 
 Each guide states the required setup, the procedure, and the evidence that establishes its outcome. For responsibilities and implementation mechanisms, use the [Developer architecture overview](../developer/engine-native-stack.md).
 
@@ -9,13 +9,13 @@ Each guide states the required setup, the procedure, and the evidence that estab
 <DocGrid>
   <DocCard
     title="Encode, encrypt, and evaluate CKKS data"
-    description="Follow the basic Eager workflow: keys, packed values, arithmetic transitions, and decoded error."
+    description="Follow the basic Eager workflow: operators, Engine operations, value state, and decoded error."
     href="/tutorial/basic-ckks-workflow"
   />
   <DocCard
-    title="Build a Program pipeline and write passes"
-    description="Describe IR directly or capture Python, compose passes, and write analysis or rewrite passes."
-    href="/how-to/build-program-pipeline"
+    title="Write computations with Ciphertext operators"
+    description="Write one function for Tensors and Ciphertexts, compare its encrypted error, provision its keys, and compile it."
+    href="/how-to/use-ciphertext-operators"
   />
   <DocCard
     title="Compile a callable"
@@ -28,9 +28,14 @@ Each guide states the required setup, the procedure, and the evidence that estab
     href="/how-to/choose-compile-boundaries"
   />
   <DocCard
-    title="Inspect Program transformations"
-    description="Render selected SSA dataflow, compare transformation snapshots, and emit Eager Python."
-    href="/how-to/visualize-mixed-level-ir"
+    title="Compose a pass pipeline and write passes"
+    description="Capture a call, compose native MLIR passes, and write Python rewrite passes on the captured module."
+    href="/how-to/compose-pass-pipeline"
+  />
+  <DocCard
+    title="Inspect compiled IR"
+    description="Print the captured, pipelined, and lowered modules, read value state from types, and check a module against Eager."
+    href="/how-to/inspect-compiled-ir"
   />
 </DocGrid>
 
@@ -48,9 +53,24 @@ Each guide states the required setup, the procedure, and the evidence that estab
     href="/how-to/choose-ntt-implementation"
   />
   <DocCard
-    title="Choose operation implementations and lowerings"
-    description="Retain whole operations or expose RNS/NTT work and inspect Backend choices."
+    title="Choose operation implementations"
+    description="Inventory the Backend registry, request named implementations, and supply another implementation set."
     href="/how-to/select-operation-implementation"
+  />
+</DocGrid>
+
+## Bootstrapping
+
+<DocGrid>
+  <DocCard
+    title="Compose a bootstrap plan"
+    description="Assemble full-slot transforms and periodic reduction with defined coordinates."
+    href="/how-to/compose-bootstrap-circuit"
+  />
+  <DocCard
+    title="Implement a bootstrap component"
+    description="Supply approximation, polynomial, transform, or periodic-reduction strategies."
+    href="/how-to/implement-bootstrap-component"
   />
 </DocGrid>
 
@@ -58,14 +78,9 @@ Each guide states the required setup, the procedure, and the evidence that estab
 
 <DocGrid>
   <DocCard
-    title="Provision the minimum required keyset"
-    description="Derive the evaluation-key inventory and bind keys to Eager, compiled, and loaded execution."
+    title="Manage evaluation keys"
+    description="Generate keys on demand or ahead of time, share them between Engines, deploy without a secret key, and bind keys to compiled and loaded functions."
     href="/how-to/provision-keyset"
-  />
-  <DocCard
-    title="Save and relink a Program"
-    description="Persist a Program with selected materials, supply missing bindings, and link it in another process."
-    href="/how-to/save-and-relink-program"
   />
   <DocCard
     title="Deploy a compiled callable"
@@ -164,16 +179,6 @@ For the complete benchmark suite and report submission format, see [Run and subm
 ## Experimental features
 
 <DocGrid>
-  <DocCard
-    title="Compose a bootstrap callable"
-    description="Assemble full-slot transforms and periodic reduction with defined coordinates."
-    href="/how-to/compose-bootstrap-circuit"
-  />
-  <DocCard
-    title="Implement a bootstrap component"
-    description="Supply approximation, polynomial, transform, or periodic-reduction strategies."
-    href="/how-to/implement-bootstrap-component"
-  />
   <DocCard
     title="Use multiparty CKKS"
     description="Exercise collective arithmetic on synthetic data under the documented security limitations."

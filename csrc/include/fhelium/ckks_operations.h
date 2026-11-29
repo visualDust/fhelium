@@ -287,18 +287,24 @@ rotation_sum_add_workspace_bytes(const at::Tensor& source,
 /// Returns the coefficient standard rotation sum of the accumulators of
 /// `rotation_sum_add_` with one shared quotient.
 ///
-/// `ordinary` is multiplied by $P$ in NTT Montgomery form and added to the
-/// Q rows of `products`; the result is $\lfloor (z + h) / D \rfloor$ on the
-/// surviving `remaining_q_count` rows, with $D = P$ or $P$ times the dropped
-/// Q group and $h = 0$ or $(D - 1)/2$ by `options.moddown_rounding`. Reads
-/// `sum_p_montgomery`, `sum_quotient_parameters`, `sum_quotient_inverses`,
-/// and the optional `sum_quotient_order` and `sum_quotient_half`. Both
-/// accumulators are overwritten.
-FHELIUM_API at::Tensor rotation_sum_finish_(at::Tensor& ordinary,
-                                            at::Tensor& products,
-                                            const KeySwitchTables& tables,
-                                            const KeySwitchOptions& options,
-                                            int64_t remaining_q_count);
+/// With accumulated key products $v$ over QP and ordinary components $a$
+/// over Q, both in NTT Montgomery form after an NTT of `ordinary` with
+/// coefficient input, the result without `rescale` is
+/// $\lfloor (v + Pa + h) / P \rfloor$ over Q, with $h = 0$ or $(P - 1)/2$ by
+/// `options.moddown_rounding`; it reads `sum_p_montgomery`,
+/// `sum_quotient_parameters`, `sum_quotient_inverses` and the optional
+/// `sum_quotient_half`. With `rescale`, the result is the joint ModDown and
+/// rescale $\lfloor (R(v + Pa) + H_P + P H_D) / (PD) \rfloor$ of
+/// `rns::moddown_add_rescale` over the next basis $B'$, where $D$ is the
+/// product of the dropped Q rows, $R$ that of the restored rows of $B'$, and
+/// both rounding offsets follow `options.moddown_rounding`; it reads the
+/// `joint` tables. Both accumulators are overwritten.
+FHELIUM_API at::Tensor rotation_sum_finish_(
+    at::Tensor& ordinary,
+    at::Tensor& products,
+    const KeySwitchTables& tables,
+    const KeySwitchOptions& options,
+    const std::optional<JointRescaleOptions>& rescale = std::nullopt);
 
 /// Out form of `rotation_sum_finish_`. A defined `workspace` holds the
 /// temporaries: a contiguous uint8 Tensor of at least
@@ -310,38 +316,42 @@ FHELIUM_API void rotation_sum_finish_out_(
     at::Tensor& products,
     const KeySwitchTables& tables,
     const KeySwitchOptions& options,
-    int64_t remaining_q_count,
+    const std::optional<JointRescaleOptions>& rescale,
     at::Tensor& out,
     const at::Tensor& workspace = at::Tensor());
 
 /// Workspace bytes of `rotation_sum_finish_out_`; reads only the sizes, dtypes
 /// and devices of the operands.
-FHELIUM_API int64_t
-rotation_sum_finish_workspace_bytes(const at::Tensor& products,
-                                    const KeySwitchTables& tables,
-                                    int64_t remaining_q_count);
+FHELIUM_API int64_t rotation_sum_finish_workspace_bytes(
+    const at::Tensor& ordinary,
+    const at::Tensor& products,
+    const KeySwitchTables& tables,
+    const KeySwitchOptions& options,
+    const std::optional<JointRescaleOptions>& rescale = std::nullopt);
 
 /// Returns $\sum_i \operatorname{rot}_{s_i}(c_i)$ with one shared quotient
 /// (`rotation_sum_add_` for every source, then `rotation_sum_finish_`).
 /// `keys` lists the keys of the nonzero steps in order, and `galois[i]`
 /// holds the automorphism of `steps[i]`; entries of zero steps are unread.
-FHELIUM_API at::Tensor rotation_sum(at::TensorList sources,
-                                    at::TensorList keys,
-                                    c10::IntArrayRef steps,
-                                    c10::ArrayRef<GaloisTables> galois,
-                                    const KeySwitchTables& tables,
-                                    const KeySwitchOptions& options,
-                                    int64_t remaining_q_count);
+FHELIUM_API at::Tensor rotation_sum(
+    at::TensorList sources,
+    at::TensorList keys,
+    c10::IntArrayRef steps,
+    c10::ArrayRef<GaloisTables> galois,
+    const KeySwitchTables& tables,
+    const KeySwitchOptions& options,
+    const std::optional<JointRescaleOptions>& rescale = std::nullopt);
 
 /// Out form of `rotation_sum`.
-FHELIUM_API void rotation_sum_out(at::TensorList sources,
-                                  at::TensorList keys,
-                                  c10::IntArrayRef steps,
-                                  c10::ArrayRef<GaloisTables> galois,
-                                  const KeySwitchTables& tables,
-                                  const KeySwitchOptions& options,
-                                  int64_t remaining_q_count,
-                                  at::Tensor& out);
+FHELIUM_API void rotation_sum_out(
+    at::TensorList sources,
+    at::TensorList keys,
+    c10::IntArrayRef steps,
+    c10::ArrayRef<GaloisTables> galois,
+    const KeySwitchTables& tables,
+    const KeySwitchOptions& options,
+    const std::optional<JointRescaleOptions>& rescale,
+    at::Tensor& out);
 
 /// Returns `group_count` sums $\sum_j \operatorname{rot}_{b_j}(c) \cdot
 /// m_{g,j}$ over the baby steps $b_j$ with plaintexts $m_{g,j}$
@@ -435,13 +445,14 @@ FHELIUM_API std::vector<at::Tensor> rotate_many(
     c10::ArrayRef<GaloisTables> galois,
     const KeySwitchTables& tables,
     const KeySwitchOptions& options);
-FHELIUM_API at::Tensor rotation_sum(at::TensorList sources,
-                                    const std::vector<KeySwitchKey>& keys,
-                                    c10::IntArrayRef steps,
-                                    c10::ArrayRef<GaloisTables> galois,
-                                    const KeySwitchTables& tables,
-                                    const KeySwitchOptions& options,
-                                    int64_t remaining_q_count);
+FHELIUM_API at::Tensor rotation_sum(
+    at::TensorList sources,
+    const std::vector<KeySwitchKey>& keys,
+    c10::IntArrayRef steps,
+    c10::ArrayRef<GaloisTables> galois,
+    const KeySwitchTables& tables,
+    const KeySwitchOptions& options,
+    const std::optional<JointRescaleOptions>& rescale = std::nullopt);
 FHELIUM_API at::Tensor grouped_rotation_weighted_sum(
     const at::Tensor& source,
     const std::vector<KeySwitchKey>& keys,

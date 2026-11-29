@@ -76,7 +76,7 @@ Diagonal encoding draws stochastic-rounding samples. Preparing outside `layer` e
 
 ## 5. Compile the same function
 
-`fc.compile(layer)` captures the Engine calls of `layer`, including those inside `linear.apply` and `polynomial.evaluate`. The prepared plaintexts and keys enter the compiled Program as captured Tensor data, so the compiled callable needs no key generation or encoding at call time. The first call compiles for the input's value state; later calls with the same state reuse the compiled function.
+`fc.compile(layer)` captures the Engine calls of `layer`, including those inside `linear.apply` and `polynomial.evaluate`. The prepared plaintexts and keys become materials of the captured module, located again on each call, so the compiled callable performs no key generation or encoding at call time. The first call compiles for the input's value state; later calls with the same state reuse the compiled function.
 
 ## 6. Read the output
 
@@ -101,5 +101,5 @@ The final table reports the mean and minimum latency of repeated `layer(x)` and 
 
 - [Depth and scale](depth-and-scale.md)
 - [Evaluator operation transitions](../concepts/ckks/evaluator-operation-transitions.md)
-- [Provision the minimum required keyset](../how-to/provision-keyset.md)
+- [Manage evaluation keys](../how-to/provision-keyset.md)
 - [Homogeneous batching](homogeneous-batching.md)

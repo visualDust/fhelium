@@ -4,7 +4,7 @@ Choose a CKKS parameter set from the circuit's slot capacity, rescale schedule, 
 
 ## Prerequisites
 
-Write the clear-message calculation and define its output precision and input magnitude requirements. The same planning applies to Eager operations and to CKKS schedules in a compiled Program.
+Write the clear-message calculation and define its output precision and input magnitude requirements. The same planning applies to Eager operations and to the CKKS operations of a compiled function.
 
 ## Read a preset name
 
@@ -104,7 +104,7 @@ Record the observed error distribution under the intended output criterion.
 
 ## 5. Check memory and key requirements
 
-At each important depth, record the active Q-row count and value size. Evaluation-key storage depends on the QP basis, hybrid digit decomposition, and required rotation inventory; see [Provision evaluation keys](provision-keyset.md). Measure peak temporary storage for the actual operation schedule.
+At each important depth, record the active Q-row count and value size. Evaluation-key storage depends on the QP basis, hybrid digit decomposition, and required rotation inventory; see [Manage evaluation keys](provision-keyset.md). Measure peak temporary storage for the actual operation schedule.
 
 ## 6. Preserve parameter identity
 

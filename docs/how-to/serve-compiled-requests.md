@@ -16,11 +16,11 @@ for example in admitted_examples:
     layer.prepare(*example)
 ```
 
-A request whose conditions match no prepared specialization then raises `SpecializationMiss` instead of compiling during serving. Alternatively, export the callable with those examples as `signatures` and serve the artifact with `fc.load`, which needs no capture, linking, or Triton compilation in the serving process ([Deploy a compiled callable](deploy-compiled-callable.md)). Run one call per specialization after preparation as well: the second call of a CUDA specialization captures its Graphs, so two warmup calls move capture out of the first requests.
+`prepare` compiles without running the function, so the examples may read keys declared with `engine.declare_key(role, ...)`, which carry a key layout without key data; a later call with generated keys of the same role and layout on the execution device uses the prepared specialization and binds those keys, while a call that runs on declared keys raises `ValueError`. A request whose conditions match no prepared specialization then raises `SpecializationMiss` instead of compiling during serving. Alternatively, export the callable with those examples as `signatures` and serve the artifact with `fc.load`, which needs no capture, linking, or Triton compilation in the serving process ([Deploy a compiled callable](deploy-compiled-callable.md)). Run one call per specialization after preparation as well: the second call of a CUDA specialization captures its Graphs, so two warmup calls move capture out of the first requests.
 
 ## 2. Pass per-request data as arguments
 
-Values that change per request, such as the request ciphertext, per-user plaintext weights, or keys of the requesting party, are arguments of the compiled callable. Values captured from closures or instance attributes become materials of the specialization; changing their contents in place is visible to execution, while binding another object requires a new specialization. Python scalars select specializations by value, so a per-request scalar enters as a Tensor or plaintext.
+Values that change per request, such as the request ciphertext, per-user plaintext weights, or keys of the requesting party, are arguments of the compiled callable. Values captured from closures or instance attributes become materials of the specialization; changing their contents in place is visible to execution, and another object of the same layout is bound in place of the previous one on the next call. A Tensor argument that the function encodes is encoded on each call whose Tensor was replaced or modified. Python scalars select specializations by value, so a per-request scalar enters as a Tensor or plaintext.
 
 ## 3. Stream request data to the device
 

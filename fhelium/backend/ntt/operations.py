@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 import torch
-from xdsl.ir import Operation
 
 from fhelium.backend.implementation import OperationInvocation
 from fhelium.backend.lowering import ExecBuilder
@@ -16,7 +15,6 @@ from fhelium.config.ntt import (
     IndexedRadix2Policy,
     resolve_ntt_backend_policy,
 )
-from fhelium.ir.dialects import ntt
 
 from ._selection import select_policy, table_count, table_layout
 from .executors import compact_radix2, indexed_radix2, power_of_two_radix
@@ -33,10 +31,10 @@ class _TensorOperandImplementation:
 
 
 _NTT_OPERATION_TYPES = (
-    ntt.CoefficientStandardToNttMontgomeryOp,
-    ntt.CoefficientMontgomeryToNttMontgomeryOp,
-    ntt.NttMontgomeryToCoefficientStandardOp,
-    ntt.NttMontgomeryToCoefficientMontgomeryOp,
+    "fhelium_ntt.coefficient_standard_to_ntt_montgomery",
+    "fhelium_ntt.coefficient_montgomery_to_ntt_montgomery",
+    "fhelium_ntt.ntt_montgomery_to_coefficient_standard",
+    "fhelium_ntt.ntt_montgomery_to_coefficient_montgomery",
 )
 
 
@@ -47,7 +45,7 @@ class NativeNttImplementation(_TensorOperandImplementation):
     name: str
     required_backend_name: str | None
     supports_in_place: bool = True
-    operation_types: tuple[type[Operation], ...] = _NTT_OPERATION_TYPES
+    operations: tuple[str, ...] = _NTT_OPERATION_TYPES
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -97,7 +95,7 @@ class NativeNttImplementation(_TensorOperandImplementation):
             raise ValueError(
                 "Supplied NTT schedule differs from the selected implementation"
             )
-        transition = _TRANSITIONS[invocation.operation_type]
+        transition = _TRANSITIONS[invocation.operation]
         return (
             prepare_transition(
                 transition, str(policy_name), in_place=invocation.in_place
@@ -106,10 +104,10 @@ class NativeNttImplementation(_TensorOperandImplementation):
 
 
 _TRANSITIONS = {
-    ntt.CoefficientStandardToNttMontgomeryOp: "forward_to_montgomery_",
-    ntt.CoefficientMontgomeryToNttMontgomeryOp: "forward_montgomery_",
-    ntt.NttMontgomeryToCoefficientStandardOp: "inverse_to_standard_",
-    ntt.NttMontgomeryToCoefficientMontgomeryOp: "inverse_montgomery_",
+    "fhelium_ntt.coefficient_standard_to_ntt_montgomery": "forward_to_montgomery_",
+    "fhelium_ntt.coefficient_montgomery_to_ntt_montgomery": "forward_montgomery_",
+    "fhelium_ntt.ntt_montgomery_to_coefficient_standard": "inverse_to_standard_",
+    "fhelium_ntt.ntt_montgomery_to_coefficient_montgomery": "inverse_montgomery_",
 }
 
 

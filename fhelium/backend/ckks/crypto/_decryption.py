@@ -6,12 +6,10 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
-from xdsl.ir import Operation
 
 from fhelium.backend.implementation import OperationInvocation
 from fhelium.backend.resources import BoundResource, ResourceRequirement
 from fhelium.backend._native_operands import named_tables
-from fhelium.ir.dialects import ckks
 from fhelium.native.wrapper import ckks_ops
 from fhelium.backend.lowering import ExecBuilder
 
@@ -28,7 +26,7 @@ class NativeDecryptImplementation:
 
     name: str = "native-ckks-decrypt"
     supports_in_place: bool = False
-    operation_types: tuple[type[Operation], ...] = (ckks.DecryptOp,)
+    operations: tuple[str, ...] = ("fhelium_ckks.decrypt",)
 
     def resource_requirements(
         self, invocation: OperationInvocation

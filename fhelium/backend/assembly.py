@@ -5,13 +5,13 @@ from __future__ import annotations
 from importlib.util import find_spec
 
 from fhelium.backend.implementation import OperationImplementationRegistry
+from .ckks.batch import BatchImplementation
 from .torch import TorchCallImplementation
 from .ckks.codec._periodic import NativePrepareCompressedPlaintextImplementation
 from fhelium.backend.memory import TorchMemoryTransferImplementation
 from .distributed.operations import (
     TorchBroadcastImplementation,
     TorchCiphertextAllReduceImplementation,
-    TorchGenericAllReduceImplementation,
     TorchProcessGroupQueryImplementation,
 )
 from fhelium.backend.ckks import (
@@ -80,16 +80,12 @@ def create_builtin_operation_registry(
     generated = ()
     weighted = ()
     if find_spec("triton") is not None:
-        from .triton import (
-            TritonFusionImplementation,
-            TritonTensorFusionImplementation,
-        )
+        from .triton import TritonFusionImplementation
 
         from .triton._weighted_sum import TritonWeightedSumImplementation
 
         weighted = (TritonWeightedSumImplementation(),)
         generated = (
-            TritonTensorFusionImplementation(),
             TritonFusionImplementation(),
             TritonFusionImplementation(
                 name="triton-ntt-fused", include_ntt=True
@@ -99,10 +95,10 @@ def create_builtin_operation_registry(
         (
             *generated,
             TorchCallImplementation(),
+            BatchImplementation(),
             TorchMemoryTransferImplementation(),
             TorchProcessGroupQueryImplementation(),
             TorchBroadcastImplementation(),
-            TorchGenericAllReduceImplementation(),
             TorchCiphertextAllReduceImplementation(),
             NativeRnsLinearImplementation(),
             NativeBatchSumImplementation(),

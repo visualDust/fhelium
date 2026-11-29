@@ -297,7 +297,9 @@ def test_plaintext_raw_transition_chain_is_composable_and_axis_exact(
     assert returned is inplace
     assert inplace.data is not None and inplace.data.data_ptr() == pointer
     assert standard.data.data_ptr() != inplace.data.data_ptr()
-    with pytest.raises(ValueError, match="decode requires coefficient plaintext data"):
+    with pytest.raises(
+        ValueError, match="decode requires coefficient plaintext data"
+    ):
         engine.decode(addition)
 
 

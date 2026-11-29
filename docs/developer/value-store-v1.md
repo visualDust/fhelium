@@ -115,4 +115,4 @@ SHA-256 detects accidental payload corruption but is not authenticated integrity
 
 ## Related persistence mechanisms
 
-[Program files and the compile cache](compilation-persistence.md) stores a Program and selected Tensor bindings in a standalone file. ValueStore catalogs registered values and their generations; [Residency](residency-state-and-ownership.md) manages live replicas and reconstruction sources. These mechanisms have separate ownership and lifetime rules.
+[The compile cache](compilation-persistence.md) stores compiled specializations without material data. ValueStore catalogs registered values and their generations; [Residency](residency-state-and-ownership.md) manages live replicas and reconstruction sources. These mechanisms have separate ownership and lifetime rules.

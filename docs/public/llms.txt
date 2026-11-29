@@ -1,6 +1,6 @@
 # FHElium
 
-> FHElium is a PyTorch library for CKKS homomorphic encryption with Eager execution on encrypted values, a Program compiler, CUDA Graph execution, and exportable compiled artifacts that load in Python and C++.
+> FHElium is a PyTorch library for CKKS homomorphic encryption with Eager execution on encrypted values, an MLIR compiler for captured Eager functions, CUDA Graph execution, and exportable compiled artifacts that load in Python and C++.
 
 Install the agent skill with `npx skills add visualDust/fhelium --skill fhelium`. Values carry CKKS state (depth, actual scale, polynomial domain, modulus basis, device), and every operation applies a documented state transition without inserting alignment. Applications create the evaluation keys they use. Verify a computation in Eager against a clear reference before compiling it with `fhelium.compile`.
 
@@ -24,7 +24,7 @@ Install the agent skill with `npx skills add visualDust/fhelium --skill fhelium`
 - [Choose compile boundaries](https://fhelium.550w.host/how-to/choose-compile-boundaries): capture, inlining, loop unrolling, scalar specialization, cache eligibility
 - [Compile a callable](https://fhelium.550w.host/how-to/compile-callable): `fc.compile` options, specializations, statistics
 - [Compile a layer](https://fhelium.550w.host/tutorial/compile-layer): compiled methods of a layer class
-- [Deploy a compiled callable](https://fhelium.550w.host/how-to/deploy-compiled-callable): `fc.export`, `fc.load`, and `fhelium::Artifact` in C++
+- [Deploy a compiled callable](https://fhelium.550w.host/how-to/deploy-compiled-callable): `fc.export` against keys declared with `Engine.declare_key`, per-call preparation of argument Tensors, `fc.load(keys=, seed=)`, and `fhelium::Artifact` in C++
 - [Serve compiled requests](https://fhelium.550w.host/how-to/serve-compiled-requests): admitted signatures, `DoubleBuffer` streaming, result release
 - [Diagnose Compile failures](https://fhelium.550w.host/how-to/diagnose-compile-failures): capture, specialization, export, and load errors
 

@@ -320,7 +320,7 @@ Random rounding selects the words associated with coefficient positions $0,R,2R,
 
 The value also supports direct construction from compact RNS Tensor data. `representation` is the read-only value `"rns"`; no slot message is stored. Coefficient-domain standard and Montgomery residues can be stored and serialized in each compression layout. NTT values retain the same Montgomery representation requirement as ordinary `Plaintext`. Compressed arithmetic requires the representation specified by its operation. The existing Engine residue-conversion methods convert compact data and any sparse implicit rows together.
 
-Compile captures direct preparation, compressed multiplication and addition, and live compact operands. A sparse operand's implicit row Tensor is a separate Program input or material. Returned sparse values retain both Tensors through the callable's output description. These storage components remain ordinary Tensor dataflow; execution does not expand the full plaintext.
+Compile captures direct preparation, compressed multiplication and addition, and live compact operands. A sparse operand's implicit row Tensor is a separate material of the captured module. Returned sparse values retain both Tensors through the callable's output description. These storage components remain ordinary Tensor dataflow; execution does not expand the full plaintext.
 
 
 ## Compact arithmetic in matrix workloads

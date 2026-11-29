@@ -18,7 +18,7 @@ class ResourceRequirement:
 
 @runtime_checkable
 class ResourceMaterializer(Protocol):
-    """Create missing live resources for one whole Program."""
+    """Create missing live resources for one compiled function."""
 
     def materialize(
         self,
@@ -32,7 +32,7 @@ class ResourceMaterializer(Protocol):
 
 @dataclass(frozen=True, eq=False)
 class BoundResource:
-    """Associate one Program resource symbol with its live object."""
+    """Associate one resource symbol of a compiled function with its live object."""
 
     symbol: str
     kind: str
@@ -44,7 +44,7 @@ class ResourceBindings:
 
     Compile callers normally supply ordinary domain objects to a binding pass
     or a resource materializer. Direct construction remains available for
-    named roles that cannot be inferred from Program structure.
+    named roles that cannot be inferred from the compiled function.
     """
 
     def __init__(self, resources: Sequence[BoundResource] = ()) -> None:

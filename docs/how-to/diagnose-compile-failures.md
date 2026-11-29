@@ -1,78 +1,82 @@
 # Diagnose Compile failures
 
-A compiled callable passes through capture, the pass pipeline, material binding, linking, and execution; an exported callable adds export and load. Each stage raises its own error type or records its outcome in `compiled.stats()`. Identify the stage before changing the computation, its CKKS state, or the supplied keys.
+A compiled callable passes through capture, the pass pipeline, preparation, lowering, linking, and execution; an exported callable adds export and load. Each stage raises its own error or records its outcome in `compiled.stats()`. Identify the stage before changing the computation, its CKKS state, or its keys.
 
 ## Prerequisites
 
-Keep the full exception, the source of the compiled function, and representative input metadata (shape, device, depth, scale, domain). Record material symbols and descriptions without printing secret payloads. For a manual Program, keep the last successful Compilation.
+Keep the full exception, the source of the compiled function, and representative input metadata (device, depth, scale, domain, component count). Record material symbols without printing secret payloads.
 
 ## 1. Locate the stage
 
 | Stage | Evidence | First action |
 | --- | --- | --- |
-| Capture | `fhelium.compile.CaptureError` | Rewrite the reported construct (step 2). |
-| Pass pipeline | Pass name and diagnostics in the traceback or in `compilation.reports` | Inspect the facts the pass requires (step 3). |
-| Material binding and linking | Unresolved material symbols, unsupported operation or implementation, missing resource | Supply keys or resources, or compare the operations with the Backend registry (step 4). |
-| Call | `SpecializationMiss` | Prepare the admitted conditions (step 5). |
+| Capture | `fhelium.compile.CaptureError`, or a `TypeError` raised while the source runs on traced values | Rewrite the reported construct (step 2). |
+| Pass pipeline | An MLIR diagnostic naming the failing pass and operation | Inspect the module before that pass (step 3). |
+| Lowering and linking | `KeyError` or `ValueError` from `fhelium.compile.mlir._link` or the implementation registry | Compare the lowered operations with the Backend registry (step 4). |
+| Call | `SpecializationMiss` | Prepare the admitted signatures (step 5). |
 | Export or load | `ExportError`, key-matching, identity, or rank errors | Adjust the exported callable or the loading environment (step 6). |
-| Persistent cache | `stats()["cache"]` reason | The call still compiles; adjust the source to restore cross-process reuse (step 7). |
+| Persistent cache | `stats()["cache"]` reason | The call still compiles; adjust the source to restore capture-free reuse (step 7). |
 | Graph execution | `fallback_reason` in `stats()["graphs"]` | The call runs directly; remove the reported condition when Graphs are required. |
 
-Preparation errors propagate from the call or from `compiled.prepare(*args)`, so `prepare` reproduces a failure without executing.
+Preparation errors propagate from the call or from `compiled.prepare(*args)`, which reproduces a failure without returning a result.
 
 ## 2. Resolve capture errors
 
-Capture executes the Python body with symbolic values and accepts FHElium Engine operations, supported Tensor operations, and Python control flow that does not depend on encrypted or Tensor data. The most common errors are:
+Capture runs the Python body with traced ciphertexts. Engine operations append operations to the module; Python control flow, Python scalars, and public Tensor values are evaluated during capture.
 
 | Message | Cause and repair |
 | --- | --- |
-| `Captured computation cannot branch on Tensor or ciphertext data` | An `if`, `while`, or comparison reads a value computed from an argument. Compute the decision outside the compiled function and pass it as a Python scalar, which selects a specialization, or express the selection arithmetically. |
-| `Captured computation cannot mutate bound object state` / `bound mapping state` | The function assigns an attribute or a dictionary entry of an object it reads. Return the value instead, or set it before the call. |
-| `<Type>.<method> cannot run inside a compiled computation; call it between compiled calls and pass the resulting values as arguments` | A Residency manager, scope, controller, or lease is used inside the function. Make the Residency decision before the call and pass the leased values as arguments. |
-| `Operands disagree on <field>; capture does not insert alignment` | Two operands differ in depth, scale, domain, or another state field. Align them with Eager operations in the source, as Eager requires. |
-| `<role> requires an evaluation key` | A rotation, relinearization, or conjugation has no key in the captured computation. Pass the key, read it from a captured object, or supply it through `keys=`. |
-| `Prepare slot plaintexts outside the compiled computation` / `Encode slot plaintexts before ciphertext consumption` | A plaintext encoding form that capture does not split into a preparation Program. Encode the plaintext before the call, or use `prepare_compressed_plaintext` inside the function. |
-| `Unsupported Engine method <name>` / `Engine.<name> is outside the callable frontend` | The method has no captured form. Express it with supported operations or call it between compiled calls. |
-| `Captured functions cannot declare *args or **kwargs` | Declare named parameters. |
+| `compiled functions take at least one Ciphertext argument` | Pass at least one ciphertext as an argument. Plaintexts, keys, and Tensors alone become materials. |
+| `compile found <n> Engines reachable from the source and its arguments; select one with engine=` | Several Engines are reachable from the function's arguments, closure, globals, defaults, or bound instance. Pass `engine=`. |
+| `captured outputs must be traced values, got <type>` | The function returns a Python scalar, a Tensor, or a value it did not compute from its arguments. Return ciphertexts or plaintexts, alone or in tuples and lists. |
+| `cannot bind <type> as a material` | The function passes an object to an Engine operation that is neither a key, a Tensor, a CKKS value, nor a process group. Pass one of those types. |
+| `cannot record ATen argument of type <type>` | A PyTorch operator on a Tensor that an Engine operation consumes has an argument capture cannot record. Compute the Tensor before the call and pass it as an argument. |
+| An `AttributeError` or `TypeError` on a traced value | The body reads ciphertext residues, branches on a ciphertext, or calls an Engine method whose Eager definition reads residues. Express the computation with Engine operations, or call that method between compiled calls. |
 
-## 3. Inspect the Program and reports
+A branch on public Tensor contents is evaluated at capture and is not part of the call signature; a later call with other Tensor contents reuses the captured path. Compute such decisions outside the compiled function and pass them as Python scalars, which select a specialization.
+
+## 3. Inspect the module
 
 ```python
-compilation = compiled.prepare(x).compilation
-print(compilation.program.to_text())
-for report in compilation.reports:
-    print(report.name, report.seconds, report.stats, report.diagnostics)
-print(compilation.program.material_descriptions)
+from fhelium import compile as fc
+
+captured = fc.capture(function, engine, (x,))
+print(captured.to_text())
+fc.Pipeline(fc.default_pipeline().passes[:2]).run(captured)
+print(captured.to_text())
 ```
 
-For a manual pipeline, run the passes up to the failing one and inspect the Compilation at the last successful stage; [Inspect Program transformations](visualize-mixed-level-ir.md) renders the producer of a mismatched value. Unknown shape, depth, scale, device, or representation can be valid in an intermediate Program; determine which consumer requires the missing fact, then supply a known entry state, a representative input, or the assignment pass.
+Run the pipeline prefix up to the failing pass and print the module at the last successful stage; `fc.compile` then runs `fhelium-outline-preparation`, rotation hoisting, lowering, and fusion, which can be appended by name in the same way. `fhelium.compile.mlir.execute(captured, engine, (x,), check_types=True)` runs the captured function through the Engine and raises `StateMismatch` at the first result whose Eager state differs from its type. [Inspect compiled IR](inspect-compiled-ir.md) describes the printed types.
 
-## 4. Resolve materials and implementations
+A scale assignment error reports an `add` or `subtract` of two different assigned scales or an `add_plaintext` whose plaintext scale differs from the ciphertext scale. Align the operands in the source as Eager requires, for example with `reinterpret_at_scale` or a rescale on the other operand.
 
-For a manual Compilation, `fc.prepare_material_bindings(compilation, resources=resources, keys=keys)` fills missing bindings from the supplied providers and keys and returns the symbols it could not resolve. It never overwrites an existing binding and never generates a key. When several keys match a description, bind the intended key under the Program symbol. A compiled callable binds the keys its source reads and those passed with `keys=`.
+## 4. Resolve lowering and implementation errors
 
-For an unsupported operation, inventory `backend.registry.implementations` and match the operation class and requested implementation name. `backend.diagnostics(operation)` returns diagnostic strings for implementation or resource resolution failures on one operation. Device-specific failures usually come from the installed native backend or from an operand or key on another device; selecting a Backend does not move them.
+A lowered operation resolves its implementation by MLIR name through the Backend registry. `ValueError: Operation operation '<name>' has <n> available implementations; selection is required` reports an operation with no default implementation or with several; inventory `backend.registry.available(name)` and set `requires_request` on alternative implementations, as described in [Choose operation implementations](select-operation-implementation.md). `KeyError: no table provider for <kind>` reports a table description that the Backend cannot build. Device-specific failures usually come from the installed native library or from an operand or key on another device; selecting a Backend does not move them.
 
 ## 5. Handle specialization misses
 
-A call prepares a new specialization when an argument's shape, dtype, device, CKKS state, or a Python scalar value differs from every prepared specialization. With `on_miss="error"`, such a call raises `SpecializationMiss`; prepare each admitted condition during setup. A loaded artifact raises `SpecializationMiss("No specialization stored in the artifact matches these arguments")` for a call outside the exported signatures; export another example call for it. Changing Tensor contents with the same conditions never misses. After changing Python constants that the function reads, call `compiled.clear()`.
+A call prepares a new specialization when an argument's dtype, device, layout, CKKS state, or a Python scalar value differs from every prepared specialization. With `on_miss="error"`, such a call raises `SpecializationMiss`; prepare each admitted signature during setup. A loaded artifact raises `SpecializationMiss("No specialization stored in the artifact matches these arguments")` for a call outside the exported signatures; export another example call for it. Changing ciphertext or Tensor contents never misses. After changing Python constants that the function reads, call `compiled.clear()`.
 
 ## 6. Resolve export and load errors
 
 | Error | Cause and repair |
 | --- | --- |
 | `ExportError: Schedules with Python calls cannot be exported: ...` | A linked schedule runs a Python implementation. Replace the listed operation with one that lowers to native operations, or keep that callable in-process. |
-| `ExportError: the callable uses Engines of different CKKS configurations` | Use one configuration per exported callable. |
-| `ExportError: the executable is lowered per input layout` | The executable lowers its schedule at each call because its input layouts were not declared at linking; such an executable runs only in-process. |
+| `ExportError: the examples use Engines of different CKKS configurations` | Use one configuration per exported callable. |
+| `ValueError: a call cannot run on declared keys; prepare or export it, then bind keys of the same layouts` | A first call of a signature reads keys from `engine.declare_key`. Use `prepare` or `fc.export` for declared keys, and call with generated keys of the same layouts. |
+| `ValueError: the specialization reads declared keys without data; bind keys of the same layouts in the call first` | A call matched a specialization prepared with declared keys and still reads them. Supply the generated keys in the arguments or objects the function reads. |
+| `ExportError: material <symbol> is a compact key; export expanded keys` | The example calls read a compact key. Export with expanded keys; the loader expands compact keys it binds. |
 | `ValueError: No supplied key matches artifact keys <symbol> (<role>)` | The loading process lacks a key with the recorded role and layout. Supply the key with the same prime and digit layout and, for rotations, the same step. |
+| `supply the process group for artifact group <symbol>` | The artifact runs a collective on a group other than the default group. Pass `groups={symbol: group}` to `fc.load`; the symbol `world` defaults to the default group. |
 | `Artifact identity mismatch: <field> ...` | The loading library differs from the exporting library in FHElium version, operator schema hash, Torch ABI, or CUDA runtime. Export again with the deployed build. |
 | `Unsupported artifact schema version in <path>` | The file comes from another FHElium version. Export again. |
-| `the artifact was captured for process rank <r>` | The source read the process rank during capture; load the file on that rank, or remove the rank-dependent branch from the source. |
+| `the artifact was captured for process rank <r>; this process has rank <s>` | The source read the process rank during capture; load the file on that rank. |
 
-## 7. Restore cross-process cache reuse
+## 7. Restore capture-free cache reuse
 
-`stats()["cache"]` reports `{'ineligible': <reason>}` when the function source falls outside the statically checked subset; the callable then uses a key computed from its captured Program, which requires capture in each process. Typical reasons are `Unsupported Python cache syntax: <node>` (for example `ImportFrom`, `With`, `Try`), `Unsupported method call: <name>`, `Unsupported external callable`, `External-state module: <module>`, and `Dynamic call targets are not cached`. The reason refers to the first construct found in the function or in a function it calls; [Choose compile boundaries](choose-compile-boundaries.md) lists the subset.
+`stats()["cache"]` reports why the source is not identified before capture, for example `{'ineligible': 'custom implementation registry'}` or a construct outside the statically checked subset of Python. Such a callable still uses the trace key, which skips lowering and linking but captures in each process. The reason refers to the first construct found in the function or in a function it calls; [Choose compile boundaries](choose-compile-boundaries.md) lists the subset.
 
 ## Verify the repair
 
-Repeat the failing call or export with the same input conditions, inspect `stats()` and the reports, and compare decoded outputs with the clear-message reference. Use [Diagnose a value-state mismatch](diagnose-value-state-mismatch.md) for CKKS state errors in the source computation.
+Repeat the failing call or export with the same input conditions, inspect `stats()`, and compare decoded outputs with the clear-message reference. Use [Diagnose a value-state mismatch](diagnose-value-state-mismatch.md) for CKKS state errors in the source computation.

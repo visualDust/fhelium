@@ -1,0 +1,15 @@
+add_mlir_public_c_api_library(
+  FHEliumCAPITransforms
+  Passes.cpp
+  DEPENDS
+  FHEliumCKKSPassIncGen
+  FHEliumLogicalPassIncGen
+  FHEliumRNSPassIncGen
+  FHEliumConversionPassIncGen
+  LINK_LIBS
+  PUBLIC
+  FHEliumCKKSTransforms
+  FHEliumLogicalTransforms
+  FHEliumRNSTransforms
+  FHEliumLogicalToCKKS
+  FHEliumCKKSToRNS)

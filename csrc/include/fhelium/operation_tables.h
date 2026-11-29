@@ -120,8 +120,8 @@ struct JointRescaleTables {
 /// The Q rows are the active rows of the operand and the P rows the
 /// auxiliary rows of the key. `moddown_inverses`, `p_inverse`, `moddown_half`
 /// and `moddown_crt` divide QP rows by P; `joint` replaces them for a
-/// relinearization with rescale. The `sum_` fields complete a rotation sum:
-/// its quotient rows are ordered surviving Q, dropped Q, P.
+/// relinearization or rotation sum with rescale. The `sum_` fields complete a
+/// rotation sum without rescale by dividing its QP rows by P.
 struct KeySwitchTables {
   at::Tensor q_parameters;
   at::Tensor qp_parameters;
@@ -139,7 +139,6 @@ struct KeySwitchTables {
   at::Tensor sum_p_montgomery;
   at::Tensor sum_quotient_parameters;
   at::Tensor sum_quotient_inverses;
-  at::Tensor sum_quotient_order;
   at::Tensor sum_quotient_half;
   std::vector<DigitTables> digits;
 };
@@ -346,7 +345,6 @@ void visit_tables(KeySwitchTables& t, const TableSlotName* group, F& f) {
   slot(f, group, "sum_p_montgomery", t.sum_p_montgomery);
   slot(f, group, "sum_quotient_parameters", t.sum_quotient_parameters);
   slot(f, group, "sum_quotient_inverses", t.sum_quotient_inverses);
-  slot(f, group, "sum_quotient_order", t.sum_quotient_order);
   slot(f, group, "sum_quotient_half", t.sum_quotient_half);
   for (size_t index = 0; index < t.digits.size(); ++index) {
     const TableSlotName digit{group, "digit", static_cast<int64_t>(index), "_"};
@@ -640,12 +638,13 @@ FHELIUM_API void fill_key_switch_ntt_tables(KeySwitchTables& tables,
                                             const NttContextTables& ntt,
                                             const KeySwitchTableSpec& spec);
 
-/// Adds the rotation-sum quotient: with `rescale`, the leading Q depth group
-/// `next_prime_ids` survives and the other Q rows are divided out with P.
+/// Adds the rotation-sum quotient by P without rescaling: `sum_p_montgomery`
+/// holds P in Montgomery form over the Q rows, and `sum_quotient_parameters`,
+/// `sum_quotient_inverses` and `sum_quotient_half` divide the QP rows by P.
+/// A rotation sum with rescaling reads the `joint` tables instead.
 FHELIUM_API void add_rotation_sum_tables(KeySwitchTables& tables,
                                          const RnsBasis& basis,
                                          const KeySwitchTableSpec& spec,
-                                         c10::IntArrayRef next_prime_ids,
                                          std::string_view rounding);
 
 /// Builds the quotient of R(v + Pa) + H_P + P H_D by P·D for Q rows `q`,

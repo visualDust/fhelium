@@ -77,8 +77,8 @@ TORCH_LIBRARY_FRAGMENT(fhelium_ckks_ops, m) {
       {at::Tag::cudagraph_unsafe});
   m.def(
       "rotation_sum_table_set(Tensor parameters, int[] moduli, int log_n, "
-      "int[] q_prime_ids, int[] p_prime_ids, int[] next_prime_ids, str "
-      "rounding) -> (str[], Tensor[])",
+      "int[] q_prime_ids, int[] p_prime_ids, str rounding) -> (str[], "
+      "Tensor[])",
       {at::Tag::cudagraph_unsafe});
   m.def(
       "encapsulation_table_set(Tensor parameters, int[] moduli, int log_n, "

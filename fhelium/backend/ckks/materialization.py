@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import cast, TYPE_CHECKING
 
 import torch
@@ -83,6 +84,9 @@ class CkksDeviceResources:
             tuple[dict[str, torch.Tensor], dict[str, object]],
         ] = {}
         self._decrypt_reconstruction: DecryptReconstructionTables | None = None
+        self._galois: dict[
+            int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = {}
 
     @property
     def rns_context(self) -> RnsContext:
@@ -188,6 +192,35 @@ class CkksDeviceResources:
             self.config.N, self.config.galois_generator, str(self.device)
         )
         return tables["post"], tables["skewer"]
+
+    def galois_tables(
+        self, galois_element: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        r"""Return this device's tables of $\sigma_g: X \mapsto X^g$ (:func:`fhelium.native.tables.galois_tables`), built once per element."""
+        tables = self._galois.get(galois_element)
+        if tables is None:
+            from fhelium.native.tables import galois_tables
+
+            tables = self._galois[galois_element] = galois_tables(
+                self.config.N, galois_element, self.device
+            )
+        return tables
+
+    def rotation_galois_tables(
+        self, steps: Iterable[int]
+    ) -> list[torch.Tensor]:
+        """Return the Galois tables of rotation ``steps`` under the configured generator, three per step."""
+        from .rotation._galois import rotation_galois_element
+
+        return [
+            table
+            for step in steps
+            for table in self.galois_tables(
+                rotation_galois_element(
+                    self.config.N, int(step), self.config.galois_generator
+                )
+            )
+        ]
 
     def key_switch_operands(
         self,

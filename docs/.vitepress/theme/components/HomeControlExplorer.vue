@@ -211,7 +211,7 @@ const active = computed(
           <g class="node compile-node" style="--delay: 600ms" transform="translate(220 205)">
             <rect width="140" height="70" rx="8" />
             <text x="70" y="30" text-anchor="middle">Capture</text>
-            <text class="detail" x="70" y="51" text-anchor="middle">Python → Program</text>
+            <text class="detail" x="70" y="51" text-anchor="middle">Python → MLIR</text>
           </g>
           <g class="node compile-node" style="--delay: 800ms" transform="translate(385 205)">
             <rect width="140" height="70" rx="8" />

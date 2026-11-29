@@ -84,17 +84,17 @@ def main() -> None:
     max_count = max(args.counts)
     rotation_steps_all = list(range(1, max_count + 1))
 
-    _ = engine.public_key
+    device = torch.device(args.device)
     for rotation_step in rotation_steps_all:
-        _ = engine.rotation_key(rotation_step)
+        _ = engine.rotation_key(rotation_step, device=device)
 
     slots = engine.num_slots
-    idx = torch.arange(slots, dtype=torch.float64)
+    idx = torch.arange(slots, dtype=torch.float64, device=device)
     message = (
         0.01 * torch.sin(idx * 0.001) + 0.005 * torch.cos(idx * 0.003)
     ).to(torch.complex128)
     ct = engine.encrypt_message(message, depth=args.depth)
-    sync_if_cuda(torch.get_default_device())
+    sync_if_cuda(device)
 
     rows = []
     for count in args.counts:
@@ -114,7 +114,7 @@ def main() -> None:
             hoisted,
             warmup=args.warmup,
             runs=args.runs,
-            device=torch.get_default_device(),
+            device=device,
         )
         speedup = independent_stats["mean_ms"] / hoisted_stats["mean_ms"]
         savings = (

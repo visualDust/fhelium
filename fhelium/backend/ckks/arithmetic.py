@@ -3,13 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import cast
 
 import torch
-from xdsl.ir import Operation
 from fhelium.backend.implementation import OperationInvocation
 from fhelium.backend.resources import BoundResource, ResourceRequirement
-from fhelium.ir.dialects import ckks
 from fhelium.native.wrapper import ckks_ops
 from fhelium.backend.lowering import ExecBuilder
 
@@ -20,29 +17,7 @@ class NativeCiphertextMultiplyImplementation:
 
     supports_in_place: bool = False
     name: str = "native-ct2-convolution"
-    operation_types: tuple[type[Operation], ...] = (ckks.MultiplyOp,)
-
-    @staticmethod
-    def tensor_requirements(operation, config):
-        from xdsl.dialects.builtin import ArrayAttr, IntegerAttr
-
-        if operation.parameters:
-            return {}, {}
-        ids = operation.lhs.type.state.data.get("prime_ids")
-        if not isinstance(ids, ArrayAttr) or not all(
-            isinstance(x, IntegerAttr) for x in ids
-        ):
-            return None
-        return {}, {
-            "rns_parameters": {
-                "kind": "rns_parameters",
-                "prime_ids": [int(x.value.data) for x in ids],
-            }
-        }
-
-    def supports_operation(self, operation: Operation) -> bool:
-        """Require the numerical operands consumed by this whole implementation."""
-        return bool(cast(ckks.MultiplyOp, operation).parameters)
+    operations: tuple[str, ...] = ("fhelium_ckks.multiply",)
 
     def resource_requirements(
         self, invocation: OperationInvocation
@@ -81,30 +56,10 @@ class NativeCompressedPlaintextImplementation:
 
     supports_in_place = True
     name = "native-compressed-plaintext"
-    operation_types = (
-        ckks.AddCompressedPlaintextOp,
-        ckks.MultiplyCompressedPlaintextOp,
+    operations: tuple[str, ...] = (
+        "fhelium_rns.add_compressed_plaintext",
+        "fhelium_rns.multiply_compressed_plaintext",
     )
-
-    @staticmethod
-    def tensor_requirements(operation, config):
-        from xdsl.dialects.builtin import ArrayAttr, IntegerAttr
-
-        layout = operation.attributes.get("compression_layout")
-        implicit_count = int(getattr(layout, "data", None) == "strided_sparse")
-        if len(operation.parameters) > implicit_count:
-            return {}, {}
-        ids = operation.ciphertext.type.state.data.get("prime_ids")
-        if not isinstance(ids, ArrayAttr) or not all(
-            isinstance(x, IntegerAttr) for x in ids
-        ):
-            return None
-        return {}, {
-            "rns_parameters": {
-                "kind": "rns_parameters",
-                "prime_ids": [int(x.value.data) for x in ids],
-            }
-        }
 
     def resource_requirements(self, invocation):
         return ()
@@ -122,7 +77,7 @@ class NativeCompressedPlaintextImplementation:
         ciphertext, compressed = inputs[:2]
         layout = str(invocation.attributes["compression_layout"])
         implicit = inputs[2] if layout == "strided_sparse" else None
-        if invocation.operation_type is ckks.AddCompressedPlaintextOp:
+        if invocation.operation == "fhelium_rns.add_compressed_plaintext":
             domain = str(
                 invocation.attributes.get("polynomial_domain", "coefficient")
             )

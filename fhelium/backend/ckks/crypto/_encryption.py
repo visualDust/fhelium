@@ -5,11 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import cast
 import torch
-from xdsl.ir import Operation
 from fhelium.backend.implementation import OperationInvocation
 from fhelium.backend.resources import BoundResource, ResourceRequirement
 from fhelium.backend._native_operands import named_tables
-from fhelium.ir.dialects import ckks
 from fhelium.native.wrapper import ckks_ops
 from fhelium.backend.random.stream import RandomStream
 from fhelium.backend.lowering import ExecBuilder
@@ -35,7 +33,7 @@ class NativeEncryptImplementation:
 
     name: str = "native-ckks-encrypt"
     supports_in_place: bool = False
-    operation_types: tuple[type[Operation], ...] = (ckks.EncryptOp,)
+    operations: tuple[str, ...] = ("fhelium_ckks.encrypt",)
 
     def resource_requirements(
         self, invocation: OperationInvocation

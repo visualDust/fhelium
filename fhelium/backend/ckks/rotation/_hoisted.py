@@ -9,7 +9,6 @@ import torch
 from fhelium.backend._native_operands import (
     key_switch_options,
     mapping_tables,
-    rotation_galois,
 )
 from fhelium.native.tables import table_slots
 from fhelium.backend.implementation import InvocationAttributes
@@ -19,7 +18,7 @@ from fhelium.native.wrapper import ckks_ops, ntt_ops
 def iter_rotations(
     source: torch.Tensor,
     keys: Sequence[torch.Tensor | None],
-    steps: Sequence[int],
+    galois: Sequence[Sequence[torch.Tensor]],
     tensors: Mapping[str, torch.Tensor],
     attributes: InvocationAttributes,
     *,
@@ -28,7 +27,7 @@ def iter_rotations(
 ) -> Iterator[torch.Tensor]:
     """Yield direct rotations from one shared decomposition of component one.
 
-    ``source`` is a coefficient standard CT2. A None key denotes the identity.
+    ``source`` is a coefficient standard CT2. A None key denotes the identity; every other key has the Galois tables of its automorphism in ``galois`` (:func:`fhelium.native.tables.galois_tables`).
     Outputs own their payloads; consuming one does not retain previous
     outputs. The hoisted digits (``rotation_digits``) live only until the
     iterator completes or is closed. Seeded keys have entries in ``seeds``
@@ -52,7 +51,7 @@ def iter_rotations(
         else source[0]
     )
     seeds = [None] * len(keys) if seeds is None else seeds
-    for key, step, seed in zip(keys, steps, seeds, strict=True):
+    for key, tables_of_key, seed in zip(keys, galois, seeds, strict=True):
         if key is None:
             yield (
                 ntt_ops.transform(
@@ -67,7 +66,7 @@ def iter_rotations(
                 c0,
                 digits,
                 key,
-                rotation_galois(attributes, (int(step),), source),
+                list(tables_of_key),
                 tables,
                 **{**options, "key_seeds": [] if seed is None else [seed]},
             )

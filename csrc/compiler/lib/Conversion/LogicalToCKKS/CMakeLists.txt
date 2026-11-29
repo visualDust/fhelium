@@ -1,0 +1,15 @@
+add_mlir_conversion_library(
+  FHEliumLogicalToCKKS
+  LogicalToCKKS.cpp
+  DEPENDS
+  FHEliumCKKSIncGen
+  FHEliumLogicalIncGen
+  FHEliumConversionPassIncGen
+  LINK_LIBS
+  PUBLIC
+  FHEliumLogicalDialect
+  FHEliumCKKSDialect
+  FHEliumCKKSUtils
+  MLIRFuncDialect
+  MLIRIR
+  MLIRPass)

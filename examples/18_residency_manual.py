@@ -90,9 +90,10 @@ def main() -> None:
     args = parser.parse_args()
 
     engine = make_engine(args)
-    if torch.get_default_device().type != "cuda":
+    device = torch.device(args.device)
+    if device.type != "cuda":
         parser.error("this residency example requires CUDA")
-    device_location = cuda_location(torch.get_default_device())
+    device_location = cuda_location(device)
 
     positions = torch.arange(engine.num_slots, device="cpu")
     message = 0.01 * torch.sin(positions.to(torch.float64) * 0.017)
@@ -109,7 +110,7 @@ def main() -> None:
         modulus_basis="Q",
     ).cpu()
     rotation_key = engine.create_rotation_key(1, engine.secret_key).cpu()
-    source = engine.encrypt_message(message)
+    source = engine.encrypt_message(message, device=device)
 
     weight_bytes = max(weight.nbytes, weight.storage_nbytes)
     key_bytes = max(rotation_key.nbytes, rotation_key.storage_nbytes)
@@ -206,7 +207,7 @@ def main() -> None:
             engine.ntt_domain_to_coefficient_domain(output)
         )
 
-    compute_stream = torch.cuda.Stream(device=torch.get_default_device())
+    compute_stream = torch.cuda.Stream(device=device)
     scope = residency.scope(plan)
     with scope:
         with (
@@ -233,7 +234,7 @@ def main() -> None:
         compute_stream.synchronize()
 
     expected = 0.5 * torch.roll(message, shifts=1)
-    actual = engine.decrypt_message(output, is_real=True).cpu()
+    actual = engine.decrypt_message(output.cpu(), is_real=True)
     error = error_stats(actual, expected)
     final_snapshot = residency.snapshot()
 
@@ -285,8 +286,8 @@ def main() -> None:
         f"{format_bytes(ciphertext_storage_bytes)}; "
         "managed source charge: "
         f"{format_bytes(ciphertext_charge)}; "
-        f"torch allocated: {format_bytes(torch.cuda.memory_allocated(torch.get_default_device()))}; "
-        f"torch reserved: {format_bytes(torch.cuda.memory_reserved(torch.get_default_device()))}; "
+        f"torch allocated: {format_bytes(torch.cuda.memory_allocated(device))}; "
+        f"torch reserved: {format_bytes(torch.cuda.memory_reserved(device))}; "
         f"plan transitions: {len(scope.report.transitions) if scope.report else 0}; "
         f"max error: {error['max_abs']:.3e}"
     )

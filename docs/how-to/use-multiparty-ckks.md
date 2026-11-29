@@ -477,7 +477,7 @@ The exported experimental protocols cover the synthetic-data workflows above. Th
 - [ ] Protocol-3/4 caller tensors and their lack of security parameters are recorded in the application security review.
 - [ ] No aggregate collective `SecretKey` is constructed.
 
-Continue with the [multiparty CKKS API](../api/fhelium/experimental/mpc.md), [keyset provisioning guide](provision-keyset.md), [value-state diagnosis guide](diagnose-value-state-mismatch.md), and [key lifecycle concepts](../concepts/ckks/key-lifecycle.md).
+Continue with the [multiparty CKKS API](../api/fhelium/experimental/mpc.md), [key management guide](provision-keyset.md), [value-state diagnosis guide](diagnose-value-state-mismatch.md), and [key lifecycle concepts](../concepts/ckks/key-lifecycle.md).
 
 ## Verify the outcome
 

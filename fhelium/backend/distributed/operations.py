@@ -1,21 +1,18 @@
 """Rank-local implementations of distributed IR operations as process-group collectives of the schedule.
 
-Rank and group size are read from the bound process group when the schedule runs. A ciphertext sum reduce-scatters the residue payloads with integer addition, reduces each rank's row block modulo its primes and all-gathers the blocks; every rank holds the same bits because the integer sum does not depend on the summation order. A reduction with a combine region, which the default pipeline produces for two-rank groups, gathers every rank's payload with ``all_gather`` and folds the gathered payloads in group rank order with the region's arithmetic, which the schedule contains as ordinary operations.
+Rank and group size are read from the bound process group when the schedule runs. A ciphertext sum reduce-scatters the residue payloads with integer addition, reduces each rank's row block modulo its primes and all-gathers the blocks; every rank holds the same bits because the integer sum does not depend on the summation order. A sum without a root over at most two ranks, and an int64 sum whose integer total could exceed the payload range, instead gather every rank's payload with ``all_gather`` and fold the gathered payloads in group rank order with modular addition.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import cast
 
 import torch
-from xdsl.ir import Operation
 
 from fhelium.backend.implementation import OperationInvocation
 from fhelium.backend.resources import BoundResource, ResourceRequirement
-from fhelium.config._derived import config_from_text
-from fhelium.ir.dialects import distributed
 
 from .resources import ProcessGroupExecutionResource
 from fhelium.backend.lowering import ExecBuilder
@@ -69,9 +66,9 @@ class TorchProcessGroupQueryImplementation(_OperandResourceImplementation):
 
     name: str = "torch-process-group-query"
     supports_in_place: bool = False
-    operation_types: tuple[type[Operation], ...] = (
-        distributed.RankOp,
-        distributed.GroupSizeOp,
+    operations: tuple[str, ...] = (
+        "fhelium_dist.rank",
+        "fhelium_dist.group_size",
     )
 
     def lower(
@@ -84,11 +81,7 @@ class TorchProcessGroupQueryImplementation(_OperandResourceImplementation):
     ) -> tuple[torch.Tensor, ...]:
         del inputs
         bound, group = _bound_group(resources)
-        kind = (
-            "rank"
-            if invocation.operation_type is distributed.RankOp
-            else "size"
-        )
+        kind = "rank" if invocation.operation == "fhelium_dist.rank" else "size"
         # The result is a host integer read from the group when the schedule
         # runs; the lowering returns it as a 0-dim int64 CPU Tensor, or uses
         # the current value when it drives structured control flow.
@@ -104,7 +97,7 @@ class TorchBroadcastImplementation(_OperandResourceImplementation):
 
     name: str = "torch-broadcast"
     supports_in_place: bool = False
-    operation_types: tuple[type[Operation], ...] = (distributed.BroadcastOp,)
+    operations: tuple[str, ...] = ("fhelium_dist.broadcast",)
 
     def lower(
         self,
@@ -124,39 +117,6 @@ class TorchBroadcastImplementation(_OperandResourceImplementation):
         )
         builder.collective("broadcast", bound, (local,), (output,), (root,))
         return (output,)
-
-
-@dataclass(frozen=True)
-class TorchGenericAllReduceImplementation(_OperandResourceImplementation):
-    """Fold all rank-local payloads with the operation's combine region."""
-
-    name: str = "torch-generic-all-reduce"
-    supports_in_place: bool = False
-    operation_types: tuple[type[Operation], ...] = (distributed.AllReduceOp,)
-
-    def lower(
-        self,
-        invocation: OperationInvocation,
-        inputs: tuple[torch.Tensor, ...],
-        resources: tuple[BoundResource, ...],
-        builder: ExecBuilder,
-        /,
-    ) -> tuple[torch.Tensor, ...]:
-        del invocation
-        if len(builder.regions) != 1:
-            raise ValueError("Generic all-reduce requires one combine region")
-        region = builder.regions[0]
-
-        def combine(lhs: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
-            outputs = builder.inline(region, (lhs, rhs))
-            if len(outputs) != 1:
-                raise ValueError(
-                    "Generic all-reduce combine region returned "
-                    f"{len(outputs)} values"
-                )
-            return cast(torch.Tensor, outputs[0])
-
-        return (_fold(builder, inputs[0], resources, combine),)
 
 
 def _modular_reduction(
@@ -220,12 +180,13 @@ def _modular_reduction(
         (owned, coefficients), dtype=dtype, device=local.device
     )
     builder.collective("reduce_scatter", bound, (source,), (chunk,))
-    rank = torch.ops.aten.full.default(
-        [1],
-        builder.group_query("rank", bound, group.rank),
-        dtype=torch.int64,
-        device=local.device,
-    )
+    with builder.host_arguments():
+        rank = torch.ops.aten.full.default(
+            [1],
+            builder.group_query("rank", bound, group.rank),
+            dtype=torch.int64,
+            device=local.device,
+        )
     modulus = torch.index_select(row_moduli.view(size, owned), 0, rank).view(
         owned, 1
     )
@@ -258,16 +219,14 @@ def _modular_add(
 
 @dataclass(frozen=True)
 class TorchCiphertextAllReduceImplementation(_OperandResourceImplementation):
-    """Sum ciphertext payloads modulo their primes by reduce-scatter and all-gather.
+    """Sum ciphertext payloads modulo their primes.
 
-    Each rank receives the integer sum of its row block of every rank's payload, reduces it modulo the rows' primes and all-gathers the reduced blocks; with ``root``, the blocks are gathered on that group rank only. The operation's ``ckks_config`` and its operand's prime ids give the row moduli.
+    Over more than two ranks, or with ``root``, each rank receives the integer sum of its row block of every rank's payload, reduces it modulo the rows' primes and all-gathers the reduced blocks; with ``root``, the blocks are gathered on that group rank only. Over two ranks without ``root``, the ranks all-gather their payloads and add them modulo the primes, which moves the same bytes with one collective. The ``moduli`` attribute holds the prime of each payload row.
     """
 
     name: str = "torch-ciphertext-all-reduce"
     supports_in_place: bool = False
-    operation_types: tuple[type[Operation], ...] = (
-        distributed.AllReduceAddCiphertextOp,
-    )
+    operations: tuple[str, ...] = ("fhelium_dist.all_reduce_add_ciphertext",)
 
     def lower(
         self,
@@ -277,17 +236,25 @@ class TorchCiphertextAllReduceImplementation(_OperandResourceImplementation):
         builder: ExecBuilder,
         /,
     ) -> tuple[torch.Tensor, ...]:
-        config = config_from_text(
-            cast(str, invocation.attributes["ckks_config"])
-        )
-        prime_ids = cast(tuple[int, ...], invocation.operand_prime_ids[0])
+        moduli = tuple(cast(Sequence[int], invocation.attributes["moduli"]))
         root = invocation.attributes.get("root")
+        if root is None and _bound_group(resources)[1].size <= 2:
+            return (
+                _fold(
+                    builder,
+                    inputs[0],
+                    resources,
+                    lambda lhs, rhs: _modular_add(
+                        lhs.to(torch.int64), rhs.to(torch.int64), moduli
+                    ).to(lhs.dtype),
+                ),
+            )
         return (
             _modular_reduction(
                 builder,
                 inputs[0],
                 resources,
-                tuple(config.moduli[prime] for prime in prime_ids),
+                moduli,
                 None if root is None else int(cast(int, root)),
             ),
         )
@@ -296,7 +263,6 @@ class TorchCiphertextAllReduceImplementation(_OperandResourceImplementation):
 def distributed_operation_contributions() -> tuple[
     TorchProcessGroupQueryImplementation
     | TorchBroadcastImplementation
-    | TorchGenericAllReduceImplementation
     | TorchCiphertextAllReduceImplementation,
     ...,
 ]:
@@ -304,7 +270,6 @@ def distributed_operation_contributions() -> tuple[
     return (
         TorchProcessGroupQueryImplementation(),
         TorchBroadcastImplementation(),
-        TorchGenericAllReduceImplementation(),
         TorchCiphertextAllReduceImplementation(),
     )
 
@@ -312,7 +277,6 @@ def distributed_operation_contributions() -> tuple[
 __all__ = [
     "TorchBroadcastImplementation",
     "TorchCiphertextAllReduceImplementation",
-    "TorchGenericAllReduceImplementation",
     "TorchProcessGroupQueryImplementation",
     "TensorCombine",
     "distributed_operation_contributions",

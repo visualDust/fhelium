@@ -37,14 +37,13 @@ def main() -> None:
         parser.error("Double-buffered asynchronous transfer requires CUDA")
     if args.num_requests < 3:
         parser.error("Use at least three requests")
-    torch.set_default_device(device)
     engine = Engine(_WORKLOAD_PRESET, allow_automatic_key_generation=False)
     if not 1 <= args.message_size <= engine.num_slots:
         parser.error(f"message-size must be between 1 and {engine.num_slots}")
-    secret_key = engine.create_secret_key()
+    secret_key = engine.create_secret_key(device=device)
     public_key = engine.create_public_key(secret_key)
     message = torch.linspace(
-        -0.01, 0.01, args.message_size, dtype=torch.float64
+        -0.01, 0.01, args.message_size, dtype=torch.float64, device=device
     )
     source = engine.encrypt_message(message, public_key, depth=_WORKLOAD_DEPTH)
     source_ntt = engine.coefficient_domain_to_ntt_domain(source)

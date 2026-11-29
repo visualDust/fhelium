@@ -11,29 +11,36 @@
 //              producing Triton version.
 //   config     the CKKS configuration text; signatures: the exported call
 //              signatures and the entry each one runs.
-//   materials  {keys, tables, weights}: records {symbol, binding, shape,
-//              dtype, ...}. `binding` is `caller` (bound with `bind`),
+//   devices    {execution, other}: the device the entries' Ciphertext
+//              payloads lay on when they were written ("cpu" or "cuda:<k>")
+//              and the further CUDA devices that entries, constants and
+//              materials use, such as a device a function moves a Tensor to.
+//   materials  {keys, rounding, tables, weights}: records {symbol, binding,
+//              shape, dtype, ...}. `binding` is `caller` (bound with `bind`),
 //              `embedded` (stored as container tensor `tensor`, or with
 //              `view: {sizes, strides, offset}` in elements as that view of
-//              it; records naming one tensor share its storage), `built`
-//              (output `output` of entry `entry`, normally `tables`) or
-//              `prepare` (an output of a prepare entry). `device` ("cpu" or
-//              "cuda", default "cuda") selects the host or the artifact's
-//              device.
-//   prepare    {name: {entry, inputs, outputs, per_call}}: entries whose
-//              inputs are material symbols and whose outputs are the material
-//              symbols they produce, such as encoded plaintexts of raw
-//              weights. With `per_call`, inputs also name call arguments
-//              ({argument: position}); the caller runs such an entry with
-//              `refresh` when those arguments change.
+//              it; records naming one tensor share its storage) or `built`
+//              (output `output` of entry `entry`, normally `tables`). `device`
+//              ("cpu" or "cuda:<k>") is the device the material lies on, placed
+//              as the device mapping places it. Rounding records have kind
+//              `rounding_state`: the random stream state that plaintext
+//              encoding and real-scalar arithmetic advance. A weight with
+//              binding `prepare` is output `output` of the per-call preparation
+//              entry `entry`.
+//   prepare    {name: {entry, inputs, outputs}}: per-call preparation entries,
+//              which compute materials from Tensors the caller supplies with
+//              each call, such as plaintexts encoded from call arguments.
+//              `inputs` lists the entry inputs in order: {argument: k} is the
+//              k-th caller Tensor, a string names a bound material. `outputs`
+//              names the materials the entry produces, in output order.
 //   entries    {name: entry}: Runner schedules (see fhelium/runner.h).
 //   kernels    [{name, num_warps, warp_size, num_ctas, shared,
 //              parameter_types, scratch: [global size, global alignment,
 //              profile size, profile alignment], triton_version, images:
 //              {<arch>: tensor, ptx: tensor}}], with images as uint8 tensors.
 //   constants  [{tensor, sizes, strides, offset, device}]: link-time constant
-//              Tensors, each a strided view of one stored tensor, on the host
-//              for device "cpu" and otherwise on the artifact's device.
+//              Tensors, each a strided view of one stored tensor, on their
+//              placed `device` ("cpu" or "cuda:<k>").
 //
 // An entry holds `strings` (a string table), `buffers` and `code` (names of
 // int64 tensors), `int_registers`, `float_registers`, `inputs` ([kind, id]
@@ -62,9 +69,10 @@
 //      "channels_last", "channels_last_3d")
 //   11 layout: string ("strided", "sparse_coo", "_mkldnn")
 //
-// An artifact is device-agnostic within one device type: CUDA devices of
-// buffers, operator arguments, launches and segments refer to the device it
-// is loaded on.
+// Loading places the artifact's CUDA devices by a device mapping: the CUDA
+// devices of buffers, device arguments, launches, segments, streams,
+// constants and materials that the mapping lists refer to the CUDA devices it
+// maps them to, and the others keep their index. The CPU stays the CPU.
 
 #include <ATen/core/Tensor.h>
 #include <c10/core/Device.h>
@@ -74,6 +82,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "fhelium/runner.h"
@@ -82,28 +91,50 @@
 
 namespace fhelium {
 
+// Pairs of an artifact CUDA device and the CUDA device it is placed on.
+using DeviceMap = std::vector<std::pair<c10::Device, c10::Device>>;
+
 // A recorded call signature: the entry that executes it and the value type
 // and metadata of each result, in entry output order, without tensors.
+// `prepare` names the per-call preparation entry the caller runs with
+// `refresh` before the entry, with `prepare_arguments` Tensors, or is empty.
 struct ArtifactSignature {
   std::string name;
   std::string entry;
   std::vector<io::Value> results;
+  std::string prepare;
+  int64_t prepare_arguments = 0;
 };
 
 class FHELIUM_TORCH_API Artifact : public torch::CustomClassHolder {
  public:
-  // Reads the artifact at `path` for execution on `device`. The identity of
-  // the library that wrote it must match the loaded library's. Constants and
-  // embedded materials are placed on `device`, and each kernel selects the
-  // image of the device's architecture, or its PTX.
+  // Reads the artifact at `path` and places its execution device (manifest
+  // field `devices`) on CUDA device `device` ("cuda" is "cuda:0"); its other
+  // CUDA devices keep their index. An artifact that executes on the CPU stays
+  // there. The identity of the library that wrote it must match the loaded
+  // library's. Constants and embedded materials are placed on their placed
+  // devices, and each kernel selects the image of the placed execution
+  // device's architecture, or its PTX. Raises a ValueError when a placed
+  // device does not exist in the process, naming the artifact device that
+  // needs a mapping.
   Artifact(const std::string& path, c10::Device device);
+  // As above, placing each artifact CUDA device that `devices` lists on the
+  // CUDA device it maps to, as torch.load(map_location=...) maps devices;
+  // unlisted devices, including the execution device, keep their index.
+  Artifact(const std::string& path, const DeviceMap& devices);
   ~Artifact() override;
 
   std::string manifest() const;
+  // Each device the artifact uses with the device it is placed on, the
+  // execution device first.
+  DeviceMap devices() const;
   std::vector<std::string> entries() const;
   std::vector<ArtifactSignature> signatures() const;
   // Binds material `symbol`; `value` must match the declared shape and dtype
-  // and lie on the record's device (see `device` above).
+  // and lie on the record's device (see `device` above). Runners already built
+  // from the artifact bind `value` as well, keeping their captured graphs when
+  // it has the previous Tensor's address and layout. The caller orders the
+  // call against running entries, such as on their stream.
   void bind(const std::string& symbol, const at::Tensor& value);
   // Binds key value `key` (see `io::load_value`) to every caller material
   // whose record names the value type as its role and whose layout fields
@@ -112,12 +143,11 @@ class FHELIUM_TORCH_API Artifact : public torch::CustomClassHolder {
   // symbols, none for a key the artifact does not use.
   std::vector<std::string> bind_key(const io::Value& key);
   at::Tensor material(const std::string& symbol) const;
-  // Binds each rounding-state material (records of kind `rounding_state`,
-  // the random stream of stochastic plaintext rounding) to a new stream per
-  // device: derived from `seed` and the device as fhelium.Engine(rng_seed=
-  // seed) derives it, or seeded from the operating system's random source
-  // without `seed`. `prepare` seeds unbound rounding states from the
-  // operating system.
+  // Binds each rounding-state material (records of kind `rounding_state`) to
+  // a new stream per device: derived from `seed` and the device as
+  // fhelium.Engine(rng_seed=seed) derives it, or seeded from the operating
+  // system's random source without `seed`. `prepare` seeds unbound rounding
+  // states from the operating system.
   void seed_rounding(std::optional<int64_t> seed);
   // Binds process group `symbol` of the entries to the c10d group registered
   // as `name`, or to `group`, for the Runners built afterwards.
@@ -127,15 +157,20 @@ class FHELIUM_TORCH_API Artifact : public torch::CustomClassHolder {
   // Releases the groups of every Runner the artifact built (see
   // Runner::release_groups) and forgets the group bindings.
   void release_groups();
-  // Caller materials not yet bound, and built and prepared materials before
-  // `prepare`.
+  // Caller materials not yet bound, and built materials and rounding states
+  // before `prepare`.
   std::vector<std::string> unbound() const;
-  // Runs the entries of built materials and every prepare entry without
-  // `per_call` once and binds their outputs. Later calls return immediately.
+  // Seeds unbound rounding states, runs the entries of built materials once
+  // and binds their outputs. Later calls return immediately.
   void prepare();
-  // Runs prepare entry `name` with `inputs` in place of its input materials
-  // and writes its outputs into the bound materials.
-  void refresh(const std::string& name, const std::vector<at::Tensor>& inputs);
+  // Runs per-call preparation entry `name` (see `prepare` above) with the
+  // caller Tensors `arguments` and writes its outputs into their materials:
+  // the first run binds them, later runs copy into the bound Tensors, so
+  // Runners and their captured graphs keep reading the same addresses. The
+  // entry advances the rounding state it reads. Call it after `prepare` and
+  // before running an entry whenever the argument Tensors change.
+  void refresh(const std::string& name,
+               const std::vector<at::Tensor>& arguments);
   // A finalized Runner of `entry` with its materials and constants bound.
   // `graphs` is the segment mode (off, on or auto); `arena` holds its arena
   // buffers instead of a Runner-owned region. Called entries run on Runners
@@ -147,6 +182,10 @@ class FHELIUM_TORCH_API Artifact : public torch::CustomClassHolder {
       bool profile_segments);
 
  private:
+  Artifact(const std::string& path,
+           std::optional<c10::Device> device,
+           const DeviceMap& devices);
+
   struct State;
   std::unique_ptr<State> state_;
 };

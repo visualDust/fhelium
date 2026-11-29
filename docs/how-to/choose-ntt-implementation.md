@@ -105,10 +105,8 @@ The command prints a constructor expression. Pass the backend name to the Engine
 
 ```python
 import fhelium as fh
-import torch
 from fhelium.eager import Engine
 
-torch.set_default_device("cuda:0")
 engine = Engine(
     fh.Preset.slots32768_scale40_depth34,
     ntt_backend="radix2_compact",

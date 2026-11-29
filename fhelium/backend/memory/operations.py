@@ -8,7 +8,6 @@ import torch
 
 from fhelium.backend.implementation import OperationInvocation
 from fhelium.backend.resources import BoundResource, ResourceRequirement
-from fhelium.ir.dialects import memory
 
 from .resources import DEVICE_RESOURCE_KIND
 from fhelium.backend.lowering import ExecBuilder
@@ -19,7 +18,7 @@ class TorchMemoryTransferImplementation:
     """Move one Tensor payload to a caller-bound device and memory space."""
 
     name: str = "torch-memory-transfer"
-    operation_types: tuple[type[memory.TransferOp], ...] = (memory.TransferOp,)
+    operations: tuple[str, ...] = ("fhelium_memory.transfer",)
     supports_in_place: bool = False
 
     def resource_requirements(

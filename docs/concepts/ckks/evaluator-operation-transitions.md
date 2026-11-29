@@ -282,17 +282,7 @@ sequenceDiagram
 
 ## Transition placement in Compile
 
-Compile placement passes inspect multiplication results, their SSA uses, value state, and existing transition operations. A caller selects one placement policy for each transition:
-
-- `InsertRelinearizationPass` and `InsertRescalePass` materialize the transition at the nearest safe SSA frontier;
-- `LateRelinearizationPass` coalesces compatible three-component add/sub trees and places one relinearization at each region exit;
-- `LateRescalePass` coalesces compatible nearest-rounding rescales across add/sub trees and places one rescale at each exit.
-
-Relinearization and rescale placement are independent choices. Each pass recognizes an already placed transition of the other kind as a state-preserving edge where that ordering is valid, so immediate and late policies compose in either order. A caller-inserted matching `RelinearizeOp` or `RescaleOp` satisfies the corresponding multiplication path and is retained once.
-
-The late policies support flat single-block SSA graphs. They cross compatible addition, subtraction, and negation. A fan-out is a placement frontier, so one shared transition is inserted before the split. Cross-dialect encrypted-value bridge casts carry the same ciphertext between semantic, logical, and CKKS types and may be traversed. A same-dialect CKKS cast with a different represented state is opaque: placement retains its input and target type and inserts a required transition after the cast. Rotation, conjugation, key switching, modulus switching, another ciphertext multiplication, and unknown operations are barriers. Moving a rescale across a rotation is a different approximate schedule that changes the active-Q key-switch work, rounding, and noise, so the passes do not select it.
-
-A caller that chooses transition placement runs those passes before `AssignCkksDepthsPass` and `AssignCkksScalesPass`. The depth pass reads the represented rescale and modulus-switch nodes. The scale pass propagates per-value actual scales and never inserts arithmetic or reinterpretation operations, so a Program may retain an unrescaled scale or a three-component result when its consumer supports that state.
+A captured function contains the relinearizations, rescales, and modulus switches its source applies, at the positions the source applies them, so a compiled function performs the same transitions as Eager execution of the source. For slot arithmetic written in the `fhelium_logical` dialect, `fhelium-lower-logical-to-ckks` places relinearization and rescale immediately after each encrypted product, and `fhelium-assign-ckks-depths` inserts a modulus switch on the lower-depth operand of an addition or subtraction whose operand depths differ. The scale assignment pass propagates per-value actual scales and inserts no arithmetic or reinterpretation operations.
 
 ## Functional and in-place forms
 

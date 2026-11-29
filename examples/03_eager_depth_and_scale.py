@@ -31,7 +31,9 @@ import fhelium as fh
 from fhelium.eager import Engine
 
 
-def chain_rows(engine: Engine, depths: list[int]) -> list[list[object]]:
+def chain_rows(
+    engine: Engine, depths: list[int], device: torch.device
+) -> list[list[object]]:
     """Return one display row per depth of the engine's modulus chain."""
 
     config = engine.config
@@ -42,7 +44,9 @@ def chain_rows(engine: Engine, depths: list[int]) -> list[list[object]]:
             ratio = f"{math.log2(config.rescale_divisor(depth)):.2f}"
         else:
             dropped, introduced, ratio = (), (), "-"
-        ciphertext = engine.encrypt_message([1, 2, 3, 4], depth=depth)
+        ciphertext = engine.encrypt_message(
+            [1, 2, 3, 4], depth=depth, device=device
+        )
         rows.append(
             [
                 depth,
@@ -143,6 +147,7 @@ def main() -> None:
     args = parser.parse_args()
 
     engine = make_engine(args)
+    device = torch.device(args.device)
     config = engine.config
 
     # Part 1: the modulus chain. Each depth selects a set of Q primes; a
@@ -178,14 +183,20 @@ def main() -> None:
             "log2 rho_d",
             "CT size",
         ],
-        chain_rows(engine, depths),
+        chain_rows(engine, depths, device),
     )
 
     # Part 2: per-value scales.
     slots = engine.num_slots
-    message = 0.01 * torch.sin(torch.arange(slots, dtype=torch.float64) * 0.013)
-    first_message = torch.linspace(0.8, 1.2, slots, dtype=torch.float64)
-    second_message = torch.linspace(1.1, 0.9, slots, dtype=torch.float64)
+    message = 0.01 * torch.sin(
+        torch.arange(slots, dtype=torch.float64, device=device) * 0.013
+    )
+    first_message = torch.linspace(
+        0.8, 1.2, slots, dtype=torch.float64, device=device
+    )
+    second_message = torch.linspace(
+        1.1, 0.9, slots, dtype=torch.float64, device=device
+    )
     expected_product = message * first_message * second_message
 
     source = engine.encrypt_message(message)
@@ -238,7 +249,7 @@ def main() -> None:
         approximate, target_scale, max_relative_change=args.reinterpret_bound
     )
     reinterpreted_sum = engine.add(reinterpreted, depth_aligned_source)
-    sync_if_cuda(torch.get_default_device())
+    sync_if_cuda(device)
 
     print(
         f"\ndepth-{source.depth} rescale ratio log2: {math.log2(rescale_ratio):.6f}"

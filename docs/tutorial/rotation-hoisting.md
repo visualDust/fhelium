@@ -15,7 +15,7 @@ The method name identifies both cardinality and how the operation selects key ma
 | `rotate_many_by_steps` | Ordered signed steps | Engine inventory | Ordered ciphertexts |
 | `rotate_many_with_keys` | Ordered self-described keys | Caller | Ordered ciphertexts |
 
-The step-based methods may use installed keys, generate direct keys when allowed, or compose an available engine-owned key path. The key-based methods use exactly the supplied direct key objects and do not install them.
+The step-based methods select keys from `engine.keys`, generate direct keys when allowed, or compose a path from the keys the set holds. The key-based methods use the supplied key objects and leave `engine.keys` unchanged.
 
 Both sequence methods accept `use_hoisting`. `True` forms one scheduled group from the direct keys in the supplied sequence. `False` executes those direct rotations independently. Eager execution preserves the caller's offsets and order; it does not search surrounding operations or regroup them.
 
@@ -73,23 +73,19 @@ Both request the same set of rotated ciphertexts. The sequence-form API gives th
 
 ## Compile-time scheduling
 
-Compile IR represents independent rotations as `fhelium_ckks.rotate` operations. `RotationHoistingPass` identifies rotations that read the same ciphertext and preparation tables, then emits `fhelium_ckks.hoisted_rotate_many` groups. The pattern is a shared preparation in the data-dependency graph, rather than adjacent instructions:
+Captured functions represent independent rotations as `fhelium_ckks.rotate` operations. Before lowering, `fc.compile` runs `fhelium-hoist-rotations`, which groups the nonzero rotations of one coefficient-domain, standard-residue ciphertext whose keys share one prime and digit layout and whose key-switch options agree into `fhelium_ckks.rotate_many` operations with `use_hoisting`. Result $i$ of such an operation equals the rotation by its step $i$ with key $i$, and the rotations of a group share one key-switch decomposition of the source:
 
 $$
-y_i = F(c_0, P(c_1;\theta), k_i;\phi_i)
+y_i = F(c_0, P(c_1), k_i;\phi_i)
 \quad\longrightarrow\quad
-h=P(c_1;\theta),\qquad y_i=F(c_0,h,k_i;\phi_i).
+h=P(c_1),\qquad y_i=F(c_0,h,k_i;\phi_i).
 $$
 
-Here $P$ prepares the key-switch digits, $\theta$ identifies its numerical parameters and tables, and $F$ completes each rotation using its key $k_i$ and rotation/output attributes $\phi_i$. Pure consumers and rotations of other inputs may appear between members of a group. The existing multi-result operation requires a common output domain and compatible execution attributes.
+Here $P$ decomposes and extends the source component into the key-switch digits, and $F$ completes each rotation using its key $k_i$ and rotation attributes $\phi_i$. A group is placed before the first use of any of its results, and the operand-free definitions of its keys move ahead of it, so other operations may appear between the original rotations.
 
-The pass chooses a position after all computed operands are available and before any grouped result is consumed. It can move operand-free material references within the same pure interval, but does not move their producer computations. When no common position exists, rotations remain in separate groups. Effects, unknown operations, control flow, and caller-assigned implementations delimit intervals. Known nested regions are visited separately; preparation is not moved across branches or loop iterations.
-
-The shared operands are live Tensor dataflow. A possible write ends an interval, so grouping does not assume that repeated reads of one Tensor observe unchanged contents across mutations. The pass does not compare Tensor contents or generate key material. `max_group_size` bounds the number of outputs produced together. Grouping may extend output lifetimes.
+The group size follows the pass options. With `max-group-size=0`, the default, the pass selects the size at which doubling it saves less than 5% of the per-rotation ring-row traffic: with $L$ active Q rows, $D$ active digits, and $K$ key rows, the shared part moves $F = L + 5DK$ rows and each rotation $r = 3DK + 4K + 6L$. With `memory-limit`, the size is the largest at which the live ciphertext bytes of the function, with every group placed and its ModUp and accumulator workspace, stay within the limit. `fc.compile` sets `memory-limit` to 90% of the free and reserved CUDA memory of the execution device. Grouping extends the lifetimes of the group's results until their uses.
 
 Shared preparation can change key-switch rounding and encryption noise relative to independent rotations. The decoded rotation and value state are preserved; ciphertext residues need not be identical across those schedules. Numerical comparisons between schedules therefore use the decoded-error criterion, while comparisons of the same schedule can additionally check residues modulo Q.
-
-The backend consumes the selected groups without adding offsets, splitting them, or falling back to independent rotation. A caller-selected scheduling pass can instead emit the same operation using a workload-specific memory policy.
 
 ## 3. What can be shared
 
@@ -112,7 +108,7 @@ flowchart LR
     end
 ```
 
-The result still contains one ciphertext per requested step. Hoisting reduces repeated preparation; it does not remove the per-key automorphism/key-switch work or output memory. The currently selected group therefore remains visible in the Program rather than existing only inside a native implementation.
+The result still contains one ciphertext per requested step. Hoisting reduces repeated preparation; it does not remove the per-key automorphism/key-switch work or output memory. The selected groups therefore remain visible as `rotate_many` operations of the compiled function.
 
 ## 4. Benchmark without launch-order bias
 

@@ -126,11 +126,12 @@ def prepare(
     transform: LinearTransform | Sequence[LinearTransform],
     plan: Any = None,
     *,
-    keys,
+    keys=None,
     output_scale: float | None = None,
 ) -> PreparedLinearTransform:
     """Encode diagonals and select rotation keys for inputs with the state of ``like``.
 
+    Keys are selected from ``keys``, by default ``engine.keys``.
     The preparation evaluates the stages once on ``like`` (any ciphertext with
     the intended depth, scale, batch shape and device); the encoding RNG
     advances once per diagonal. The result does not retain ``like``.
@@ -139,7 +140,15 @@ def prepare(
     stages = _stages(transform)
     selected = globals()["plan"](stages) if plan is None else plan
     prepared = PreparedLinearTransform(stages, selected, output_scale)
-    _run(engine, like, stages, selected, keys, output_scale, prepared)
+    _run(
+        engine,
+        like,
+        stages,
+        selected,
+        engine.keys if keys is None else keys,
+        output_scale,
+        prepared,
+    )
     return prepared
 
 
@@ -160,8 +169,8 @@ def apply(
     depth $d\to d+1$ with actual scale $s_{d+1}$: the configured
     $\Delta_{d+1}$, or ``output_scale`` for the last stage. The coefficient-
     domain input keeps two components and its batch axes. Without
-    ``prepared``, diagonals are encoded and keys selected from ``keys`` for
-    this call; with ``prepared``, its stages, plan, output scale and materials
+    ``prepared``, diagonals are encoded and keys selected from ``keys``
+    (default ``engine.keys``) for this call; with ``prepared``, its stages, plan, output scale and materials
     are used and ``keys`` is not consulted.
     """
 
@@ -178,7 +187,15 @@ def apply(
     stages = _stages(transform)
     selected = globals()["plan"](stages) if plan is None else plan
     scratch = PreparedLinearTransform(stages, selected, output_scale)
-    return _run(engine, ciphertext, stages, selected, keys, output_scale, scratch)
+    return _run(
+        engine,
+        ciphertext,
+        stages,
+        selected,
+        engine.keys if keys is None else keys,
+        output_scale,
+        scratch,
+    )
 
 
 __all__ = [

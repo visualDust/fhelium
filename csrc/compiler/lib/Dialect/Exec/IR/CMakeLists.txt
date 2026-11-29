@@ -1,0 +1,9 @@
+add_mlir_dialect_library(
+  FHEliumExecDialect
+  ExecDialect.cpp
+  DEPENDS
+  FHEliumExecIncGen
+  LINK_LIBS
+  PUBLIC
+  MLIRIR
+  MLIRCallInterfaces)

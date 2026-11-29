@@ -4,7 +4,7 @@ Choose a partition from the mathematical relationship among rank-local values, t
 
 ## Prerequisites
 
-Have a single-rank calculation with known packing, key inventory, depth/scale schedule, and a clear-message reference. The rank-local calculation may use Eager, a linked Program, or a prepared callable; partition its mathematical work before selecting rank-local execution optimizations.
+Have a single-rank calculation with known packing, key inventory, depth/scale schedule, and a clear-message reference. The rank-local calculation may use Eager or a compiled callable; partition its mathematical work before selecting rank-local execution optimizations.
 
 ## 1. Start from a correct single-rank evaluator
 

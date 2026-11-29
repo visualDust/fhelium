@@ -102,6 +102,13 @@ def _select_rotation_paths(
         return {}
     forced = set(_offsets(direct_steps, engine.config.N))
     geometry = _geometry(engine, None if kind == "unknown" else depth, device)
+    if inventory is engine.keys and engine.allow_automatic_key_generation:
+        # The Engine's own set adds direct keys as Eager rotations would.
+        for step in requested:
+            if inventory.rotation(step, **geometry) is None:
+                engine._evaluation_key(
+                    RotationKey, step, geometry["q_prime_ids"], device
+                )
     cache: dict[tuple[object, int], RotationKey | None] = {}
 
     def primitive(step, layout=None):
@@ -478,8 +485,7 @@ def _rotation_additions(
             (
                 i
                 for i, (layout, _, _) in enumerate(choices)
-                if layout
-                == _layout(engine, 0 if depth is None else depth)
+                if layout == _layout(engine, 0 if depth is None else depth)
             ),
             0,
         )

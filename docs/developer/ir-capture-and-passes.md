@@ -1,148 +1,61 @@
-# IR, capture, and passes
+# Dialects, capture, and passes
 
-`fhelium.ir.Program` owns an xDSL module representing computation through typed SSA values, operations, blocks, and regions. Programs can be constructed, parsed, captured from Python, cloned, transformed, and exported. This article describes the represented computation, the capture frontends that produce it, and the `Compilation` and `Pipeline` state that passes transform.
+FHElium's compiler is an MLIR project in `csrc/compiler`: TableGen definitions of its dialects and passes, their C++ implementations, a C API, and Python extensions that the build installs as the package `fhelium._mlir`, which also contains the upstream MLIR Python bindings. `fhelium.compile.mlir` captures Eager functions as `fhelium_ckks` functions in this IR and runs pipelines of native and Python passes on them. This article describes the dialect definitions, the capture mechanism, the reference interpreter, and the pass protocol; [Lowering, linking, and the Runner](linking-and-runner.md) continues from the pipelined function.
 
-## What does a Program establish?
+## Source layout
 
-`ir/_program.py` provides the module interface, parsing and text formatting, structural verification, and function inspection. A Program may mix FHElium dialects with supported upstream xDSL operations. `ir/dialects/` owns FHElium's operation classes and state-bearing types.
-
-| Representation | Question answered |
+| Path | Content |
 | --- | --- |
-| Semantic input roles | Which values are encrypted, plaintext, messages, or static? |
-| Logical arithmetic | Which encrypted/public arithmetic is requested? |
-| CKKS operations | Which polynomial, key, scale, and modulus transitions are requested? |
-| RNS and NTT operations | Which residue arithmetic, basis conversion, and transforms are represented? |
-| Core, memory, distributed, and structured operations | Which external values, movement, effects, and control flow participate? |
-| Fusion regions | Which represented operations will execute jointly through a selected implementation? |
+| `csrc/compiler/include/fhelium-compiler/` | TableGen definitions and C++ headers. `Dialect/<Name>/IR/` defines each dialect, `fhelium_ckks` (`CKKS`), `fhelium_logical` (`Logical`), `fhelium_rns` (`RNS`), `fhelium_ntt` (`NTT`), `fhelium_dist` (`Dist`), `fhelium_memory` (`Memory`), and `exec` (`Exec`), with its operations in `<Name>Ops.td`; `Dialect/<Name>/Transforms/Passes.td` defines the passes over that dialect, `Conversion/Passes.td` the lowerings between dialects, `Analysis/` the key-requirement and link-plan analyses, and `Schedule/` the exec schedules |
+| `csrc/compiler/include/fhelium-compiler-c/` | C API: dialect registration and CKKS type constructors (`Dialect/`), pass registration (`Passes.h`), and analyses (`Analysis.h`) |
+| `csrc/compiler/lib/` | Implementations in the same layout: dialects with type inference, verifiers, and folders (`Dialect/<Name>/IR/`), one file per pass (`Dialect/<Name>/Transforms/`), rewriting helpers of the passes that create CKKS operations (`Dialect/CKKS/Utils/`), lowerings (`Conversion/LogicalToCKKS/`, `Conversion/CKKSToRNS/`), analyses (`Analysis/`), schedule translation and planning (`Schedule/`), and the C API (`CAPI/`) |
+| `csrc/compiler/python/` | Python extensions: CKKS types, compiler passes, the Backend link plan, and schedules |
+| `fhelium/compile/mlir/` | Capture, interpreter, pipelines, preparation, linking, and the compile cache |
+| `fhelium/ir/` | The operation catalog (`_operations.py`) and the CKKS state equations (`ckks_state.py`) shared with Eager and the Backend |
 
-These abstraction levels can coexist. A caller can retain a whole CKKS key switch beside separately represented RNS arithmetic. Structural validity does not require every operation to have a Backend implementation.
+The compiler is configured against an MLIR installation with the CMake option [`FHELIUM_MLIR_DIR` or `MLIR_DIR`](../api/environment-variables.md#build). Operation builders generated from the TableGen definitions are available in Python as the modules `fhelium._mlir.dialects.fhelium_ckks`, `fhelium_logical`, `fhelium_rns`, `fhelium_ntt`, `fhelium_dist`, `fhelium_memory`, and `exec`.
 
-## Which state can remain unknown?
+## Types and type inference
 
-State dictionaries describe known mathematical facts such as depth, scale, components, prime identities, basis, domain, and residue form, together with physical facts relevant to preparation. Open types preserve missing configuration, state, and device facts for later assignment.
+`fhelium_ckks` types carry value state. `!fhelium_ckks.ciphertext<depth, scale, domain, residues, components>` records the consumed-depth index, the actual scale as a binary64 value, the polynomial domain, the residue representation, the component count, and, when they differ from the defaults, the modulus basis and the batch shape; plaintext and compressed-plaintext types record the corresponding state, and `!fhelium_ckks.key<role, prime_ids, digit_offsets, digit_ids>` records a key's role, stored rows, and digit partition. Each type also carries the modulus chain `#fhelium_ckks.chain`, which the function attribute `fhelium_ckks.chain` holds as well: the Q and P primes, whose positions are the prime ids, the Q basis of each depth, the default scale and the binary64 rescale ratio \(\rho_d\) of each depth, the ring dimension, and the Galois generator.
 
-A transformation derives only the facts supported by its operands and operation semantics. A pass may report that an operation awaits configuration, layout, or another assignment. An execution consumer eventually requires enough information for its Tensor ABI or public value adapter. The time at which a fact becomes required depends on that consumer: successful parsing, transformation, linking, and execution are different checks.
+Most `fhelium_ckks` operations derive from `CKKS_InferOp` and infer their result types natively from their operand types and the chain, with the same equations as `fhelium/ir/ckks_state.py` and Eager: a product multiplies actual scales, a rescale from depth \(d\) divides by the chain's ratio \(\rho_d\), and a depth transition drops the primes of one depth group. A builder therefore takes operands and attributes only; `ck.MultiplyIntegerScalarOp(value, scalar=2)` creates a result with the operand's state.
 
-`ir/_state.py` defines state representation, `ir/_analysis.py` supplies Program analyses, and `ir/ckks_state.py` supplies the CKKS metadata equations. A transparent IR cast can refine a type without changing Tensor bytes; NTT, Montgomery conversion, and rescale must remain numerical operations when they change those bytes.
+`fhelium.ir._operations.OPERATIONS` catalogs every operation that Eager dispatches or the Backend registry resolves by its MLIR name, with its effect and, for RNS and NTT operations, the residue structure that fusion and code generation read. The MLIR name is the operation identity across capture, the registry, Eager dispatch, and generated kernels.
 
-## How are semantics and effects recorded?
+## Capture
 
-Dialect modules declare operation classes and their `OPERATION_SPECS`. `ir/_operation_catalog.py` defines `OperationSpec` and the catalog interface; `ir/_operation_specs.py` assembles the dialect-owned descriptions. Specifications state operand roles, arity, semantics, and effects for validation and inspection. The [operation index](ir-operation-implementation-index.md) links operation families to their mathematical and numerical owners.
+`fhelium.compile.mlir.capture(function, engine, args)` creates a module with one function `@entry` and calls the Python function once. Ciphertext arguments become `TracedValue` objects whose state properties read their MLIR types. While capture runs, the Engine's capture hook (`Engine.capture_hook`) routes the Engine's value operations on the capturing thread to the handlers in `_capture.py:_HANDLERS`, which append operations instead of executing. An Engine operation without a handler runs its Eager definition on the traced values, which records the operations it calls; compositions such as linear transforms and polynomial evaluation are captured this way. Bootstrap calls are captured as calls of one private callee per prepared plan and input type.
 
-Effects determine which transformations are legal. `compile/passes/program/_purity.py` interprets registered effects, and dead-value elimination retains operations whose effects must occur even when their results are unused. Mutable random streams, transfers, communication, and unknown effects constrain removal, reuse, and movement. A pure arithmetic region is eligible only when its nested operations satisfy the applicable rules.
+Untraced values that a recorded operation consumes become `fhelium_ckks.material` operations ([Materials and preparation functions](materials-and-preparation.md)). ATen calls on public Tensors execute during capture and are recorded as `fhelium_ckks.tensor_call` operations when an Engine operation consumes their results. Constants that algorithms store into their caches during capture stay in a capture-local overlay, so Eager caches never receive traced values. `.to(device)`, `.cpu()`, and `.pin_memory()` on traced values record `fhelium_memory.transfer`, and ciphertext collectives record `fhelium_dist.all_reduce_add_ciphertext` with the process group as a material.
 
-Storage identity also matters. Common-subexpression reuse must preserve externally visible allocation and mutation behavior. A fusion region must retain an intermediate as an output when an external use still needs it. SSA dependency analysis alone cannot justify reordering an effectful operation.
+Python control flow runs at capture time: loops unroll, and a branch takes the path that the traced state or static arguments select. The function's outputs must be traced values in tuples or lists; `CapturedFunction.outputs` records their structure.
 
-## What do the capture frontends produce?
+## Reference semantics
 
-Both public frontends return a `Compilation` containing a Program and live Tensor material bindings.
+`fhelium.compile.mlir.execute(captured, engine, args, check_types=False, materials=None)` (`_interpret.py`) interprets a `fhelium_ckks` function by calling, for every operation, the Engine method it was captured from, and for `tensor_call` its ATen operator. With `check_types`, each result's Eager state is compared with its MLIR type. The interpreter defines the semantics of the dialect: a compiled function decrypts to the result of interpreting its pipelined module, and with the same rounding order to the same residues. The preparation function of a specialization runs through the same interpreter.
 
-| Frontend | Mechanism | Material and state handling |
-| --- | --- | --- |
-| `compile.capture` | PyTorch FX capture with declared input roles | Emits semantic arithmetic and supported Torch calls; retains captured Tensor data |
-| `compile.capture_eager` | Symbolic execution of supported Engine-call compositions | Preserves independent CKKS argument states and actual key/table Tensor dataflow |
+## Pass pipelines
 
-FX input specifications are declared with `encrypted`, `plaintext`, `message`, and `static`. Recognized arithmetic is available to semantic lowering. A retained `torch.call` still needs supported execution or a later transformation.
+`Pipeline(passes, verify=True)` (`_pipeline.py`) adds its entries in order to one `PassManager` anchored at `builtin.module`. A string entry is a textual pipeline element such as `"func.func(cse)"` or `"fhelium-outline-preparation"`; a callable entry is a Python pass called as `run(module_op, pass_)`, which may call `pass_.signal_pass_failure()`. With `verify`, the module is verified after each pass, and `run(captured, timing=True)` enables MLIR pass timing. A Python pass must not keep operation handles after it returns, because later native passes may erase those operations.
 
-Eager capture substitutes Engine adapters through a private copy of referenced globals and closure bindings. Supported pure Python control flow can use captured scalar arguments as static values. Ordinary Tensor metadata propagation uses FakeTensor support. Data-dependent Python branching on encrypted payloads, arbitrary object behavior, unsupported mutation, encryption, and key generation are outside this frontend's captured subset.
+`default_pipeline(*, entry_depth=None, placement="managed")` contains, with the native sources relative to `csrc/compiler/lib/` and the column *Residues* from `CHANGES_NUMERICS` in `_pipeline.py`:
 
-Supported encoding and plaintext-preparation calls become numerical Program operations. Key-dependent calls retain actual Tensor operands from supplied key values or captured Engine data. Missing data stays represented as a material reference for later preparation.
+| Pass | Source | Residues | Effect |
+| --- | --- | --- | --- |
+| `fhelium-assign-ckks-depths` | `Dialect/CKKS/Transforms/AssignCkksDepths.cpp` | kept | Gives unassigned arguments `entry-depth`, aligns additive joins of different depths with `mod_switch`, places unplaced encodings at the depth of their consumer, and infers result types again |
+| `fhelium-assign-ckks-scales` | `Dialect/CKKS/Transforms/AssignCkksScales.cpp` | kept | Assigns scales to values whose scale is `0` and rejects additive joins of different assigned scales |
+| `canonicalize` | folders in `Dialect/CKKS/IR/CKKSDialect.cpp`, `Dialect/Logical/IR/LogicalDialect.cpp` | kept | Folds $-(-x)$, integer products by 1 and integer chains, rolls by multiples of the slot count, identity `mod_switch` and `reinterpret_scale`; removes unused operations without random-stream effects |
+| `fhelium-factor-rotations` | `Dialect/Logical/Transforms/FactorRotations.cpp` | changed | $\mathrm{roll}(x,k) \pm \mathrm{roll}(y,k) \to \mathrm{roll}(x \pm y,k)$ on logical operands; with `explicit=true` (`placement="all"`) also on `fhelium_ckks.rotate` |
+| `fhelium-place-ckks-management` | `Dialect/Logical/Transforms/PlaceCkksManagement.cpp` | kept; changed with `explicit=true` | Inserts relinearization, rescale and alignment for logical operations by the lazy rule and sets each logical result to its pending state; with `explicit=true` it also defers written relinearizations and rescales |
+| `fhelium-lower-logical-to-ckks` | `Conversion/LogicalToCKKS/LogicalToCKKS.cpp` | kept | Lowers each placed logical operation one to one; materials `relinearization_key` and `rotation_key_<step>` with normalized steps |
+| `fhelium-sink-mod-switch` | `Dialect/CKKS/Transforms/SinkModSwitch.cpp` | kept | Moves row-dropping `mod_switch` above single-use additions, subtractions, negations and integer products |
+| `canonicalize`, `cse` | upstream | kept | Fold and merge the lowered operations |
 
-A compiled ordinary-function helper is captured through its original source under the outer pipeline. Its prepared executable is not invoked during tracing. Captured callable metadata records the source and Python argument/output structure while the current Program interface remains compatible with that record.
+Placement keeps a map from each managed SSA value to its current value and pending rescale: a later operation that applies a pending step updates the entry, so one relinearization or rescale serves all later users, as the in-place materialization of Eager does. Values not produced by a logical operation are brought to two-component coefficient form before logical arithmetic without being updated. Alignment (`logical::planAlignment`, `LogicalDialect.cpp`) aligns the operands of a ciphertext `multiply` by depth only, with one `mod_switch` of the lower-depth operand, and the operands of `add` and `subtract` by depth and scale; the logical result types of both follow the same plan. For additive joins, alignment and the multiplier `ckks::transitionMultiplier` (`CKKSDialect.cpp`) compute the integer factor from the binary64 rescale ratios with rational arithmetic and ties to even, as `fhelium/eager/_operators.py:align` does. `ckks.encode`, `prepare_compressed`, `add_scalar` and `multiply_scalar`, and logical operations with Tensor or real scalar operands, carry read and write effects on the resource `fhelium.random_stream`, so CSE and DCE keep each draw of the stochastic rounding stream. `fhelium.compile.mlir.required_keys(captured)` returns the relinearization, conjugation, rotation-step and other key roles that the module's logical and CKKS operations use, from the native walk `requiredKeys` (`Analysis/KeyRequirements.cpp`) exposed as `fhelium_ckks.required_keys`.
 
-## How do manual and callable Compile use this IR?
+Captured Eager functions already carry assigned state, so the assignment passes change them only where the source left state open, and placement changes only logical operations unless `placement="all"`. After the caller's pipeline, `fc.compile` runs `fhelium-outline-preparation` (`compile/mlir/_compile.py:_run_pipeline`), which moves the ciphertext-independent slice of each public function into its preparation function, and then the lowering stage on the entry and its callees without the preparation function (`_lower`): `default_lowering(arguments)`, which contains `fhelium-hoist-rotations`, `fhelium-lower-ckks-to-rns{key-switches=true}`, `cse`, and, when a registered fusion implementation covers the device type of the Ciphertext arguments, `fhelium-fuse-rns`, or the `lowering` pipeline of the callable for the call signature.
 
-Manual execution starts from a Program or captured Compilation, applies a Pipeline, then links through an `OperationBackend`. Callable Compile uses the same representation and pass machinery while managing input specialization and executable reuse. Neither route requires an alternative IR or execution engine.
+## Extending the compiler
 
-When a manual transformation changes the Program interface, its current arguments become authoritative. A captured Python signature cannot describe an arbitrary replacement interface. Construct a callable for the transformed interface when needed. [Linking, exec schedules, and the Runner](linking-and-runner.md) explains argument adaptation and specialization reuse.
-
-## Compilation state
-
-`Compilation` carries a Program, a caller-extensible `CompileWorkspace`, ordered pass reports, and one `material_bindings` dictionary. `Pipeline` composes passes over this state. Manual Program execution and callable Compile use the same protocol and the same default lowering-and-fusion recipe.
-
-## What is copied by a Pipeline?
-
-`compile/_compilation.py` defines the request container and `compile/_pipeline.py` defines `Pass`, `PassResult`, and `Pipeline`. `Pipeline.run(compilation)` first clones the Program. It retains the workspace and material dictionary, then passes the current Compilation to each `Pass.run(compilation)` in order. Each result supplies the next Program and contributes a `PassReport`.
-
-The frozen Compilation dataclass retains mutable workspace and Tensor data. Changes to the retained dictionary are visible to subsequent passes and to callers sharing it. For independent binding assignments, construct a Compilation with a copied dictionary and workspace mapping. Such shallow copies preserve live Tensor storage and custom object identity.
-
-The following pass is executable Python and illustrates the current protocol without changing IR:
-
-```python
-from dataclasses import dataclass
-from fhelium import compile as fc
-
-@dataclass(frozen=True)
-class InspectOperations:
-    name: str = "inspect-operations"
-
-    def run(self, compilation: fc.Compilation) -> fc.PassResult:
-        count = sum(1 for _ in compilation.program.walk())
-        return fc.PassResult.unchanged(
-            compilation.program,
-            matched=count,
-            diagnostics=(f"Observed {count} operations",),
-        )
-
-inspection = fc.Pipeline((InspectOperations(),))
-```
-
-`PassResult` records counts, diagnostics, and optional `DecisionRecord` values. Pipeline runs passes in the supplied order. The default `verify=True` checks the returned Program's structure after each pass; `verify=False` checks after the final pass. Each `PassReport.seconds` records host wall time for the pass and its configured verification; device completion and numerical execution have separate timing scopes.
-
-## Where do configuration and intermediate products live?
-
-`CompileWorkspace` is a mapping for caller inputs and pass-owned products. For example, CKKS transformations read `CkksConfig`; material and implementation selection read `OperationImplementationRegistry`; resolution writes `ProgramDispatchTable`; linking writes `ProgramExecutable`. A workspace entry's owner defines its meaning and freshness requirements.
-
-Tensor data belongs in `Compilation.material_bindings`, indexed by Program symbols. A pass that creates a new reference and one that consumes it see the same dictionary. Configuration and material descriptions guide operand preparation. Material lookup retrieves the Tensor bound to a symbol. See [materials and preparation](materials-and-preparation.md).
-
-Reports accumulate across Pipeline invocations. They describe what passes observed or changed. Inspect the current Program together with diagnostics and implementation assignments when a later consumer cannot proceed.
-
-## What does the common default recipe do?
-
-`default_lower_and_fuse_pipeline` in `compile/_lower_and_fuse.py` returns an ordinary editable Pipeline. Its principal phases are:
-
-1. Resolve available Tensor facts, remove dead values, and reuse compatible intermediates.
-2. Lower semantic intent, resolve rotation-key operands, insert required multiplication and plaintext representation preparation, and lower logical arithmetic to CKKS.
-3. Assign represented depth and scale, lower message preparation, and select available NTT schedules.
-4. Prepare actual key facts before hoisting, hoist compatible rotations, and prepare operands of newly introduced semantic operations before probing their lowerings.
-5. Select per-operation whole execution or a lowering, prepare newly exposed low-level operands, reuse intermediates, and form supported fusion regions.
-6. Remove values made dead by the transformations.
-
-The baseline preserves caller-inserted numerical transitions. It does not insert rescale or relinearization. Applications requesting those schedules can insert the relevant CKKS passes before dependent depth and scale assignment.
-
-```python
-from fhelium import compile as fc
-from fhelium.backend import OperationBackend
-
-backend = OperationBackend()
-pipeline = fc.default_lower_and_fuse_pipeline(backend)
-pass_names = pipeline.names
-```
-
-An omitted Backend creates the standard registry. The recipe selects per-operation execution through implementation coverage and fusion matching. For callable execution, pass optional `resources=` and `keys=` to `fc.compile`; execution preparation supplies the resulting material symbols before linking. Manual Programs use `prepare_material_bindings` for the same step.
-
-`SelectExecutionLoweringsPass.execution_cost` optionally receives a whole operation and its isolated, fusion-processed lowering candidate. Return `(whole_cost, lowered_cost)` in one common unit, or `None` when no estimate applies. A lower cost wins; ties retain whole execution. Caller implementation assignments take precedence. `DecisionRecord` retains the supplied costs and selection. With no estimate, ordinary implementation-coverage and fusion rules remain in force.
-
-A measured cost is specific to the executed implementation, parameter state and physical input conditions. Unknown strides or placement remain unknown in the Program. A caller using observed layouts must establish their correspondence to the current candidate; operation counts or fewer materialized bytes alone do not constitute a latency estimate.
-
-Lowering and implementation selection complete material declarations for their affected operations using the registry in the workspace. `ResolveMaterialRequirementsPass` exposes the same logic for an explicit whole-Program resolution. The default recipe uses the operation-local integration.
-
-## How are passes customized?
-
-`then`, `before`, `after`, and `replace` return new Pipelines. Named insertion and replacement require one matching pass name. The default recipe repeats some fact-resolution and cleanup passes, so inspect `pipeline.names` and construct a tuple directly when the desired location is ambiguous.
-
-A caller-supplied callable pipeline replaces the default recipe. It may also be selected by a function of `CallSignature`. A supplied linking pipeline separately replaces the standard linking sequence. Optimization and linking are independently composable because the former transforms computation while the latter binds execution.
-
-## What makes a transformation correct?
-
-A pass must preserve the computation's equations, effects, external uses, and public interface unless its documented purpose changes that interface. Rescale divides by the configured rescale ratio of its transition, and scale propagation uses actual per-value scales. Representation transitions must match the consuming implementation's domain and residue form.
-
-Keep unresolved facts unresolved when a partial transformation can proceed. Report a concrete missing requirement when the requested transformation cannot. A requested implementation remains fixed through transformation and linking; an execution failure is reported to the caller.
-
-For an extension, inspect the owning family under `compile/passes/` and implement the smallest transformation with observable mathematical behavior. Use the reports to expose decisions; avoid embedding execution resources or generated Tensor contents in portable operation attributes.
-
-## Extending the representation
-
-Add an operation to its dialect and dialect-local specification collection, with the equations and effects needed by consumers. Implement transformations in the owning pass family and execution in the appropriate Backend family. Keep unknown operations visible to external xDSL/MLIR transformations until a consumer supports them.
-
-Parsing a Program does not sandbox extensions. Caller-defined passes, Backend implementations, Torch calls, native code, and generated kernels execute code with the process's authority. Validate provenance separately from structural correctness.
+An operation is added to its dialect's TableGen file with its equations in the description and, for CKKS operations, its type inference; its catalog entry in `fhelium/ir/_operations.py`, its Eager definition, its capture handler when Eager dispatch alone does not record it, and its Backend implementation complete it. A native pass is defined in the `Passes.td` of the dialect it transforms, or in `Conversion/Passes.td` when it lowers one dialect to another, implemented in the corresponding directory of `csrc/compiler/lib/`, and registered in `lib/CAPI/Transforms/Passes.cpp`; a Python pass is placed in a `Pipeline`. Passes and implementations execute with the authority of the process; loading an extension establishes no isolation.

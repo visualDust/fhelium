@@ -1,6 +1,6 @@
 # Developer Guide
 
-The Developer Guide explains FHElium's implementation mechanisms: public value semantics, graph-free Eager dispatch, Program transformations, callable specialization, Backend preparation, numerical algorithms, native execution, and storage lifetimes. Eager and Compile share operation implementations; manual Program/Compilation/Pipeline execution and callable Compile are equally supported ways to compose the Compile machinery.
+The Developer Guide explains FHElium's implementation mechanisms: public value semantics, graph-free Eager dispatch, the MLIR compiler and its passes, callable specialization, linking, numerical algorithms, native execution, and storage lifetimes. Eager and Compile share operation implementations.
 
 ## Architecture overview
 
@@ -17,23 +17,23 @@ The Developer Guide explains FHElium's implementation mechanisms: public value s
   />
 </DocGrid>
 
-## Values, Programs, and execution preparation
+## Values, compiler, and execution preparation
 
 | Implementation question | Article |
 | --- | --- |
 | How does an immediate operation update CKKS state and dispatch Tensor payloads? | [Values, operation semantics, and Eager dispatch](compiler-state-and-eager-execution.md) |
-| How are computation, partial state, effects, and captured Python represented, and how are passes composed over them? | [IR, capture, and passes](ir-capture-and-passes.md) |
-| How are keys, tables, and execution handles prepared and bound? | [Tensor materials and operation preparation](materials-and-preparation.md) |
+| How are the dialects defined, how is Python captured, and how are pass pipelines composed? | [Dialects, capture, and passes](ir-capture-and-passes.md) |
+| How are keys, Tensors, and prepared plaintexts located and rebound? | [Materials and preparation functions](materials-and-preparation.md) |
 | How do operation declarations, lowerings, and implementation choices connect? | [Operation registration and implementation selection](operation-registration-and-selection.md) |
-| How does linking build exec schedules and Runners, and how do callable specializations reuse them? | [Linking, exec schedules, and the Runner](linking-and-runner.md) |
-| How are SSA regions transformed into pointwise and NTT kernels? | [Generated kernels, fusion, and NTT execution](compiled-execution-and-kernels.md) |
-| Where is an operation family's numerical implementation? | [IR operations and implementations](ir-operation-implementation-index.md) |
+| How are CKKS operations lowered and linked into exec schedules and Runners, and how do callable specializations reuse them? | [Lowering, linking, and the Runner](linking-and-runner.md) |
+| How are fused regions generated into pointwise and NTT kernels? | [Generated kernels, fusion, and NTT execution](compiled-execution-and-kernels.md) |
+| Where is an operation's definition, lowering, and implementation? | [Operations and implementations](ir-operation-implementation-index.md) |
 
-For executable tasks, use [the basic CKKS workflow](../tutorial/basic-ckks-workflow.md), [build a Program pipeline](../how-to/build-program-pipeline.md), or [compile a callable](../how-to/compile-callable.md). These routes share the mechanisms documented here.
+For executable tasks, use [the basic CKKS workflow](../tutorial/basic-ckks-workflow.md), [compose a pass pipeline](../how-to/compose-pass-pipeline.md), or [compile a callable](../how-to/compile-callable.md). These routes share the mechanisms documented here.
 
 ## Security
 
-[Security](security.md) describes cryptographic parameter assessment, randomness, key custody, stored data, executable Programs, and distributed execution.
+[Security](security.md) describes cryptographic parameter assessment, randomness, key custody, stored data, compiled schedules and artifacts, and distributed execution.
 
 ## Numerical algorithms and representations
 
@@ -49,13 +49,13 @@ For executable tasks, use [the basic CKKS workflow](../tutorial/basic-ckks-workf
 
 | Implementation question | Article |
 | --- | --- |
-| What Program and Tensor state survives serialization, and how does the compile cache store specializations? | [Program files and the compile cache](compilation-persistence.md) |
+| How does the compile cache store and find specializations? | [The compile cache](compilation-persistence.md) |
 | How does an exported artifact encode schedules, kernels, and materials? | [Compiled artifact format](compiled-artifact-format.md) |
 | How are persistent values cataloged, published, recovered, and retired? | [ValueStore format](value-store-v1.md) |
 | How do Runners plan Graph segments, arenas, and result storage, and how are stable buffers and manual captures managed? | [Execution buffers and CUDA Graphs](execution-buffers-and-cuda-graphs.md) |
 | How are live values, replicas, reconstruction sources, and ownership represented? | [Residency state and ownership](residency-state-and-ownership.md) |
 | How do leases, reservations, plans, and admission decisions become transitions? | [Residency plans and execution](residency-plans-and-execution.md) |
-| How do rank-local IR, descriptors, payload transport, and reductions execute? | [Distributed internals](distributed-internals.md) |
+| How do compiled collectives, descriptors, payload transport, and reductions execute? | [Distributed internals](distributed-internals.md) |
 
 ## Contributor workflows
 

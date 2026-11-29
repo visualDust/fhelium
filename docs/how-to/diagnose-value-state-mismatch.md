@@ -4,7 +4,7 @@ When an operation rejects a value—or a lower-level experiment produces wrong r
 
 ## Prerequisites
 
-Retain the inputs, configuration provenance, key relation, and first failing operation. For a Compile path, also retain the Program and pass reports that assigned the relevant value facts.
+Retain the inputs, configuration provenance, key relation, and first failing operation. For a compiled function, also retain the captured module and the pipeline that assigned the relevant value state.
 
 ## 1. Reduce to one deterministic operation
 

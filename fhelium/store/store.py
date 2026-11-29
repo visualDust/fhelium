@@ -10,11 +10,11 @@ import sqlite3
 import stat
 import sys
 import time
-from collections.abc import Collection, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
+from typing import Any, TypeVar, cast, overload
 from uuid import uuid4
 from warnings import warn
 
@@ -53,26 +53,16 @@ from fhelium.errors import ValueStoreError, UnsupportedValueStoreVersionError
 from fhelium.serialization import (
     ValueFileMetadata,
     inspect_value,
-    inspect_compilation,
-    load_compilation,
-    save_compilation,
     load_value,
     save_value,
 )
 
-if TYPE_CHECKING:
-    from fhelium.compile import Compilation
-
-T = TypeVar("T", bound="TensorResident | Compilation")
-U = TypeVar("U", bound="TensorResident | Compilation")
+T = TypeVar("T", bound=TensorResident)
+U = TypeVar("U", bound=TensorResident)
 
 
 def _inspect_payload(path: Path, value_type: str) -> ValueFileMetadata:
-    return (
-        inspect_compilation(path)
-        if value_type == "Compilation"
-        else inspect_value(path)
-    )
+    return inspect_value(path)
 
 
 def _load_payload(
@@ -86,8 +76,6 @@ def _load_payload(
         raise TypeError(
             f"Stored value contains {value_type}, expected {expected_type.__name__}"
         )
-    if value_type == "Compilation":
-        return cast(U, load_compilation(path, device=device))
     return cast(
         U,
         load_value(
@@ -617,7 +605,6 @@ class ValueStore:
         sensitivity: ValueSensitivity | None = None,
         allow_secret: bool = False,
         overwrite: bool = False,
-        include_materials: bool | Collection[str] = False,
     ) -> StoredValueRef[T]:
         """Persist and atomically publish a new active generation.
 
@@ -629,10 +616,7 @@ class ValueStore:
 
         Args:
             name: Normalized store-relative logical name.
-            value: FHElium value or Compilation.
-            include_materials: For a Compilation, save no, all, or selected
-                Tensor bindings. False saves only the Program. Arbitrary Tensor
-                contents are not classified for sensitivity.
+            value: FHElium value.
             sensitivity: Descriptive public/confidential/secret label. It does
                 not provide encryption or access control.
             allow_secret: Explicitly permit unencrypted SecretKey persistence.
@@ -689,16 +673,9 @@ class ValueStore:
                     f"generation_id={generation_id!r}"
                 )
 
-            if isinstance(value, TensorResident):
-                value_file = save_value(
-                    value, temporary_path, allow_secret=allow_secret
-                )
-            else:
-                value_file = save_compilation(
-                    cast("Compilation", value),
-                    temporary_path,
-                    include_materials=include_materials,
-                )
+            value_file = save_value(
+                value, temporary_path, allow_secret=allow_secret
+            )
             os.chmod(temporary_path, 0o600)
             _fsync_file(temporary_path)
             payload_sha256 = _sha256_file(temporary_path)
@@ -788,16 +765,16 @@ class ValueStore:
         device: torch.device | str = "cpu",
         expected_type: None = None,
         verify_checksum: bool = True,
-    ) -> TensorResident | Compilation | None: ...
+    ) -> TensorResident | None: ...
 
     def get(
         self,
         ref_or_name: StoredValueRef[Any] | str,
         *,
         device: torch.device | str = "cpu",
-        expected_type: type[TensorResident | Compilation] | None = None,
+        expected_type: type[TensorResident] | None = None,
         verify_checksum: bool = True,
-    ) -> TensorResident | Compilation | None:
+    ) -> TensorResident | None:
         """Get a repository value while holding a catalog read snapshot.
 
         A logical name that has no current generation returns ``None``. An
@@ -1234,16 +1211,16 @@ class ValueCollection:
         device: torch.device | str = "cpu",
         expected_type: None = None,
         verify_checksum: bool = True,
-    ) -> TensorResident | Compilation | None: ...
+    ) -> TensorResident | None: ...
 
     def get(
         self,
         ref_or_name: StoredValueRef[Any] | str,
         *,
         device: torch.device | str = "cpu",
-        expected_type: type[TensorResident | Compilation] | None = None,
+        expected_type: type[TensorResident] | None = None,
         verify_checksum: bool = True,
-    ) -> TensorResident | Compilation | None:
+    ) -> TensorResident | None:
         """Get a checked ref or optional collection-relative current value.
 
         A missing string name returns ``None``. A missing or replaced

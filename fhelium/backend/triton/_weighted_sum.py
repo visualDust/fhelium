@@ -10,12 +10,11 @@ from fhelium.backend.implementation import OperationInvocation
 from fhelium.backend.lowering import ExecBuilder
 from fhelium.backend.resources import BoundResource
 from fhelium.backend.rns.operations import weighted_sum_operands
-from fhelium.ir._operation_structure import (
+from fhelium.ir._operations import (
     compressed,
     elementwise,
     plaintext_product,
 )
-from fhelium.ir.dialects import ckks, rns
 from fhelium.native.wrapper import rns_ops
 
 from ._expressions import (
@@ -41,9 +40,9 @@ class TritonWeightedSumImplementation:
     """
 
     name: str = "triton-montgomery-weighted-sum"
-    operation_types: tuple = (
-        rns.MontgomeryWeightedSumOp,
-        rns.MontgomeryWeightedSumsOp,
+    operations: tuple[str, ...] = (
+        "fhelium_rns.montgomery_weighted_sum",
+        "fhelium_rns.montgomery_weighted_sums",
     )
     supports_in_place: bool = False
     requires_request: bool = True
@@ -108,9 +107,9 @@ class TritonWeightedSumImplementation:
                     structure,
                     dict(enumerate(operands)),
                     0,
-                    rns.MultiplyPlaintextOp
+                    "fhelium_rns.multiply_plaintext"
                     if layout == "dense"
-                    else ckks.MultiplyCompressedPlaintextOp,
+                    else "fhelium_rns.multiply_compressed_plaintext",
                 )
                 total = (
                     term
@@ -119,7 +118,7 @@ class TritonWeightedSumImplementation:
                         elementwise("add", 2),
                         {0: total, 1: term},
                         0,
-                        rns.AddStandardOp,
+                        "fhelium_rns.add_standard",
                     )
                 )
             assert total is not None
@@ -175,7 +174,7 @@ class TritonWeightedSumImplementation:
         chunk = int(invocation.attributes.get("term_chunk_size", count))
         if chunk <= 0:
             raise ValueError("Weighted-sum term chunk size must be positive")
-        grouped = invocation.operation_type is rns.MontgomeryWeightedSumsOp
+        grouped = invocation.operation == "fhelium_rns.montgomery_weighted_sums"
         shape = ciphertexts[0].shape
         # Group sums are written into their slices of one [component, group,
         # ...] result instead of being stacked afterwards.

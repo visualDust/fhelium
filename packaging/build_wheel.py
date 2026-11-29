@@ -86,6 +86,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--python", type=Path)
     parser.add_argument("--cuda-toolkit-root", type=Path)
     parser.add_argument(
+        "--mlir-prefix",
+        type=Path,
+        help="Windows LLVM/MLIR installation, built when absent",
+    )
+    parser.add_argument(
         "--work-root",
         type=Path,
         help="caller-owned build and installed-wheel verification workspace",
@@ -195,6 +200,8 @@ def main() -> None:
             raise ValueError("Windows builds require --python")
         if args.work_root is None:
             raise ValueError("Windows builds require --work-root")
+        if args.mlir_prefix is None:
+            raise ValueError("Windows builds require --mlir-prefix")
 
         packaging_root = str(ROOT / "packaging")
         sys.path.insert(0, packaging_root)
@@ -206,7 +213,11 @@ def main() -> None:
         args.source = ROOT
         build(args)
         return
-    if args.python is not None or args.cuda_toolkit_root is not None:
+    if (
+        args.python is not None
+        or args.cuda_toolkit_root is not None
+        or args.mlir_prefix is not None
+    ):
         raise ValueError("Linux container builds do not accept Windows options")
     if args.verify_install != (args.work_root is not None):
         raise ValueError(

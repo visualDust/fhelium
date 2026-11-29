@@ -38,10 +38,10 @@ def main() -> None:
     )
     size = args.size
     steps = tuple(-k for k in range(1, size))
-    for step in steps:
-        engine.set_rotation_key(
-            engine.create_rotation_key(step, secret_key, device=device)
-        )
+    engine.keys.update(
+        engine.create_rotation_key(step, secret_key, device=device)
+        for step in steps
+    )
 
     row = torch.arange(size, dtype=torch.float64).view(-1, 1)
     column = torch.arange(size, dtype=torch.float64).view(1, -1)

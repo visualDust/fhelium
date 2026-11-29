@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import torch
 
 from fhelium.backend._native_operands import (
     key_switch_options,
     mapping_tables,
-    rotation_galois,
+    rotation_sum_rescale,
 )
 from fhelium.backend.ckks.tables import RotationSumTables
 from fhelium.native.wrapper import ckks_ops
@@ -16,12 +18,14 @@ from fhelium.native.wrapper import ckks_ops
 class RotationSumAccumulator:
     r"""Accumulate rotations under one destination relation before division.
 
-    Each nonzero-step key product contributes in NTT/Montgomery QP. The
-    ordinary components contribute P times their Q residues and zero P
-    residues. The final coefficient quotient is
-    floor((sum_g z_g + h) / D), D=P or P*M, h=0 or (D-1)/2
-    (``rotation_sum_add_`` and ``rotation_sum_finish_``). Inputs, keys and
-    tables are unchanged; this object owns its accumulators.
+    Each nonzero-step key product contributes $v$ in NTT/Montgomery QP and
+    the ordinary components contribute $a$ in Q. The final coefficient quotient
+    is $\lfloor (v+Pa+h)/P \rfloor$ over Q, or with rescaling the joint
+    ModDown and rescale $\lfloor (R(v+Pa)+h)/(PD) \rfloor$ over the next
+    depth's basis, where $D$ and $R$ are the products of the primes that
+    leave and enter the Q basis (``rotation_sum_add_`` and
+    ``rotation_sum_finish_``). Inputs, keys and tables are unchanged; this
+    object owns its accumulators.
     """
 
     def __init__(self, tables: RotationSumTables, *, input_domain: str = "ntt"):
@@ -56,14 +60,14 @@ class RotationSumAccumulator:
         self,
         source: torch.Tensor,
         key: torch.Tensor | None,
-        step: int,
+        galois: Sequence[torch.Tensor],
         *,
         seed: torch.Tensor | None = None,
         key_rounds: int = 0,
     ) -> None:
         """Consume CT2 with the common Q layout, scale and polynomial domain.
 
-        A seeded key supplies its seed rows and ChaCha round count.
+        ``galois`` holds the Galois tables of the rotation (:func:`fhelium.native.tables.galois_tables`); an unrotated contribution has none and reads no key. A seeded key supplies its seed rows and ChaCha round count.
         """
         tensors, tables, options = self._arguments()
         if seed is not None:
@@ -72,21 +76,19 @@ class RotationSumAccumulator:
             self.ordinary = torch.zeros_like(source)
         # Step zero reads no key products, and the QP layout of a later key
         # selects the product rows.
-        products = self._products(tensors) if step else source.new_empty(0)
+        products = self._products(tensors) if galois else source.new_empty(0)
         ckks_ops.rotation_sum_add_(
             self.ordinary,
             products,
             source,
             key,
-            rotation_galois(self.tables.attributes, (int(step),), source)
-            if step
-            else [],
+            list(galois),
             tables,
             **options,
         )
 
     def finish(self) -> torch.Tensor:
-        """Return surviving Q coefficient/standard residues after one quotient."""
+        """Return coefficient/standard residues of the output basis after one quotient."""
         if self.ordinary is None:
             raise ValueError("Rotation sum requires at least one contribution")
         tensors, tables, options = self._arguments()
@@ -95,7 +97,7 @@ class RotationSumAccumulator:
             self._products(tensors),
             tables,
             **options,
-            remaining_q_count=self.tables.remaining_q_count,
+            **rotation_sum_rescale(self.tables.attributes),
         )
         self.ordinary = self.products = None
         return result

@@ -2,69 +2,64 @@
 
 **Example source:** [`examples/01_eager_basics.py`](https://github.com/VisualDust/fhelium/blob/main/examples/01_eager_basics.py)
 
-This example encrypts dense tensor messages, evaluates independent addition, multiplication, and rotation branches, then decrypts and checks each result. The tutorial explains the CKKS state transitions in that baseline workflow.
+Example 01 evaluates one function on Tensors and on Ciphertexts and compares the results, then writes a product and a rotation as individual Engine operations.
 
-## 1. Create a local engine
+```bash
+python examples/01_eager_basics.py --device cuda:0
+```
+
+## 1. Create an Engine
 
 ```python
 import fhelium as fh
 from fhelium.eager import Engine
 
-engine = Engine(fh.Preset.slots8192_scale40_depth7)
+engine = Engine(fh.Preset.slots32768_scale40_depth34)
 ```
 
-An eager `Engine` is process-local and creates device-specific arithmetic resources when they are first needed. Source and material factories use PyTorch's default device unless the call supplies `device=`. Distributed execution is expressed separately through `fhelium.distributed` collectives. Passing `device="cuda:0"` to a boundary or factory call places that result on CUDA; ordinary homomorphic operations dispatch from their operands. Key material must already be on the operation device unless the Engine was created with `allow_automatic_key_replication=True`.
+An Engine owns a CKKS configuration and the resources it creates for each device: tables, random streams and keys. Operations run on the device of their operands. Calls that create values from Tensors keep the Tensor's device, and calls that create values from Python lists or scalars, or create keys without `device=`, use PyTorch's default device.
 
-## 2. Encrypt messages
+## 2. Evaluate one function on Tensors and Ciphertexts
 
 ```python
-import torch
+from fhelium.testing import compare
 
-x = torch.linspace(-0.05, 0.05, engine.num_slots, dtype=torch.float64)
-y = torch.linspace(0.02, -0.02, engine.num_slots, dtype=torch.float64)
+x = torch.randn(engine.num_slots, dtype=torch.complex128, device="cuda:0") * 0.01
+y = torch.randn(engine.num_slots, dtype=torch.complex128, device="cuda:0") * 0.01
+w = torch.randn(engine.num_slots, dtype=torch.complex128, device="cuda:0") * 0.01
 
+def model(a, b):
+    return ((a * b + w) * 0.5).roll(1) - a.sum()
+
+print(compare(model, x, y, engine=engine))
+```
+
+`compare` encrypts `x` and `y`, runs `model` on the ciphertexts and on the Tensors, decrypts the encrypted result and reports its maximum error and precision bits. On ciphertexts, the operators decide where relinearization, rescaling and scale alignment happen: `a * b` leaves its product pending, `+ w` encodes `w` at the product's scale after the pending steps, and `roll` and `sum` select rotation keys from `engine.keys`, generating the missing ones from the Engine's secret key. The rules are defined in [Ciphertext operators](../concepts/ckks/ciphertext-operators.md).
+
+## 3. Write the CKKS steps as Engine operations
+
+```python
 ct_x = engine.encrypt_message(x)
 ct_y = engine.encrypt_message(y)
+product = engine.relinearize(
+    engine.multiply(
+        engine.coefficient_domain_to_ntt_domain(ct_x),
+        engine.coefficient_domain_to_ntt_domain(ct_y),
+    ),
+    rescale=True,
+)
+rotated = engine.rotate_with_key(product, engine.rotation_key(1, device="cuda:0"))
 ```
 
-The returned [`Ciphertext`](../api/fhelium/values/ciphertext.md#ciphertext) carries its depth, scale, prime IDs, polynomial domain, modulus basis, and residue representation alongside one dense tensor.
+Each Engine method runs the step it names. `multiply` requires NTT-domain operands and returns three components at scale $\Delta^2$; `relinearize(..., rescale=True)` returns two components at depth 1 with actual scale $\Delta^2/\rho_0$, where $\rho_0$ is the rescale ratio of depth 0. `rotate_with_key` uses the key it receives. The returned [`Ciphertext`](../api/fhelium/values/ciphertext.md#ciphertext) values carry depth, scale, prime IDs, polynomial domain, modulus basis and residue representation alongside one dense Tensor, and operators apply to them as to any other ciphertext.
 
-## 3. Evaluate an operation that preserves state
+## 4. Decrypt and measure the error
 
 ```python
-ct_sum = engine.add(ct_x, ct_y)
+error = (engine.decrypt_message(product) - x * y).abs().max()
 ```
 
-`add` is out of place and requires compatible ciphertext layouts. It does not change the depth or scale.
-
-## 4. Prepare and multiply ciphertexts
-
-```python
-mul_x = engine.coefficient_domain_to_ntt_domain(ct_x)
-mul_y = engine.coefficient_domain_to_ntt_domain(ct_y)
-product_triplet = engine.multiply(mul_x, mul_y)
-ct_product = engine.rescale_to_next_depth(engine.relinearize(product_triplet))
-```
-
-Eager exposes multiplication, relinearization, and rescale as separate operations. Algorithms can reuse NTT-domain operands and choose when to reduce the component count or depth. With default-scale inputs, the product carries scale $\Delta^2$; the post-relinearization rescale consumes one depth and records the actual scale $\Delta^2/M_0$, where $M_0$ is the product of the primes in the leading Q depth group.
-
-## 5. Rotate with a key
-
-```python
-rotation_key = engine.rotation_key(1)
-ct_rotated = engine.rotate_with_key(ct_x, rotation_key)
-```
-
-A rotation key carries one normalized signed step. Applications choose which keys exist and where they reside.
-
-## 6. Decrypt and check approximation error
-
-```python
-sum_clear = engine.decrypt_message(ct_sum)[: engine.num_slots]
-torch.testing.assert_close(sum_clear, x + y, atol=2e-5, rtol=0)
-```
-
-CKKS is approximate. Validate results with a chosen numerical tolerance appropriate for the scale, depth, input range, and workload.
+CKKS is approximate. The error depends on scale, depth, input range and the operations applied.
 
 ::: details Source
 
@@ -74,7 +69,8 @@ CKKS is approximate. Validate results with a chosen numerical tolerance appropri
 
 ## Related concepts and guides
 
-- [Value-state transitions](../concepts/ckks/value-state-transitions.md)
-- [Value model and identity](../concepts/ckks/value-model-and-identity.md)
+- [Ciphertext operators](../concepts/ckks/ciphertext-operators.md)
+- [Write computations with Ciphertext operators](../how-to/use-ciphertext-operators.md)
 - [Evaluator operation transitions](../concepts/ckks/evaluator-operation-transitions.md)
+- [Manage evaluation keys](../how-to/provision-keyset.md)
 - [Choose a preset and chain depth](../how-to/choose-preset-and-depth.md)

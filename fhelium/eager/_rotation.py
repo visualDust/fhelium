@@ -63,10 +63,16 @@ def iter_rotations_with_keys(
         key_prime_ids=layout.get("key_prime_ids"),
         digit_prime_ids=layout.get("digit_prime_ids"),
     )
+    resources = engine._dispatcher_for(value.device).device_resources
     for data in iter_rotations(
         value.data,
         [None if key is None else key.data for key in placed],
-        [0 if key is None else key.rotation_step for key in placed],
+        [
+            []
+            if key is None
+            else resources.rotation_galois_tables((key.rotation_step,))
+            for key in placed
+        ],
         tensors,
         {**attributes, "key_rounds": key_rounds},
         seeds=[None if key is None else key.generated_seed for key in placed],
@@ -179,7 +185,11 @@ def sum_rotations(
         accumulator.add(
             value.data,
             None if key is None else key.data,
-            0 if key is None else key.rotation_step,
+            []
+            if key is None
+            else engine._dispatcher_for(
+                device
+            ).device_resources.rotation_galois_tables((key.rotation_step,)),
             seed=None if key is None else key.generated_seed,
             key_rounds=0 if key is None else key.generated_rounds,
         )

@@ -12,7 +12,7 @@ from typing import TypedDict, cast
 
 import torch
 
-from fhelium.native.tables import galois_slots, table_slots
+from fhelium.native.tables import slot_names, table_slots
 
 from .implementation import InvocationAttributes
 
@@ -58,25 +58,15 @@ def mapping_tables(
     )
 
 
-def rotation_galois(
-    attributes: InvocationAttributes,
-    steps: Iterable[int],
-    reference: torch.Tensor,
-) -> list[torch.Tensor | None]:
-    """Return the Galois tables of rotation ``steps`` for ``reference``.
+def galois_operands(
+    inputs: Sequence[torch.Tensor], start: int, count: int
+) -> tuple[list[torch.Tensor | None], int]:
+    """Return the Galois table operands of ``count`` automorphisms at ``start`` and the index after them.
 
-    The ring dimension and device follow ``reference``; the generator is the
-    ``galois_generator`` attribute.
+    A whole operation that applies automorphisms receives their tables as operands after its keys and key seeds, three per automorphism in :func:`fhelium.native.tables.galois_tables` order, followed by its key-switch tables.
     """
-    from fhelium.backend.ckks.rotation._galois import rotation_galois_element
-
-    n = reference.size(-1)
-    generator = int(cast(int, attributes.get("galois_generator", 5)))
-    return galois_slots(
-        n,
-        (rotation_galois_element(n, int(step), generator) for step in steps),
-        reference.device,
-    )
+    end = start + count * len(slot_names("galois"))
+    return list(inputs[start:end]), end
 
 
 def flat_digits(digits: Iterable[Iterable[int]]) -> list[int]:
@@ -121,6 +111,30 @@ def key_switch_options(
     }
 
 
+class RotationSumRescale(TypedDict):
+    rescale: bool
+    joint_drop_count: int
+    joint_drop_is_prefix: bool
+
+
+def rotation_sum_rescale(
+    attributes: InvocationAttributes,
+) -> RotationSumRescale:
+    """Return the joint-rescale arguments of a native rotation sum.
+
+    Rescaling rotation sums carry ``joint_drop_count`` and
+    ``joint_drop_is_prefix``; their absence selects the quotient by P alone.
+    """
+    count = attributes.get("joint_drop_count")
+    return {
+        "rescale": count is not None,
+        "joint_drop_count": int(cast(int, count or 0)),
+        "joint_drop_is_prefix": bool(
+            attributes.get("joint_drop_is_prefix", False)
+        ),
+    }
+
+
 def seeded_key_operands(
     attributes: InvocationAttributes,
     inputs: Sequence[torch.Tensor],
@@ -144,9 +158,9 @@ def seeded_key_operands(
 __all__ = [
     "KeySwitchOptions",
     "flat_digits",
+    "galois_operands",
     "key_switch_options",
     "seeded_key_operands",
     "mapping_tables",
     "named_tables",
-    "rotation_galois",
 ]

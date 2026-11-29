@@ -1,5 +1,4 @@
-"""Formatting, argument parsing, and timing helpers shared by FHElium examples.
-"""
+"""Formatting, argument parsing, and timing helpers shared by FHElium examples."""
 
 from __future__ import annotations
 
@@ -50,7 +49,8 @@ def add_engine_args(
         "--device",
         default=initial_device,
         help=(
-            "PyTorch execution device used by the example. "
+            "Device of the example's messages and keys; operations run "
+            "on the device of their operands. "
             f"Default: {initial_device}."
         ),
     )
@@ -84,8 +84,7 @@ def _execution_configuration(
 
 
 def make_engine(args: argparse.Namespace) -> Engine:
-    cfg, device, ntt_backend = _execution_configuration(args)
-    torch.set_default_device(device)
+    cfg, _, ntt_backend = _execution_configuration(args)
     return Engine(cfg, ntt_backend=ntt_backend)
 
 
@@ -206,10 +205,14 @@ def write_csv(path: str | Path, rows: list[dict[str, Any]]) -> None:
 
 
 def small_complex_vector(
-    slots: int, *, seed: int = 0, scale: float = 0.01
+    slots: int,
+    *,
+    seed: int = 0,
+    scale: float = 0.01,
+    device: torch.device | str = "cpu",
 ) -> torch.Tensor:
     generator = torch.Generator(device="cpu")
     generator.manual_seed(seed)
     real = torch.randn(slots, generator=generator, device="cpu") * scale
     imag = torch.randn(slots, generator=generator, device="cpu") * scale
-    return real + 1j * imag
+    return (real + 1j * imag).to(device)

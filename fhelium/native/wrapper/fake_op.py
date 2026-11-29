@@ -856,16 +856,18 @@ def _fake_fhelium_ckks_ops_rotation__sum(
     output_domain: str,
     key_seeds: list[torch.Tensor],
     key_rounds: int,
-    remaining_q_count: int,
+    rescale: bool,
+    joint_drop_count: int,
+    joint_drop_is_prefix: bool,
 ) -> torch.Tensor:
     source = sources[0]
+    rows = (
+        _table(tables, 'key_switch', 'joint_remaining_parameters').size(1)
+        if rescale
+        else source.size(-2)
+    )
     return source.new_empty(
-        (
-            source.size(0),
-            *source.shape[1:-2],
-            remaining_q_count,
-            source.size(-1),
-        )
+        (source.size(0), *source.shape[1:-2], rows, source.size(-1))
     )
 
 
@@ -911,15 +913,17 @@ def _fake_fhelium_ckks_ops_rotation__sum__finish__(
     output_domain: str,
     key_seeds: list[torch.Tensor],
     key_rounds: int,
-    remaining_q_count: int,
+    rescale: bool,
+    joint_drop_count: int,
+    joint_drop_is_prefix: bool,
 ) -> torch.Tensor:
+    rows = (
+        _table(tables, 'key_switch', 'joint_remaining_parameters').size(1)
+        if rescale
+        else ordinary.size(-2)
+    )
     return ordinary.new_empty(
-        (
-            ordinary.size(0),
-            *ordinary.shape[1:-2],
-            remaining_q_count,
-            ordinary.size(-1),
-        )
+        (ordinary.size(0), *ordinary.shape[1:-2], rows, ordinary.size(-1))
     )
 
 
@@ -940,7 +944,9 @@ def _fake_fhelium_ckks_ops_rotation__sum__finish__out__(
     output_domain: str,
     key_seeds: list[torch.Tensor],
     key_rounds: int,
-    remaining_q_count: int,
+    rescale: bool,
+    joint_drop_count: int,
+    joint_drop_is_prefix: bool,
     out: torch.Tensor,
     workspace: torch.Tensor | None = None,
 ) -> None:
@@ -966,7 +972,9 @@ def _fake_fhelium_ckks_ops_rotation__sum__out(
     output_domain: str,
     key_seeds: list[torch.Tensor],
     key_rounds: int,
-    remaining_q_count: int,
+    rescale: bool,
+    joint_drop_count: int,
+    joint_drop_is_prefix: bool,
     out: torch.Tensor,
 ) -> None:
     pass

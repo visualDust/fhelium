@@ -3,13 +3,13 @@ default:
 
 clean-build: # .so in build directories, and build folder
     rm -rf build;
-    rm -rf CMakeFiles;
     find fhelium/native -maxdepth 2 -type f -name "*.so" -exec rm -v {} \;
     find fhelium/native/torchops -maxdepth 1 -type f -name "_build_manifest.*.json" -exec rm -v {} \;
+    rm -rf fhelium/_mlir;
     echo "Cleaned up shared object files in fhelium/native"
 
 clean-cache: # disposable developer-tool caches; never delete package resources
-    rm -rf .ruff_cache .mypy_cache .pyright
+    rm -rf .ruff_cache .pyright
 
 clean-pycache: # all __pycache__ directories
     rm -rf .pytest_cache;
@@ -34,11 +34,11 @@ _refresh-compile-commands python-command:
     {{python-command}} scripts/refresh_compile_commands.py
 
 bootstrap-uv: # create the locked developer environment and editable native build
-    uv --preview-features extra-build-dependencies sync --locked
+    uv sync --locked
     just _refresh-compile-commands "uv run --no-sync python"
 
 build-uv: # rebuild FHElium inside the uv-managed environment
-    uv --preview-features extra-build-dependencies sync --locked --reinstall-package fhelium
+    uv sync --locked --reinstall-package fhelium
     just _refresh-compile-commands "uv run --no-sync python"
 
 bootstrap-pip: # selected Torch must already be installed in the active environment
@@ -53,6 +53,9 @@ build-pip: # rebuild FHElium against the active environment's selected Torch
 
 generate-prime-catalog:
     python scripts/generate_prime_catalog.py --force
+
+generate-ckks-presets:
+    python scripts/generate_ckks_presets.py
 
 wrappers-generate:
     python scripts/generate_native_wrappers.py --verbose

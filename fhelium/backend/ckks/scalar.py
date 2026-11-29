@@ -6,12 +6,10 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
-from xdsl.ir import Operation
 
 from fhelium.backend.implementation import OperationInvocation
 from fhelium.backend.resources import BoundResource, ResourceRequirement
 from fhelium.backend.rns.context import RnsContext
-from fhelium.ir.dialects import ckks
 from fhelium.native.wrapper import ckks_ops, rns_ops
 from fhelium.backend.lowering import ExecBuilder
 
@@ -54,40 +52,11 @@ class NativeScalarArithmeticImplementation:
 
     name: str = "native-ckks-scalar-arithmetic"
     supports_in_place: bool = False
-    operation_types: tuple[type[Operation], ...] = (
-        ckks.AddScalarOp,
-        ckks.MultiplyScalarOp,
-        ckks.MultiplyIntegerScalarOp,
+    operations: tuple[str, ...] = (
+        "fhelium_ckks.add_scalar",
+        "fhelium_ckks.multiply_scalar",
+        "fhelium_rns.multiply_integer_scalar",
     )
-
-    @staticmethod
-    def tensor_requirements(operation, config):
-        from xdsl.dialects.builtin import ArrayAttr, IntegerAttr
-
-        if operation.parameters:
-            return {}, {}
-        ids = operation.ciphertext.type.state.data.get("prime_ids")
-        if not isinstance(ids, ArrayAttr) or not all(
-            isinstance(item, IntegerAttr) for item in ids
-        ):
-            return None
-        prime_ids = tuple(int(item.value.data) for item in ids)
-        scalar = operation.scalar.value.data
-        descriptions = {
-            "rns_parameters": {
-                "kind": "rns_parameters",
-                "prime_ids": list(prime_ids),
-            }
-        }
-        if isinstance(operation, ckks.MultiplyIntegerScalarOp):
-            descriptions["integer_scalar"] = {
-                "kind": "integer_scalar",
-                "prime_ids": list(prime_ids),
-                "scalar": scalar,
-            }
-            return {}, descriptions
-        descriptions["rounding_state"] = {"kind": "rounding_state"}
-        return {}, descriptions
 
     def resource_requirements(
         self, invocation: OperationInvocation
@@ -104,7 +73,7 @@ class NativeScalarArithmeticImplementation:
     ) -> tuple[torch.Tensor, ...]:
         del resources
         ciphertext, parameters, auxiliary = inputs
-        if invocation.operation_type is ckks.MultiplyIntegerScalarOp:
+        if invocation.operation == "fhelium_rns.multiply_integer_scalar":
             return (
                 rns_ops.montgomery_mul_row_scalars_standard(
                     ciphertext, auxiliary, parameters
@@ -117,7 +86,7 @@ class NativeScalarArithmeticImplementation:
             # A HostScalar attribute stays a runtime input of the fragment.
             cast(float, invocation.attributes["scalar"]),
             cast(float, invocation.attributes["scalar_scale"]),
-            invocation.operation_type is ckks.AddScalarOp,
+            invocation.operation == "fhelium_ckks.add_scalar",
         )
         return (output,)
 

@@ -3,15 +3,13 @@ r"""CRT lifts defined by supplied coefficient and modular-reduction Tensors."""
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, TYPE_CHECKING
+from typing import Literal, TYPE_CHECKING, cast
 
-from xdsl.ir import Operation
 from fhelium.backend.implementation import OperationInvocation
 from fhelium.backend.resources import BoundResource, ResourceRequirement
 
 import torch
 
-from fhelium.ir.dialects import rns
 from fhelium.native.wrapper import rns_ops
 from fhelium.backend.lowering import ExecBuilder
 
@@ -108,7 +106,10 @@ class NativeCrtBasisExtensionImplementation:
     """
 
     name: str = "native-crt-basis-extension"
-    operation_types: tuple[type[Operation], ...] = (rns.CrtBasisExtendOp,)
+    operations: tuple[str, ...] = (
+        "fhelium_rns.crt_basis_extend",
+        "fhelium_rns.crt_modup_digit",
+    )
     supports_in_place: bool = False
 
     def resource_requirements(
@@ -124,12 +125,20 @@ class NativeCrtBasisExtensionImplementation:
         builder: ExecBuilder,
         /,
     ) -> tuple[torch.Tensor, ...]:
-        del invocation, resources
+        del resources
         tensors = dict(zip(CRT_OPERANDS, inputs[1:], strict=True))
         normalized = tensors["source_normalizers"].numel() != 0
+        source = inputs[0]
+        if invocation.operation == "fhelium_rns.crt_modup_digit":
+            # Rows [start, start + count) of the Q polynomial form the digit.
+            source = source.narrow(
+                -2,
+                cast(int, invocation.attributes["start"]),
+                cast(int, invocation.attributes["count"]),
+            )
         return (
             rns_ops.crt_basis_extend(
-                inputs[0],
+                source,
                 tensors["source_parameters"],
                 tensors["target_parameters"],
                 tensors["matrix"],

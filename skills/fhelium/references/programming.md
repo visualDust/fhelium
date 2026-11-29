@@ -25,10 +25,10 @@ keys = fh.EvaluationKeySet([relin, *rot.values()])
 ```
 
 - Rotation steps follow `torch.roll(message, shifts=step)`.
-- Required steps: `linear.plan(t).required_rotation_offsets(t)` for a linear transform; `bootstrap.create_evaluation_keys(engine, plan, sk)` creates all bootstrap keys (`plan.key_requirements` lists them); `fhelium.ir.analyze_evaluation_key_requirements(program)` returns `EvaluationKeyRequirements(rotation_steps, requires_relinearization, requires_conjugation)` for a Program.
+- Required steps: `linear.plan(t).required_rotation_offsets(t)` for a linear transform; `bootstrap.create_evaluation_keys(engine, plan, sk)` adds all bootstrap keys to `engine.keys` (`plan.key_requirements` lists them); for a compiled function, `compiled.required_keys(*args)` returns its `EvaluationKeyRequirements`, and `engine.create_keys(requirements, device=...)` generates them.
 - Keys are created at `source_depth=0` by default and serve every lower depth. `Engine(expand_keys=True)` (default) stores expanded key layouts; compact keys loaded from files are expanded with `KeySwitchKey.expand()` when needed.
-- Installed-key methods (`rotate_by_step`, `relinearize(v)` without a key, `rotation_key(step)`) use keys installed with `set_rotation_key`/`install_evaluation_key`. With the default `allow_automatic_key_generation=True` they generate missing keys from the installed secret key; use `Engine(..., allow_automatic_key_generation=False)` in applications so missing keys raise `KeyError` instead. Compiled execution and `fc.load` never generate keys.
-- Docs: [Provision a key set](https://fhelium.550w.host/how-to/provision-keyset), example 02.
+- Ciphertext operators and keyless methods (`rotate_by_step`, `relinearize(v)` without a key, `rotation_key(step)`) select keys from `engine.keys` (add keys with `engine.keys.update(...)`, or share a set with `Engine(config, keys=keys)`). With the default `allow_automatic_key_generation=True` they generate missing keys from the secret key and add them to `engine.keys`; use `Engine(..., allow_automatic_key_generation=False)` in deployments so missing keys raise `KeyError` instead. Linking and `fc.load` never generate keys. A Tensor message stays on its device; lists, scalars and keys without `device=` use PyTorch's default device.
+- Docs: [Manage evaluation keys](https://fhelium.550w.host/how-to/provision-keyset), example 02.
 
 ## State transitions
 

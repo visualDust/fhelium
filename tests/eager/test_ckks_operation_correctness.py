@@ -330,7 +330,7 @@ def test_seeded_cpu_cuda_operation_matrix_is_correct_at_multiple_depths(
             1, cpu.secret_key, digit_prime_ids=tuple(bounded_digits)
         )
         cuda.set_secret_key(cpu.secret_key.to("cuda:0"))
-        cuda.set_relinearization_key(cpu.relinearization_key.to("cuda:0"))
+        cuda.keys.add(cpu.relinearization_key.to("cuda:0"))
     cuda_rotation_key = cpu_rotation_key.to("cuda:0")
 
     # These product checks need Q capacity for an unrescaled squared scale.
@@ -1009,13 +1009,12 @@ def test_explicit_key_installation_drives_correct_operations() -> None:
 
             engine.set_secret_key(secret_key)
             engine.set_public_key(public_key)
-            engine.set_relinearization_key(relinearization_key)
-            engine.set_rotation_key(rotation_key)
+            engine.keys.update((relinearization_key, rotation_key))
 
             assert engine.secret_key is secret_key
             assert engine.public_key is public_key
             assert engine.relinearization_key is relinearization_key
-            assert engine.rotation_keys[1] is rotation_key
+            assert engine.keys.rotation(1) is rotation_key
             assert engine.rotation_key(1) is rotation_key
 
             message = _message(engine, complex_values=False)
@@ -1135,7 +1134,7 @@ def test_rotation_variants_and_hoisting_are_correct(
     assert keyed_result[0].data.data_ptr() != keyed_result[2].data.data_ptr()
 
     restricted = Engine(engine.config, allow_automatic_key_generation=False)
-    restricted.set_rotation_key(engine.rotation_key(3))
+    restricted.keys.add(engine.rotation_key(3))
     mixed = restricted.rotate_many_by_steps(source, [3, 6, 3, 0])
     for index, (ciphertext, rotation_step) in enumerate(
         zip(mixed, (3, 6, 3, 0), strict=True)

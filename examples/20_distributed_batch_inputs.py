@@ -48,7 +48,7 @@ def main() -> None:
                 "batch-size must be at least world size so every rank receives "
                 "a nonempty sub-batch"
             )
-        torch.set_default_device(dist.local_device())
+        device = dist.local_device()
         engine = Engine(args.preset, allow_automatic_key_generation=False)
         sample_width = 32
         weight_value, bias_value = 1.25, -0.003
@@ -61,11 +61,13 @@ def main() -> None:
         ]
 
         if rank == 0:
-            secret_key = engine.create_secret_key()
+            secret_key = engine.create_secret_key(device=device)
             public_key = engine.create_public_key(secret_key)
-            samples = torch.arange(args.batch_size, dtype=torch.float64)
+            samples = torch.arange(
+                args.batch_size, dtype=torch.float64, device=device
+            )
             messages = torch.linspace(
-                -0.015, 0.015, sample_width, dtype=torch.float64
+                -0.015, 0.015, sample_width, dtype=torch.float64, device=device
             ).unsqueeze(0) + 0.004 * torch.sin(samples * 0.7).unsqueeze(1)
             encrypted_batch = engine.encrypt_message(messages, public_key)
             chunks = [
@@ -75,7 +77,10 @@ def main() -> None:
             root_weight = engine.prepare_plaintext_for_multiplication(
                 engine.encode(
                     torch.full(
-                        (sample_width,), weight_value, dtype=torch.float64
+                        (sample_width,),
+                        weight_value,
+                        dtype=torch.float64,
+                        device=device,
                     ),
                     depth=0,
                 )
@@ -102,7 +107,12 @@ def main() -> None:
         )
         bias = engine.prepare_plaintext_for_addition(
             engine.encode(
-                torch.full((sample_width,), bias_value, dtype=torch.float64),
+                torch.full(
+                    (sample_width,),
+                    bias_value,
+                    dtype=torch.float64,
+                    device=device,
+                ),
                 depth=local_output.depth,
                 scale=local_output.scale,
             )

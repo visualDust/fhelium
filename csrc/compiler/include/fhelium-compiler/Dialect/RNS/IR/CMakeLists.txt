@@ -1,0 +1,8 @@
+set(LLVM_TARGET_DEFINITIONS RNSOps.td)
+mlir_tablegen(RNSDialect.h.inc -gen-dialect-decls -dialect=fhelium_rns)
+mlir_tablegen(RNSDialect.cpp.inc -gen-dialect-defs -dialect=fhelium_rns)
+mlir_tablegen(RNSOps.h.inc -gen-op-decls)
+mlir_tablegen(RNSOps.cpp.inc -gen-op-defs)
+mlir_tablegen(RNSTypes.h.inc -gen-typedef-decls -typedefs-dialect=fhelium_rns)
+mlir_tablegen(RNSTypes.cpp.inc -gen-typedef-defs -typedefs-dialect=fhelium_rns)
+add_public_tablegen_target(FHEliumRNSIncGen)

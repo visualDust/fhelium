@@ -52,14 +52,14 @@ def main() -> None:
     if args.iterations <= 0:
         raise ValueError("--iterations must be positive")
     engine = make_engine(args)
-    device = torch.get_default_device()
+    device = torch.device(args.device)
     period = args.period
     if period <= 0 or period & (period - 1) or engine.num_slots % period:
         raise ValueError(
             "--period must be a positive power of two dividing the slot count"
         )
 
-    index = torch.arange(period, dtype=torch.float64)
+    index = torch.arange(period, dtype=torch.float64, device=device)
     unique_slots = torch.complex(
         0.03 * torch.cos(index * 0.07) + 0.001 * index / period,
         0.02 * torch.sin(index * 0.05),
@@ -130,7 +130,7 @@ def main() -> None:
         ],
     )
 
-    slots = torch.arange(engine.num_slots, dtype=torch.float64)
+    slots = torch.arange(engine.num_slots, dtype=torch.float64, device=device)
     message = torch.complex(
         0.01 * torch.sin(slots * 0.013), 0.008 * torch.cos(slots * 0.011)
     )
@@ -139,6 +139,7 @@ def main() -> None:
     moduli = torch.tensor(
         [engine.config.moduli[i] for i in ciphertext.prime_ids],
         dtype=torch.int64,
+        device=device,
     ).view(-1, 1)
 
     cases = [

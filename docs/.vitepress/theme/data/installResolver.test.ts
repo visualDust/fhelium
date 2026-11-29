@@ -102,15 +102,18 @@ const sourceSelection: InstallSelection = {
   language: 'python',
 }
 const source = resolveInstall(sourceSelection, windowsCatalog)
-assert.match(source.commands[2], /^\$env:CMAKE_ARGS = /u)
-assert.match(source.commands[2], /`\n  --no-build-isolation/u)
-assert.doesNotMatch(source.commands[2], /CMAKE_ARGS=.*\\\n/u)
+assert.match(source.commands[2], /^Invoke-WebRequest .*\/packaging\/build_mlir\.py -OutFile build_mlir\.py\n/u)
+assert.match(source.commands[2], /\$env:FHELIUM_MLIR_DIR = /u)
+assert.match(source.commands[3], /^\$env:CMAKE_ARGS = /u)
+assert.match(source.commands[3], /`\n  --no-build-isolation/u)
+assert.doesNotMatch(source.commands[3], /CMAKE_ARGS=.*\\\n/u)
 
 const github = resolveInstall(
   { ...sourceSelection, method: 'source-github' },
   windowsCatalog,
 )
 assert.match(github.commands[2], /Set-Location fhelium/u)
+assert.match(github.commands[2], /python packaging\\build_mlir\.py `\n/u)
 assert.match(github.commands[2], /python -m pip install \. `\n/u)
 
 const publishedWindowsCatalog: InstallCatalog = {
@@ -148,6 +151,7 @@ assert.equal(amd.method, 'source-local')
 assert.deepEqual(optionsFor('method', amd), ['source-local'])
 const amdCommands = resolveInstall(amd).commands.join('\n')
 assert.match(amdCommands, /FHELIUM_NATIVE_BACKENDS=CPU\+HIP/u)
+assert.match(amdCommands, /export FHELIUM_MLIR_DIR=/u)
 assert.match(amdCommands, /pip install \. --no-build-isolation --no-cache-dir/u)
 assert.doesNotMatch(amdCommands, /--only-binary|--extra-index-url|fhelium==|git clone/u)
 assert.ok(!optionsFor('compute', { os: 'windows-x86_64' }).includes('rocm'))

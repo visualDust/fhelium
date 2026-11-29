@@ -176,9 +176,10 @@ def reduce_ciphertext(
             caller is not a member of ``group``.
     """
 
-    from fhelium.compile.frontend._eager_capture import capture_all_reduce
-
-    if capture_all_reduce(value, group, engine, dst):
+    if (
+        engine.captured("all_reduce_add_ciphertext", value, group, dst)
+        is not NotImplemented
+    ):
         return
     info = _group_info(group)
     _validate_ciphertext_reduce_layout(
@@ -230,9 +231,10 @@ def all_reduce_ciphertext(
             caller is not a member of ``group``.
     """
 
-    from fhelium.compile.frontend._eager_capture import capture_all_reduce
-
-    if capture_all_reduce(value, group, engine):
+    if (
+        engine.captured("all_reduce_add_ciphertext", value, group, None)
+        is not NotImplemented
+    ):
         return
     info = _group_info(group)
     _validate_ciphertext_reduce_layout(

@@ -1,0 +1,9 @@
+add_mlir_dialect_library(
+  FHEliumNTTDialect
+  NTTDialect.cpp
+  DEPENDS
+  FHEliumNTTIncGen
+  LINK_LIBS
+  PUBLIC
+  MLIRIR
+  MLIRSideEffectInterfaces)

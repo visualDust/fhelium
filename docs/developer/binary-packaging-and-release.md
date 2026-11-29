@@ -6,7 +6,7 @@ FHElium publishes one Python project through PyPI source distributions and confi
 
 Ordinary wheel tags identify Python, ABI, and operating-system platform. They do not identify the selected Torch build, Torch CUDA variant, C++ ABI, CUDA Toolkit, or embedded GPU architectures. FHElium therefore gives each Torch configuration its own Simple Repository root under `https://download.fhelium.550w.host`.
 
-A wheel contains the complete FHElium Python package and native extension. Torch, its CUDA runtime, and other Python dependencies remain external. Linux extensions use a Torch-relative runtime path. Windows extensions use Torch's DLL loading process and its `libiomp5md.dll` OpenMP runtime.
+A wheel contains the complete FHElium Python package, the native extension, and the compiler extension `fhelium._mlir`, which includes the LLVM/MLIR libraries it uses. Torch, its CUDA runtime, and other Python dependencies remain external. Linux extensions use a Torch-relative runtime path. Windows extensions use Torch's DLL loading process and its `libiomp5md.dll` OpenMP runtime.
 
 ## Supported matrix
 
@@ -32,6 +32,8 @@ python -I packaging/matrix.py show torch215-cu132
 The commands under [`packaging/`](https://github.com/VisualDust/fhelium/tree/main/packaging) follow the release lifecycle:
 
 - `matrix.py` validates declarations and generates install-selector data;
+- `build_mlir.py` builds the pinned LLVM/MLIR 23.1.6 installation that the compiler extension links;
+- `release_dependencies.py` provides the runtime dependencies to scikit-build-core, with the Torch requirement pinned by the wheel builders;
 - `build_wheel.py` selects the Linux or Windows wheel builder and orchestrates installed-wheel verification, including target-host GPU execution for Linux CUDA cells;
 - `linux_wheel.py` and `linux_wheel_check.py` own Linux construction and archive inspection;
 - `windows_wheel.py` owns Windows construction and PE/CUDA-image inspection;
@@ -42,7 +44,7 @@ Archive checks inspect wheel metadata, dependencies, and embedded native images.
 
 ## Linux wheels
 
-Linux cells build in one of three pinned `manylinux_2_28_x86_64` images: CPU, CUDA 13.0, or CUDA 13.2. The builder installs the declared Torch wheel, builds the selected FHElium native backends, repairs the wheel with `auditwheel`, and checks:
+Linux cells build in one of three pinned `manylinux_2_28_x86_64` images: CPU, CUDA 13.0, or CUDA 13.2. Each image contains LLVM/MLIR 23.1.6, built by `build_mlir.py` in a stage that the three images share. The builder installs the declared Torch wheel, builds the selected FHElium native backends and the compiler extension, repairs the wheel with `auditwheel`, and checks:
 
 - wheel and CPython ABI tags;
 - pinned Torch metadata and the native build manifest;
@@ -54,7 +56,7 @@ CUDA wheels are then installed beneath the caller-owned `--work-root` on the tar
 
 ## Windows wheels
 
-Windows cells build on the Windows x64 self-hosted runner with the matrix-selected CPython, Torch, Visual Studio 2022 toolset, Windows SDK, and CUDA Toolkit. Each cell uses a clean directory below the caller-owned `--work-root`. The release workflow keeps the physical root below the runner's temporary directory and maps it through a temporary short drive alias to satisfy Windows path-length limits. It removes the alias after the build. Standalone builds can select their working directory through `--work-root`.
+Windows cells build on the Windows x64 self-hosted runner with the matrix-selected CPython, Torch, Visual Studio 2022 toolset, Windows SDK, and CUDA Toolkit. The runner builds LLVM/MLIR 23.1.6 with `build_mlir.py` once and keeps it in its tool cache. Each cell uses a clean directory below the caller-owned `--work-root`. The release workflow keeps the physical root below the runner's temporary directory and maps it through a temporary short drive alias to satisfy Windows path-length limits. It removes the alias after the build. Standalone builds can select their working directory through `--work-root`.
 
 The builder checks:
 

@@ -2,7 +2,7 @@
 
 """Export a compiled function to one file and call it in another process.
 
-The client process holds the secret key. It compiles an encrypted layer, exports it with ``fhelium.compile.export``, and writes the evaluation keys and an encrypted input as value files. A separate server process loads the artifact with ``fhelium.compile.load``, binds the evaluation keys from their files, calls the layer, and writes the encrypted result, which the client decrypts. The same artifact, key files, and input file are accepted by ``examples/cpp/load_artifact``.
+The layer is compiled against a rotation key declared by role and layout (``Engine.declare_key``), so exporting it with ``fhelium.compile.export`` reads no key data. Its weight is a Tensor argument that the layer encodes, which the artifact stores as a per-call preparation entry. The client process holds the secret key and writes its evaluation key, an encrypted input and the weight as files. A separate server process loads the artifact with ``fhelium.compile.load``, binds the client's key from its file, calls the layer with the weight, and writes the encrypted result, which the client decrypts. The same artifact and files are accepted by ``examples/cpp/load_artifact``.
 """
 
 from __future__ import annotations
@@ -21,7 +21,8 @@ from common import print_table
 import fhelium as fh
 from fhelium import compile as fc
 from fhelium.eager import Engine
-from fhelium.values import Ciphertext
+from fhelium.native.artifact import load_container, save_container
+from fhelium.values import Ciphertext, RotationKey
 
 _SIZE = 16
 
@@ -39,7 +40,8 @@ def serve(directory: Path, device: str) -> None:
     x = fh.load_value(
         directory / "input.fhelium", device=device, expected_type=Ciphertext
     )
-    result = layer(x)
+    weight = load_container(directory / "weight.fhelium", device)[0]["0"]
+    result = layer(x, weight)
     fh.save_value(result, directory / "output.fhelium", overwrite=True)
     print(f"server: loaded the artifact in {loaded:.3f} s")
 
@@ -63,17 +65,14 @@ def main() -> None:
     device = torch.device(args.device)
     config = fh.CkksConfig.parse(fh.Preset.slots8192_scale40_depth7)
     engine = Engine(config, rng_seed=15)
-    secret_key = engine.create_secret_key(device=device)
-    public_key = engine.create_public_key(secret_key, device=device)
-    rotation_key = engine.create_rotation_key(1, secret_key, device=device)
-    weight = torch.linspace(0.1, 0.2, _SIZE, dtype=torch.float64)
+    declared_key = engine.declare_key(RotationKey, rotation_step=1)
 
     @fc.compile
-    def layer(value: Ciphertext) -> Ciphertext:
+    def layer(value: Ciphertext, weight: torch.Tensor) -> Ciphertext:
         plain = engine.prepare_compressed_plaintext(
             weight, depth=value.depth, device=value.device
         )
-        rotated = engine.add(value, engine.rotate_with_key(value, rotation_key))
+        rotated = engine.add(value, engine.rotate_with_key(value, declared_key))
         product = engine.multiply_plaintext(
             engine.coefficient_domain_to_ntt_domain(rotated), plain
         )
@@ -81,6 +80,11 @@ def main() -> None:
             engine.ntt_domain_to_coefficient_domain(product)
         )
 
+    # The client's keys; the artifact binds them when it is loaded.
+    secret_key = engine.create_secret_key(device=device)
+    public_key = engine.create_public_key(secret_key, device=device)
+    rotation_key = engine.create_rotation_key(1, secret_key, device=device)
+    weight = torch.linspace(0.1, 0.2, _SIZE, dtype=torch.float64, device=device)
     clear = torch.linspace(-0.2, 0.3, _SIZE, dtype=torch.float64)
     x = engine.encrypt_message(
         clear.repeat(config.num_slots // _SIZE), public_key, device=device
@@ -94,11 +98,14 @@ def main() -> None:
         directory = Path(root)
         directory.mkdir(parents=True, exist_ok=True)
         artifact = directory / "layer.fhelium"
-        fc.export(layer, artifact, signatures=[(x,)], overwrite=True)
+        fc.export(layer, artifact, signatures=[(x, weight)], overwrite=True)
         fh.save_value(
             rotation_key, directory / "key-rotation-1.fhelium", overwrite=True
         )
         fh.save_value(x, directory / "input.fhelium", overwrite=True)
+        save_container(
+            directory / "weight.fhelium", {"0": weight}, {}, overwrite=True
+        )
 
         subprocess.run(
             [
@@ -118,7 +125,7 @@ def main() -> None:
             expected_type=Ciphertext,
         )
         decoded = engine.decrypt_message(result, secret_key, is_real=True)
-        expected = (clear + torch.roll(clear, shifts=1)) * weight
+        expected = (clear + torch.roll(clear, shifts=1)) * weight.cpu()
         error = float((decoded[:_SIZE].cpu() - expected).abs().max())
         print_table(
             ["file", "bytes"],
@@ -137,7 +144,8 @@ def main() -> None:
         )
         if args.output_dir is not None:
             print(
-                "C++: load_artifact",
+                "C++: load_artifact --tensors",
+                directory / "weight.fhelium",
                 artifact,
                 directory / "output-cpp.fhelium",
                 directory / "input.fhelium",

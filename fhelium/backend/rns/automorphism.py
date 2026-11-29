@@ -5,36 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-from xdsl.ir import Operation
 from fhelium.backend.implementation import OperationInvocation
 from fhelium.backend.resources import BoundResource, ResourceRequirement
-from fhelium.ir.dialects import rns
+from fhelium.native.tables import galois_tables
 from fhelium.native.wrapper import ckks_ops
 
-from functools import cache
 from fhelium.backend.lowering import ExecBuilder
-
-
-@cache
-def coefficient_galois_gather_indices(
-    ring_dimension: int,
-    galois_element: int,
-    device: str | torch.device = "cpu",
-) -> tuple[torch.Tensor, torch.Tensor]:
-    r"""Return gathers implementing $\sigma_g:X\mapsto X^g$.
-
-    The returned device tensors have shapes ``[coefficient]`` with dtypes
-    ``torch.int32`` and ``torch.int8``. For an integral coefficient-domain
-    residue tensor ``[..., coefficient]``, destination ``j`` reads
-    ``source_indices[j]`` and multiplies by ``source_sign[j]``. No RNS limb or
-    batch axis is represented in the tables, so the gather broadcasts across
-    both without mutation.
-    """
-
-    indices, signs = ckks_ops.coefficient_galois_indices(
-        ring_dimension.bit_length() - 1, galois_element
-    )
-    return indices.to(device), signs.to(device)
 
 
 def apply_coefficient_galois_automorphism(
@@ -64,7 +40,7 @@ def apply_coefficient_galois_automorphism(
             "moduli must be a same-dtype/device vector aligned with the "
             "residue limb axis"
         )
-    source_indices, source_sign = coefficient_galois_gather_indices(
+    _, source_indices, source_sign = galois_tables(
         residues.size(-1), galois_element, residues.device
     )
     transformed = (
@@ -81,9 +57,7 @@ class NativeCoefficientAutomorphismImplementation:
 
     name: str = "native-coefficient-automorphism"
     supports_in_place: bool = False
-    operation_types: tuple[type[Operation], ...] = (
-        rns.CoefficientAutomorphismOp,
-    )
+    operations: tuple[str, ...] = ("fhelium_rns.coefficient_automorphism",)
 
     def resource_requirements(
         self, invocation: OperationInvocation

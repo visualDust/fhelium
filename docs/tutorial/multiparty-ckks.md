@@ -247,5 +247,5 @@ The example reports maximum and root-mean-square (RMS) error for the collective 
 
 - [Use multiparty CKKS](../how-to/use-multiparty-ckks.md) covers epoch descriptors, message envelopes, cache-before-send, duplicate detection, retry and abort, freshness lifetimes, and mapping this local tuple to independent processes.
 - [Multiparty CKKS API](../api/fhelium/experimental/mpc.md) provides signatures and value requirements.
-- [Key material lifecycle](key-materials.md) explains core key state and storage after aggregation.
+- [Evaluation keys](key-materials.md) shows how keys enter `engine.keys` and are selected after aggregation.
 - [Evaluator operation transitions](../concepts/ckks/evaluator-operation-transitions.md) explains coefficient/NTT and standard/Montgomery evaluator states.

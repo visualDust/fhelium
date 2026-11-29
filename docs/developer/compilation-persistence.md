@@ -1,67 +1,37 @@
-# Program files and the compile cache
+# The compile cache
 
-Compilation persistence stores textual Program IR and optionally selected Tensor bindings in one versioned safetensors file. `fhelium.serialization.save_compilation`, `inspect_compilation`, and `load_compilation` implement the format in `serialization/compilation.py`. Restored Programs can reenter manual pipelines or callable preparation with new execution bindings.
+The compile cache stores compiled specializations on disk so that another process with the same source, call signature, and environment runs them without the pass pipeline, lowering, fusion, linking, or kernel compilation. `fhelium/compile/mlir/_cache.py` implements it as `DiskCache`; `fhelium/compile/mlir/_compile.py:specialize` consults it before compiling.
 
-## What is included?
+## Directory and entries
 
-The file contains Program text and a manifest describing selected Tensor objects, their byte storages, and the symbol-to-object mapping. `include_materials=False` is the default and saves no numerical bindings. `True` includes all current bindings; a collection of symbols selects a subset. Unselected or originally absent symbols remain external.
+`cache=True` selects the `mlir` directory under the cache root of [`FHELIUM_CACHE_DIR`](../api/environment-variables.md#runtime), `~/.cache/fhelium` when the variable is unset, a path passed as `cache` selects another directory, and `cache=False` keeps only in-process specializations. The directory has two parts:
 
-This serialization format excludes workspaces, pass reports, resident callable specializations, linked schedules, compiled GPU binaries, process groups, and live sampler objects. These objects have process-specific execution identity. A loaded Compilation begins with its restored Program and binding dictionary; callers supply configuration and execution preparation needed for the next stage.
+| Path | Content |
+| --- | --- |
+| `trace/<key[:2]>/<key>.fhelium` | An artifact container ([Compiled artifact format](compiled-artifact-format.md)) with the planned Runner schedule as entry `entry`, or `entry.graphs` with Graph segments when the specialization runs graphed, the kernel images and fragment constants it reads, the recipes of its constant arguments, the result value states and output structure, and the material locations |
+| `trace/<key[:2]>/<key>.mlirbc` | The MLIR bytecode of the pipelined `fhelium_ckks` module |
+| `source/<key[:2]>/<key>` | The trace key of the entry compiled for a source key |
 
-This helper saves only Program IR and reloads it on CPU:
+Files are written under temporary names and renamed into place, so concurrent processes see complete files. A schedule that the artifact format does not accept, such as one with Python calls, is not stored.
 
-```python
-from fhelium.serialization import (
-    inspect_compilation,
-    load_compilation,
-    save_compilation,
-)
+## Keys
 
-def persist_program(compilation, path):
-    save_compilation(compilation, path)
-    metadata = inspect_compilation(path)
-    restored = load_compilation(path, device="cpu")
-    return metadata, restored
-```
+A *trace key* digests the bytecode of the captured module, the layouts of the call's ciphertext payloads, the symbols and layouts of the bound materials, the compile options, the architecture (`sm_<major><minor>`, or the HIP `gcnArchName`) and model name of the execution device, and an environment key: the digests of FHElium's Python sources, the compiler extension libraries, and the native library and Triton identity. A process that captures the same module under the same conditions finds the entry by its trace key and skips the pipeline, lowering, fusion, linking, and planning; its own capture supplies the materials.
 
-Saving rejects an existing destination unless `overwrite=True`. Loading does not run passes, prepare resources, compile kernels, or execute the Program. `inspect_compilation` reads and validates metadata without loading numerical payloads.
+A *source key* digests the identity of the Python source with the call signature and the compile options. `fhelium/compile/_source.py:source_identity` digests the function's code, defaults, closure cells, the globals and module attributes it loads, the attributes it reads from bound instances, the Engine configurations it reaches, and the layouts of the Tensors and CKKS values among them; Tensor contents are excluded. The scan accepts a statically checked subset of Python, and a source outside it raises `CacheIneligible`, whose reason `stats()["cache"]` reports. A source key also records the architecture and model name of the execution device, and names the trace key of its entry, so a later process skips capture as well.
 
-## How are aliases and strided views represented?
+Both keys are relative to the *execution device*, the CUDA device of the call's Ciphertext payloads: `compile/mlir/_cache.py:relative` writes it as `cuda:<execution>` wherever it appears in the serialized key, which covers the device literals of the module bytecode (Tensor-call descriptors and transfer devices), the devices of payload, material, and located-material layouts, the call signature, the devices of the Tensors that the source scan reads, and the current CUDA device of the execution context when it is the execution device. Other devices remain absolute. A call on `cuda:1` therefore finds an entry that a call on `cuda:0` of the same GPU model wrote, provided its module and conditions agree after this substitution; for example, the ranks of a `torchrun` job that each run on their own device share entries. A source that names an indexed CUDA device, as the string `"cuda:1"`, a `torch.device` with an index, `tensor.to(1)` or `device=1` in its code or static values, sets `SourceIdentity.names_device`, and its source key keeps absolute devices, because a named index may coincide with the execution device; its trace key stays relative, since capture records the named device. A CPU execution device has no relative token and no architecture. The resident specializations of a callable and their guards compare absolute devices.
 
-The writer groups selected Tensors by underlying storage and distinguishes Tensor object identity from storage identity. A manifest record carries dtype, shape, stride, storage-relative offset, conjugate/negative view bits, and `requires_grad`. Multiple symbols pointing to one Tensor remain references to the same restored Tensor object. Distinct views of one storage retain their shared storage relationship.
+The compile options record the caller pipeline and the lowering stage (`compile/_callable.py`, `Options.key` in `compile/mlir/_compile.py`): `None` for a default stage, otherwise each textual entry and, for a Python pass, `source_identity(entry).key`. A Python pass outside the scanned subset sets `stats()["cache"]` to `{"ineligible": "Python pass: ..."}` and disables the disk cache for the call. The source key records the default lowering stage as `None`; the trace key records the lowering entries as run, including the `memory-limit` of the default stage, which is 90% of the total memory of the execution device. A custom stage records its options as written. A registry built from FHElium's implementations enters the keys through its identity. A registry with implementations defined outside FHElium disables the cache for the callable, because no key identifies those implementations; a source that reads the process rank records no source key.
 
-For a nonempty view with shape $n_i$, nonnegative strides $s_i$, and element width $w$, the address span is
+## Hits
 
-$$
-\operatorname{span}=w\left(1+\sum_i(n_i-1)s_i\right).
-$$
+A hit loads the artifact entry with its recorded execution device placed on the call's execution device; other CUDA devices of the entry keep their index, as `fc.load` places them, and the devices of its constant recipes are placed the same way. On a source-key hit for another execution device, the device literals of the stored module that name the recorded execution device are rewritten to the call's device before its preparation function runs. The load rebuilds the schedule's constants from their recipes: tables from the Backend resources of the device, materials from the material table. With a trace-key hit, capture has already bound the materials. With a source-key hit, the stored locations are resolved from the call arguments, the source function, and the Engine ([Materials and preparation functions](materials-and-preparation.md)), and the preparation function of the stored module computes the prepared materials. An entry whose materials are not all located from these roots, or whose source reads values the source scan does not accept, records no source key. Material data never enters the cache.
 
-The serialized storage spans the selected views with an aligned origin. Only bytes covered by those views are copied; holes are zero-filled. This avoids copying unrelated bytes merely because a selected view shares a larger allocation. Sparse, quantized, and other unsupported Tensor layouts are rejected; the supported payload is strided, non-quantized Tensor storage.
+The specialization's `path` reports `"trace"` or `"source"` for a hit and `"compiled"` otherwise. Malformed or mismatching files are misses.
 
-Loading copies each stored byte storage once into independent writable memory on the requested device and reconstructs the views. Original addresses, original devices, and autograd history are not retained. The `requires_grad` flag is retained, but it does not restore a computation graph.
+## Trust and maintenance
 
-## What must be rebound?
+Cache entries contain kernel images and schedules that the Runner executes, so use cache directories whose contents are as trusted as the installed package. Entries are never removed automatically; deleting the directory removes them. `CompiledCallable.clear()` releases resident specializations and leaves the files intact.
 
-Inspect the restored Program's material references and supply unresolved entries through its `material_bindings` dictionary or the optional [preparation utility](materials-and-preparation.md). Then run any required transformations and link with an `OperationBackend` containing compatible implementations and non-Tensor resources.
-
-A saved implementation assignment remains part of the Program. It must be supported at the execution site. Loading numerical storage onto another device does not retune the Program's transform schedule or erase represented layout constraints. Reevaluate the relevant preparation facts before linking for a different execution environment.
-
-A persisted Program is distinct from a persisted public value. `serialization/value.py` and `serialization/safetensors.py` serialize registered value metadata and payloads, while [ValueStore](value-store-v1.md) adds named generations, catalog operations, and crash recovery around stored values. A [compiled artifact](compiled-artifact-format.md) stores linked schedules instead of Program text.
-
-## Callable reuse and persistent caches
-
-Callable preparation checks two levels in order: a resident specialization for matching `CallSignature` conditions, then a persistent cache entry for that input specialization. A miss at both levels captures the source, runs the pipeline, and links. `compile/_cache.py` implements source identity, the cache key, material relocation, and `CompileCache`.
-
-`cache=True` selects `FHELIUM_CACHE_DIR`, or `$XDG_CACHE_HOME/fhelium/compile` with `~/.cache` as the default base. A path selects another directory, and `cache=False` disables disk reads and writes while preserving resident specializations. Each entry is one [compiled artifact](compiled-artifact-format.md) at `<directory>/<key[:2]>/<key>.fhelium`. Its manifest records the specialization under `cache`: the relocation manifest of its materials, the output structure, the input names, the preparation descriptor, and, when one was stored, the linked executable under `linked`, whose entries, kernels, constants, and material records are the artifact's. The prepared Program is stored as the byte tensor `cache.program`.
-
-Two keys address entries. A source key combines the identity of a Python source within the statically checked subset, which covers the functions it calls and the instance attributes a method reads, with the call signature and the layouts of supplied keys; a new process computes it without capture. A trace key combines the captured Program's digest with the bound material layouts, the call signature, the supplied key layouts, and the execution environment; a process that captures the same Program skips the pipeline. Statistics record the key used and, for a source outside the subset, the `CacheIneligible` reason.
-
-A hit with a linked executable binds current materials by symbol, resolves resource requirements against the Backend workspace, and rebuilds the Runners from the stored entries without decoding or linking the Program. Every relocated material, including keys, tables, and closure plaintexts, is recorded as `caller` with the path by which the current source provides it, so a hit binds the current Tensors of the source; material contents never enter the cache. The Program is decoded when it is requested or when the linked executable does not apply, for example when the registry contains implementations defined outside FHElium. Malformed or mismatching files are misses.
-
-Persistent caching applies to Python functions, methods, callable objects, and Programs compiled with the default pipeline, Backend, and workspace and without input-specification or resource overrides. Materials whose origins cannot be relocated prevent the entry. Clear a resident callable after mutating captured Python constants; `clear()` releases its execution state while disk files remain. Cache entries contain kernel images and schedules that the Runner executes, so use cache directories whose contents are as trusted as the installed package. [Linking, exec schedules, and the Runner](linking-and-runner.md) describes specialization preparation.
-
-## Security and synchronization
-
-Material inclusion is opt-in because arbitrary Tensor data can contain secret keys, plaintexts, RNG state, or other sensitive information. The file is unencrypted, and serialization does not detect sensitive contents. Stream-state snapshots require particular care: restoring the same random state into independent generators can repeat randomness.
-
-The caller must synchronize with live writers before saving. Shared storage preservation is not an atomic snapshot of concurrent Tensor mutation. Safetensors storage and manifest validation establish format and extent constraints; they do not establish the provenance or safety of the Program's executable extensions. Treat imported IR, Backend implementations, and generated code according to their trust requirements.
+Value files and value stores persist CKKS values ([ValueStore](value-store-v1.md)); exported artifacts persist specializations for deployment without the source ([Compiled artifact format](compiled-artifact-format.md)).

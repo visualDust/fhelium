@@ -1,6 +1,7 @@
-// Registers the exec schedule Runner as torch.classes.fhelium.Runner, its
-// suspended runs as torch.classes.fhelium.Execution, shared arenas as
-// torch.classes.fhelium.Arena and loaded artifacts as
+// Registers the exec schedule Runner as torch.classes.fhelium.Runner, built
+// from torch.classes.fhelium.ScheduleCode with torch.classes.fhelium.Kernel
+// records, its suspended runs as torch.classes.fhelium.Execution, shared
+// arenas as torch.classes.fhelium.Arena and loaded artifacts as
 // torch.classes.fhelium.Artifact, and the container codec as the operators
 // fhelium_io::save_container, load_container, read_container_header and
 // native_identity.
@@ -10,6 +11,7 @@
 
 #include <cstring>
 
+#include "../runner/build.h"
 #include "fhelium/artifact.h"
 #include "fhelium/container.h"
 #include "fhelium/runner.h"
@@ -17,9 +19,13 @@
 namespace {
 
 using fhelium::exec::Arena;
+using fhelium::exec::build_runner;
+using fhelium::exec::BuildOptions;
+using fhelium::exec::decode_schedule;
 using fhelium::exec::Execution;
 using fhelium::exec::KernelRecord;
 using fhelium::exec::Runner;
+using fhelium::exec::ScheduleCode;
 
 void save_container(const std::string& path,
                     const c10::Dict<std::string, at::Tensor>& tensors,
@@ -52,18 +58,21 @@ read_container_header(const std::string& path) {
 }
 
 // A kernel record from its image bytes in a CPU uint8 Tensor and its launch
-// facts.
-int64_t add_kernel(const c10::intrusive_ptr<Runner>& self,
-                   std::string name,
-                   const at::Tensor& image,
-                   std::string image_kind,
-                   int64_t num_warps,
-                   int64_t warp_size,
-                   int64_t num_ctas,
-                   int64_t shared,
-                   std::vector<std::string> parameter_types,
-                   std::vector<int64_t> scratch,
-                   std::string triton_version) {
+// facts, registered as torch.classes.fhelium.Kernel.
+struct Kernel : torch::CustomClassHolder {
+  KernelRecord record;
+};
+
+c10::intrusive_ptr<Kernel> make_kernel(std::string name,
+                                       const at::Tensor& image,
+                                       std::string image_kind,
+                                       int64_t num_warps,
+                                       int64_t warp_size,
+                                       int64_t num_ctas,
+                                       int64_t shared,
+                                       std::vector<std::string> parameter_types,
+                                       std::vector<int64_t> scratch,
+                                       std::string triton_version) {
   TORCH_CHECK_VALUE(image.device().is_cpu() &&
                         image.scalar_type() == at::kByte && image.dim() == 1,
                     "A kernel image is a one-dimensional CPU uint8 Tensor");
@@ -71,7 +80,8 @@ int64_t add_kernel(const c10::intrusive_ptr<Runner>& self,
                     "scratch lists the global and profile scratch size and "
                     "alignment");
   const auto bytes = image.contiguous();
-  KernelRecord record;
+  auto kernel = c10::make_intrusive<Kernel>();
+  auto& record = kernel->record;
   record.name = std::move(name);
   record.image.resize(static_cast<size_t>(bytes.numel()));
   std::memcpy(record.image.data(), bytes.data_ptr(), record.image.size());
@@ -86,7 +96,69 @@ int64_t add_kernel(const c10::intrusive_ptr<Runner>& self,
   record.profile_scratch_size = scratch[2];
   record.profile_scratch_align = scratch[3];
   record.triton_version = std::move(triton_version);
-  return self->kernel(std::move(record));
+  return kernel;
+}
+
+// The construction of one in-process schedule in the artifact entry encoding,
+// registered as torch.classes.fhelium.ScheduleCode.
+struct Code : torch::CustomClassHolder {
+  ScheduleCode code;
+};
+
+c10::intrusive_ptr<Code> make_code(const at::Tensor& buffers,
+                                   const at::Tensor& stream,
+                                   std::vector<std::string> strings,
+                                   int64_t int_registers,
+                                   int64_t float_registers,
+                                   std::vector<int64_t> input_buffers,
+                                   std::vector<int64_t> input_ints,
+                                   std::vector<int64_t> input_floats,
+                                   std::vector<int64_t> read_in_place,
+                                   std::vector<int64_t> output_buffers) {
+  auto result = c10::make_intrusive<Code>();
+  auto& code = result->code;
+  code.name = "<schedule>";
+  decode_schedule(code, buffers, stream, strings);
+  code.int_registers = int_registers;
+  code.float_registers = float_registers;
+  code.input_buffers = std::move(input_buffers);
+  code.input_ints = std::move(input_ints);
+  code.input_floats = std::move(input_floats);
+  code.read_in_place = std::move(read_in_place);
+  code.output_buffers = std::move(output_buffers);
+  return result;
+}
+
+// Builds the Runner of `self`: launches name `kernels` by position and calls
+// name `callees` by the decimal position as callee string; `bound_buffers`
+// are bound to `bound_values` and the process groups, in declaration order,
+// to the c10d groups registered as `groups`.
+c10::intrusive_ptr<Runner> build_code(
+    const c10::intrusive_ptr<Code>& self,
+    std::vector<c10::intrusive_ptr<Kernel>> kernels,
+    std::vector<c10::intrusive_ptr<Runner>> callees,
+    std::vector<int64_t> bound_buffers,
+    std::vector<at::Tensor> bound_values,
+    std::vector<std::string> groups,
+    std::optional<c10::intrusive_ptr<Arena>> arena,
+    std::string graphs,
+    bool profile) {
+  TORCH_CHECK_VALUE(bound_buffers.size() == bound_values.size(),
+                    "bound_buffers and bound_values differ in length");
+  BuildOptions options;
+  options.kernel = [&kernels](int64_t index) -> const KernelRecord& {
+    return kernels.at(index)->record;
+  };
+  options.callee = [&callees](const std::string& name) {
+    return callees.at(std::stoull(name));
+  };
+  for (auto& name : groups) options.groups.push_back({-1, std::move(name), {}});
+  for (size_t i = 0; i < bound_buffers.size(); ++i)
+    options.bindings.emplace_back(bound_buffers[i], bound_values[i]);
+  options.arena = std::move(arena);
+  options.graphs = std::move(graphs);
+  options.profile = profile;
+  return build_runner(self->code, options);
 }
 
 TORCH_LIBRARY(fhelium, m) {
@@ -106,79 +178,41 @@ TORCH_LIBRARY(fhelium, m) {
       .def("resume", &Execution::resume)
       .def("outputs", &Execution::outputs);
   m.class_<Runner>("Runner")
-      .def(torch::init<>())
-      .def("buffer", &Runner::buffer)
-      .def("int_register", &Runner::int_register)
-      .def("float_register", &Runner::float_register)
-      .def("inputs", &Runner::inputs)
-      .def("outputs", &Runner::outputs)
-      .def("bind", &Runner::bind)
-      .def("place", &Runner::place)
       .def("arena_bytes", &Runner::arena_bytes)
-      .def("read_in_place", &Runner::read_in_place)
-      .def("place_output", &Runner::place_output)
       .def("output_bytes", &Runner::output_bytes)
-      .def("share_arena", &Runner::share_arena)
-      .def("graphs", &Runner::graphs)
-      .def("begin_segment", &Runner::begin_segment)
-      .def("end_segment", &Runner::end_segment)
       .def("graph_stats", &Runner::graph_stats)
-      .def("profile_segments", &Runner::profile_segments)
       .def("segment_stats", &Runner::segment_stats)
-      .def("call_op", &Runner::call_op)
-      .def("kernel", &add_kernel)
-      .def("launch", &Runner::launch)
-      .def("view", &Runner::view)
-      .def("alloc", &Runner::alloc)
-      .def("copy",
-           &Runner::copy,
-           "",
-           {torch::arg("target"),
-            torch::arg("source"),
-            torch::arg("non_blocking") = false})
-      .def("group", &Runner::group, "", {torch::arg("size") = -1})
-      .def("bind_group",
-           [](const c10::intrusive_ptr<Runner>& self,
-              int64_t group,
-              const std::string& name) { self->bind_group(group, name); })
-      .def("release_groups", &Runner::release_groups)
-      .def("group_query", &Runner::group_query)
-      .def("collective", &Runner::collective)
-      .def("stream", &Runner::stream)
-      .def("event", &Runner::event)
-      .def("use_stream", &Runner::use_stream)
-      .def("record", &Runner::record)
-      .def("wait", &Runner::wait)
-      .def("host_wait", &Runner::host_wait)
-      .def("record_stream", &Runner::record_stream)
-      .def("task", &Runner::task)
-      .def("begin_task", &Runner::begin_task)
-      .def("end_task", &Runner::end_task)
-      .def("join", &Runner::join)
       .def("lane_stats", &Runner::lane_stats)
-      .def("zero", &Runner::zero)
-      .def("assign", &Runner::assign)
-      .def("release", &Runner::release)
-      .def("call", &Runner::call)
-      .def("python_call", &Runner::python_call)
-      .def("int_constant", &Runner::int_constant)
-      .def("float_constant", &Runner::float_constant)
-      .def("int_binary", &Runner::int_binary)
-      .def("select", &Runner::select)
-      .def("assign_register", &Runner::assign_register)
-      .def("begin_for", &Runner::begin_for)
-      .def("end_for", &Runner::end_for)
-      .def("begin_if", &Runner::begin_if)
-      .def("begin_else", &Runner::begin_else)
-      .def("end_if", &Runner::end_if)
-      .def("finalize", &Runner::finalize)
+      .def("release_groups", &Runner::release_groups)
       .def("run", &Runner::run)
       .def("start", &Runner::start)
       .def("has_python_calls", &Runner::has_python_calls)
       .def("describe", &Runner::describe);
+  m.class_<Kernel>("Kernel").def(torch::init(&make_kernel));
+  m.class_<Code>("ScheduleCode")
+      .def(torch::init(&make_code))
+      .def("build", &build_code);
   m.class_<fhelium::Artifact>("Artifact")
-      .def(torch::init<std::string, c10::Device>())
+      // A device places the execution device; otherwise `devices` maps
+      // artifact CUDA devices to CUDA devices (see fhelium/artifact.h).
+      .def(torch::init([](const std::string& path,
+                          std::optional<c10::Device> device,
+                          c10::Dict<std::string, std::string> devices) {
+        if (device)
+          return c10::make_intrusive<fhelium::Artifact>(path, *device);
+        fhelium::DeviceMap map;
+        for (const auto& item : devices)
+          map.emplace_back(c10::Device(item.key()), c10::Device(item.value()));
+        return c10::make_intrusive<fhelium::Artifact>(path, map);
+      }))
       .def("manifest", &fhelium::Artifact::manifest)
+      .def("devices",
+           [](const c10::intrusive_ptr<fhelium::Artifact>& self) {
+             c10::Dict<std::string, std::string> result;
+             for (const auto& [source, target] : self->devices())
+               result.insert(source.str(), target.str());
+             return result;
+           })
       .def("entries", &fhelium::Artifact::entries)
       .def("bind", &fhelium::Artifact::bind)
       .def("bind_key",

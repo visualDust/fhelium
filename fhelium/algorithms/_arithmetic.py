@@ -2,11 +2,13 @@ r"""CKKS arithmetic with depth-dependent scale targets for algorithm components.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, MutableMapping, Sequence
+from collections.abc import Iterator, Mapping, MutableMapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import cached_property
-from typing import Literal
+from typing import Any, Literal
 import math
+import threading
 
 import torch
 
@@ -19,83 +21,58 @@ from fhelium.values import (
 )
 
 
+_overlays = threading.local()
+
+
+@contextmanager
+def constant_cache_overlay() -> Iterator[None]:
+    """Direct constant-cache writes on this thread to a scope dropped on exit.
+
+    Within the scope, constants stored into a caller's cache are kept in an
+    overlay keyed by that cache and read back before it; the caller's caches
+    are not modified. Compile capture uses the scope so that traced values
+    never enter Eager caches.
+    """
+
+    previous = getattr(_overlays, "active", None)
+    _overlays.active = {}
+    try:
+        yield
+    finally:
+        _overlays.active = previous
+
+
+def _store_constant(
+    cache: MutableMapping[Any, Any] | None, key: object, value: object
+) -> None:
+    if cache is None:
+        return
+    overlay = getattr(_overlays, "active", None)
+    if overlay is None:
+        cache[key] = value
+    else:
+        overlay[id(cache), key] = value
+
+
 def _cached_constant(
-    cache: MutableMapping[object, object] | None,
+    cache: MutableMapping[Any, Any] | None,
     key: object,
     *,
     prepare: bool,
-) -> object | None:
+) -> Any:
     """Read a constant from the preparation cache or bound execution table."""
     if prepare:
-        return None if cache is None else cache.get(key)
+        if cache is None:
+            return None
+        overlay = getattr(_overlays, "active", None)
+        if overlay is not None and (id(cache), key) in overlay:
+            return overlay[id(cache), key]
+        return cache.get(key)
     if cache is None:
         raise ValueError(
             "Prepared Bootstrap arithmetic requires bound constants"
         )
     return cache[key]
-
-
-def _multiply_by_monomial(
-    engine: Engine,
-    ciphertext: Ciphertext,
-    exponent: int,
-    *,
-    constant_cache: MutableMapping[object, object] | None = None,
-    prepare_materials: bool = True,
-) -> Ciphertext:
-    r"""Multiply every component by $X^e$ in $R=\mathbb{Z}[X]/(X^N+1)$.
-
-    For each `[component, *batch, limb]` polynomial and $e=$ `exponent`, the
-    last `[coefficient]` axis is negacyclically shifted so that
-
-    $$
-    c_{\rm out}(X)=X^e c_{\rm in}(X)\pmod{X^N+1}.
-    $$
-
-    The input must use coefficient-domain standard residues on the engine
-    device. The operation is functional and preserves shape, component count,
-    depth, actual scale, basis, `prime_ids`, polynomial domain, and
-    residue representation. The output is reduced into each limb's
-    interval $[0,q_i)$ and does not alias the input.
-    """
-
-    ciphertext.assert_state(
-        polynomial_domain='coefficient', residue_representation="standard"
-    )
-    engine.validate_ciphertext(ciphertext)
-    degree = engine.config.N
-    exponent %= 2 * degree
-    sign = -1 if exponent >= degree else 1
-    shift = exponent % degree
-    data = (
-        torch.roll(ciphertext.data, shift, dims=-1)
-        if shift
-        else ciphertext.data.clone()
-    )
-    if shift:
-        data = torch.cat((-data[..., :shift], data[..., shift:]), dim=-1)
-    if sign < 0:
-        data = -data
-    cache_key = (
-        'bootstrap-monomial-moduli',
-        engine,
-        ciphertext.data.dtype,
-        ciphertext.device,
-        ciphertext.prime_ids,
-    )
-    moduli = _cached_constant(
-        constant_cache, cache_key, prepare=prepare_materials
-    )
-    if not isinstance(moduli, torch.Tensor):
-        moduli = torch.tensor(
-            [engine.config.moduli[index] for index in ciphertext.prime_ids],
-            dtype=data.dtype,
-            device=data.device,
-        )
-        if constant_cache is not None:
-            constant_cache[cache_key] = moduli
-    moduli = moduli.view(*([1] * (data.ndim - 2)), -1, 1)
-    return ciphertext.with_data(torch.remainder(data, moduli))
 
 
 def _align_depths(
@@ -330,7 +307,7 @@ def _prepare_scalar(
         'bootstrap-scalar',
         engine,
         ciphertext.device,
-        ciphertext.data.dtype,
+        engine.dtype,
         ciphertext.depth,
         ciphertext.prime_ids,
         scale,
@@ -353,8 +330,7 @@ def _prepare_scalar(
             device=ciphertext.device,
             polynomial_domain=domain,
         )
-        if constant_cache is not None:
-            constant_cache[cache_key] = plaintext
+        _store_constant(constant_cache, cache_key, plaintext)
     return plaintext
 
 
@@ -558,13 +534,7 @@ class Arithmetic:
     ) -> Ciphertext:
         r"""Return $X^e c(X)\bmod(X^N+1)$ without changing CKKS metadata."""
 
-        return _multiply_by_monomial(
-            self.engine,
-            ciphertext,
-            exponent,
-            constant_cache=self.constant_cache,
-            prepare_materials=self._prepare_materials,
-        )
+        return self.engine.multiply_by_monomial(ciphertext, exponent)
 
     def align_depths(
         self, lhs: Ciphertext, rhs: Ciphertext
@@ -610,12 +580,22 @@ class Arithmetic:
         $\Delta/\rho_d$ using a common quotient with the auxiliary product.
         """
         if isinstance(key, EvaluationKeySet):
-            selected = key.select_relinearization(
-                q_prime_ids=ciphertext.prime_ids,
-                p_prime_ids=None,
-                ring_dimension=self.engine.config.N,
-                dtype=ciphertext.data.dtype,
-                device=ciphertext.device,
+            # The Engine's own set follows its selection, copy and generation rules.
+            selected = (
+                self.engine._evaluation_key(
+                    RelinearizationKey,
+                    None,
+                    ciphertext.prime_ids,
+                    ciphertext.device,
+                )
+                if key is self.engine.keys
+                else key.select_relinearization(
+                    q_prime_ids=ciphertext.prime_ids,
+                    p_prime_ids=None,
+                    ring_dimension=self.engine.config.N,
+                    dtype=self.engine.dtype,
+                    device=ciphertext.device,
+                )
             )
             if selected is None:
                 raise ValueError(

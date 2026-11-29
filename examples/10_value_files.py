@@ -60,12 +60,12 @@ def _persistence_demo(
 
     restored_ciphertext = fh.load_value(
         activation_path,
-        device=torch.get_default_device(),
+        device=message.device,
         expected_type=fh.Ciphertext,
     )
     restored_factor = fh.load_value(
         factor_path,
-        device=torch.get_default_device(),
+        device=message.device,
         expected_type=fh.Plaintext,
     )
 
@@ -103,7 +103,9 @@ def main() -> None:
     args = parser.parse_args()
 
     engine = make_engine(args)
-    message = small_complex_vector(engine.num_slots, seed=42)
+    message = small_complex_vector(
+        engine.num_slots, seed=42, device=args.device
+    )
     plaintext = engine.encode(message, depth=args.depth)
     ciphertext = engine.encrypt(plaintext)
     print_table(

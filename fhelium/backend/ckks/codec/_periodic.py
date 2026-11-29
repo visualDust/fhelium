@@ -59,10 +59,7 @@ class NativePrepareCompressedPlaintextImplementation:
     name = "native-prepare-compressed-plaintext"
     supports_in_place = False
 
-    def __init__(self):
-        from fhelium.ir.dialects.ckks import PrepareCompressedPlaintextOp
-
-        self.operation_types = (PrepareCompressedPlaintextOp,)
+    operations = ("fhelium_ckks.prepare_compressed",)
 
     def resource_requirements(self, invocation):
         return ()

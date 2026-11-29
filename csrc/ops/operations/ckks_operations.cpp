@@ -1084,23 +1084,38 @@ int64_t rotation_sum_add_workspace_bytes(
 
 namespace {
 
-// Workspace plan of `rotation_sum_finish_`: the row-ordered products and
-// the dropped rows of the trailing quotient.
+// Workspace plan of `rotation_sum_finish_`: the trailing quotient rows by P,
+// or the workspace of the joint ModDown and rescale.
 struct RotationSumFinishPlan {
-  WorkspaceTensor ordered;
   WorkspaceTensor scratch;
+  WorkspaceTensor moddown;  // uint8 workspace of `moddown_add_rescale_out`
   int64_t bytes = 0;
 };
 
-RotationSumFinishPlan plan_rotation_sum_finish(const at::Tensor& products,
-                                               const KeySwitchTables& tables,
-                                               int64_t remaining_q_count) {
+RotationSumFinishPlan plan_rotation_sum_finish(
+    const at::Tensor& ordinary,
+    const at::Tensor& products,
+    const KeySwitchTables& tables,
+    const KeySwitchOptions& options,
+    const std::optional<JointRescaleOptions>& rescale) {
   RotationSumFinishPlan plan;
   WorkspaceLayout layout;
-  if (tables.sum_quotient_order.defined()) plan.ordered = layout.like(products);
-  auto shape = products.sizes().vec();
-  shape[shape.size() - 2] = products.size(-2) - remaining_q_count;
-  plan.scratch = layout.take(shape, products.scalar_type());
+  if (rescale.has_value()) {
+    const auto bytes =
+        rns::moddown_add_rescale_workspace_bytes(products,
+                                                 ordinary,
+                                                 tables,
+                                                 options.ntt_backend,
+                                                 rescale->q_count,
+                                                 rescale->joint_drop_count,
+                                                 rescale->joint_drop_is_prefix,
+                                                 "coefficient");
+    if (bytes > 0) plan.moddown = layout.take({bytes}, at::kByte);
+  } else {
+    auto shape = products.sizes().vec();
+    shape[shape.size() - 2] = products.size(-2) - ordinary.size(-2);
+    plan.scratch = layout.take(shape, products.scalar_type());
+  }
   plan.bytes = layout.bytes();
   return plan;
 }
@@ -1110,7 +1125,7 @@ at::Tensor rotation_sum_finish_into(
     at::Tensor& products,
     const KeySwitchTables& tables,
     const KeySwitchOptions& options,
-    int64_t remaining_q_count,
+    const std::optional<JointRescaleOptions>& rescale,
     const at::Tensor& out,
     const RotationSumFinishPlan& plan = {},
     const at::Tensor& workspace = at::Tensor()) {
@@ -1125,6 +1140,30 @@ at::Tensor rotation_sum_finish_into(
                     options.ntt_backend,
                     "forward_to_montgomery");
   }
+  if (rescale.has_value()) {
+    if (!out.defined()) {
+      return rns::moddown_add_rescale(products,
+                                      ordinary,
+                                      tables,
+                                      options.ntt_backend,
+                                      rescale->q_count,
+                                      rescale->joint_drop_count,
+                                      rescale->joint_drop_is_prefix,
+                                      "coefficient");
+    }
+    auto target = out;
+    rns::moddown_add_rescale_out(products,
+                                 ordinary,
+                                 tables,
+                                 options.ntt_backend,
+                                 rescale->q_count,
+                                 rescale->joint_drop_count,
+                                 rescale->joint_drop_is_prefix,
+                                 "coefficient",
+                                 target,
+                                 view(plan.moddown));
+    return target;
+  }
   rns::montgomery_mul_row_scalars_(
       ordinary, tables.sum_p_montgomery, q_parameters);
   auto q_rows = products.narrow(-2, 0, ordinary.size(-2));
@@ -1135,35 +1174,36 @@ at::Tensor rotation_sum_finish_into(
       products,
       tables.sum_quotient_inverses,
       tables.sum_quotient_parameters,
-      products.size(-2) - remaining_q_count,
+      products.size(-2) - ordinary.size(-2),
       optional_table(tables.sum_quotient_half),
-      optional_table(tables.sum_quotient_order),
+      std::nullopt,
       options.moddown_rounding,
       out,
-      view(plan.ordered),
+      at::Tensor(),
       view(plan.scratch));
 }
 
 }  // namespace
 
-at::Tensor rotation_sum_finish_(at::Tensor& ordinary,
-                                at::Tensor& products,
-                                const KeySwitchTables& tables,
-                                const KeySwitchOptions& options,
-                                int64_t remaining_q_count) {
+at::Tensor rotation_sum_finish_(
+    at::Tensor& ordinary,
+    at::Tensor& products,
+    const KeySwitchTables& tables,
+    const KeySwitchOptions& options,
+    const std::optional<JointRescaleOptions>& rescale) {
   return rotation_sum_finish_into(
-      ordinary, products, tables, options, remaining_q_count, at::Tensor());
+      ordinary, products, tables, options, rescale, at::Tensor());
 }
 
 void rotation_sum_finish_out_(at::Tensor& ordinary,
                               at::Tensor& products,
                               const KeySwitchTables& tables,
                               const KeySwitchOptions& options,
-                              int64_t remaining_q_count,
+                              const std::optional<JointRescaleOptions>& rescale,
                               at::Tensor& out,
                               const at::Tensor& workspace) {
   const auto plan =
-      plan_rotation_sum_finish(products, tables, remaining_q_count);
+      plan_rotation_sum_finish(ordinary, products, tables, options, rescale);
   const bool with_workspace = workspace.defined() && plan.bytes > 0;
   if (with_workspace)
     detail::check_workspace(
@@ -1182,17 +1222,21 @@ void rotation_sum_finish_out_(at::Tensor& ordinary,
                                products,
                                tables,
                                options,
-                               remaining_q_count,
+                               rescale,
                                out,
                                plan,
                                with_workspace ? workspace : at::Tensor()),
       out);
 }
 
-int64_t rotation_sum_finish_workspace_bytes(const at::Tensor& products,
-                                            const KeySwitchTables& tables,
-                                            int64_t remaining_q_count) {
-  return plan_rotation_sum_finish(products, tables, remaining_q_count).bytes;
+int64_t rotation_sum_finish_workspace_bytes(
+    const at::Tensor& ordinary,
+    const at::Tensor& products,
+    const KeySwitchTables& tables,
+    const KeySwitchOptions& options,
+    const std::optional<JointRescaleOptions>& rescale) {
+  return plan_rotation_sum_finish(ordinary, products, tables, options, rescale)
+      .bytes;
 }
 
 namespace {
@@ -1203,7 +1247,7 @@ at::Tensor rotation_sum_into(at::TensorList sources,
                              c10::ArrayRef<GaloisTables> galois,
                              const KeySwitchTables& tables,
                              const KeySwitchOptions& options,
-                             int64_t remaining_q_count,
+                             const std::optional<JointRescaleOptions>& rescale,
                              const at::Tensor& out) {
   TORCH_CHECK_VALUE(sources.size() == steps.size(),
                     "rotation_sum requires one step per source");
@@ -1232,7 +1276,7 @@ at::Tensor rotation_sum_into(at::TensorList sources,
         key ? for_key(options, key_index++) : options);
   }
   return rotation_sum_finish_into(
-      ordinary, products, tables, options, remaining_q_count, out);
+      ordinary, products, tables, options, rescale, out);
 }
 
 at::Tensor grouped_rotation_weighted_sum_into(
@@ -1514,15 +1558,9 @@ at::Tensor rotation_sum(at::TensorList sources,
                         c10::ArrayRef<GaloisTables> galois,
                         const KeySwitchTables& tables,
                         const KeySwitchOptions& options,
-                        int64_t remaining_q_count) {
-  return rotation_sum_into(sources,
-                           keys,
-                           steps,
-                           galois,
-                           tables,
-                           options,
-                           remaining_q_count,
-                           at::Tensor());
+                        const std::optional<JointRescaleOptions>& rescale) {
+  return rotation_sum_into(
+      sources, keys, steps, galois, tables, options, rescale, at::Tensor());
 }
 
 void rotation_sum_out(at::TensorList sources,
@@ -1531,7 +1569,7 @@ void rotation_sum_out(at::TensorList sources,
                       c10::ArrayRef<GaloisTables> galois,
                       const KeySwitchTables& tables,
                       const KeySwitchOptions& options,
-                      int64_t remaining_q_count,
+                      const std::optional<JointRescaleOptions>& rescale,
                       at::Tensor& out) {
   bool disjoint = true;
   for (const auto& operand : sources)
@@ -1540,14 +1578,8 @@ void rotation_sum_out(at::TensorList sources,
     disjoint = disjoint && storage_disjoint(out, operand);
   TORCH_CHECK_VALUE(disjoint,
                     "rotation_sum_out requires out disjoint from its operands");
-  finish_out(rotation_sum_into(sources,
-                               keys,
-                               steps,
-                               galois,
-                               tables,
-                               options,
-                               remaining_q_count,
-                               out),
+  finish_out(rotation_sum_into(
+                 sources, keys, steps, galois, tables, options, rescale, out),
              out);
 }
 
@@ -1682,10 +1714,9 @@ at::Tensor rotation_sum(at::TensorList sources,
                         c10::ArrayRef<GaloisTables> galois,
                         const KeySwitchTables& tables,
                         const KeySwitchOptions& options,
-                        int64_t remaining_q_count) {
+                        const std::optional<JointRescaleOptions>& rescale) {
   const auto [data, keyed] = key_operands(keys, options);
-  return rotation_sum(
-      sources, data, steps, galois, tables, keyed, remaining_q_count);
+  return rotation_sum(sources, data, steps, galois, tables, keyed, rescale);
 }
 
 at::Tensor grouped_rotation_weighted_sum(const at::Tensor& source,

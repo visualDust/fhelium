@@ -331,7 +331,7 @@ class CudaGraphProgram(Generic[_OutputT]):
         if pool is not None and device != pool.device:
             input_buffer.close()
             raise ValueError(
-                "Program inputs and CUDA Graph pool must use the same device"
+                "Graph inputs and CUDA Graph pool must use the same device"
             )
         static_inputs = input_buffer.value
         output: object = None

@@ -4,20 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import linecache
-from collections.abc import Callable, Hashable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from math import prod
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
-from xdsl.ir import Operation
 
-from fhelium.backend.implementation import FusionMatcher, OperationInvocation
+from fhelium.backend.fusion import FusedRegion
+from fhelium.backend.implementation import OperationInvocation
 from fhelium.backend.lowering import ExecBuilder
 from fhelium.backend.resources import BoundResource, ResourceRequirement
-from fhelium.ir._structure import structural_key
-from fhelium.ir.dialects import fusion
 
 from ._expressions import (
     BoundGraph,
@@ -27,7 +24,6 @@ from ._expressions import (
     KernelArguments,
     ValueExpr,
     component_axis,
-    material_view_owners,
 )
 from ._budget import (
     DEFAULT_KERNEL_BUDGET,
@@ -39,9 +35,6 @@ from ._budget import (
 from ._launch import PreparedKernel
 from ._layout import polynomial_shape
 from ._ntt_codegen import _parameter_policy
-
-if TYPE_CHECKING:
-    pass
 
 
 @lru_cache(maxsize=1024)
@@ -375,52 +368,43 @@ _InputDescription = tuple[
 
 
 def declared_layouts(
-    operation: fusion.FusedOp,
-) -> tuple[tuple[_InputDescription, ...], bool] | None:
-    """Read input extents, strides, dtype and device from fusion input types.
+    region: FusedRegion,
+) -> tuple[_InputDescription, ...] | None:
+    """Read input extents, strides, dtype and device from fusion input states.
 
-    Returns ``(descriptions, fixed)``, or None when an extent, dtype or device is unknown. Missing shapes are reconstructed from polynomial state and missing strides are assumed contiguous; either makes the layout not fixed.
+    Returns None when an extent, dtype or device is unknown. Missing shapes are reconstructed from polynomial state and missing strides are assumed contiguous.
     """
-    from xdsl.dialects.builtin import ArrayAttr, IntegerAttr, StringAttr
-
     descriptions: list[_InputDescription] = []
-    fixed = True
-    for value in operation.inputs:
-        state = getattr(getattr(value.type, "state", None), "data", {})
-        shape, strides = state.get("shape"), state.get("strides")
-        if shape is None:
-            shape = polynomial_shape(value.type)
-            fixed = False
+    for value in region.inputs:
+        state = value.state
+        shape = state.get("shape") or polynomial_shape(state)
         dtype, device = state.get("dtype"), state.get("device")
         if (
-            not isinstance(shape, ArrayAttr)
-            or not all(
-                isinstance(x, IntegerAttr) and x.value.data >= 0 for x in shape
-            )
-            or not isinstance(dtype, StringAttr)
-            or not isinstance(device, StringAttr)
-            or device.data == "unknown"
+            shape is None
+            or any(x < 0 for x in shape)  # type: ignore[union-attr]
+            or dtype is None
+            or device is None
+            or device == "unknown"
         ):
             return None
-        extents = tuple(int(x.value.data) for x in shape)
-        if isinstance(strides, ArrayAttr) and all(
-            isinstance(x, IntegerAttr) and x.value.data >= 0 for x in strides
-        ):
-            layout = tuple(int(x.value.data) for x in strides)
-        else:
-            fixed = False
-            layout = tuple(
+        extents = tuple(shape)  # type: ignore[arg-type]
+        strides = state.get("strides")
+        layout = (
+            tuple(strides)  # type: ignore[arg-type]
+            if strides is not None
+            else tuple(
                 prod(extents[axis + 1 :]) for axis in range(len(extents))
             )
+        )
         descriptions.append(
             (
                 extents,
                 layout,
-                getattr(torch, dtype.data.removeprefix("torch.")),
-                torch.device(device.data),
+                getattr(torch, str(dtype).removeprefix("torch.")),
+                torch.device(str(device)),
             )
         )
-    return tuple(descriptions), fixed
+    return tuple(descriptions)
 
 
 def _layout_signature(values) -> tuple[object, ...]:
@@ -505,12 +489,6 @@ class _PointwiseRun:
         )
 
 
-def _restore_fusion(state):
-    prepared = object.__new__(PreparedFusion)
-    prepared.__dict__.update(state, graph=None, _region=None)
-    return prepared
-
-
 @dataclass
 class PreparedFusion:
     """Kernel plans of one fusion body, keyed by operand layout.
@@ -523,7 +501,7 @@ class PreparedFusion:
     max_ntt_endpoints: int | None = None
     kernel_budget: KernelBudget = DEFAULT_KERNEL_BUDGET
     pointwise_kernel_budget: KernelBudget = DEFAULT_POINTWISE_BUDGET
-    operation_types: tuple[type[Operation], ...] = (fusion.FusedOp,)
+    operations: tuple[str, ...] = ("fhelium_rns.fused",)
     supports_in_place: bool = False
     _plans: dict[tuple[object, ...], Any] = field(
         default_factory=dict, repr=False
@@ -533,19 +511,6 @@ class PreparedFusion:
         self, invocation: OperationInvocation
     ) -> tuple[ResourceRequirement, ...]:
         return ()
-
-    def __reduce__(self):
-        # Lowered schedules bind the prepared kernels; plans are rebuilt on demand.
-        state = dict(self.__dict__)
-        state.pop("graph")
-        state.pop("_region", None)
-        state["_plans"] = {}
-        return (_restore_fusion, (state,))
-
-    def attach_region(self, linked: Callable[[], PreparedFusion]) -> None:
-        """Obtain the region from ``linked`` when a restored fusion meets a new layout."""
-        if self.graph is None:
-            self._region = linked
 
     def _prepare(self, all_inputs: tuple[torch.Tensor, ...]):
         signature = _layout_signature(all_inputs)
@@ -630,19 +595,16 @@ class PreparedFusion:
             radix,
         )
 
-    def prepare_layout(self, operation: fusion.FusedOp) -> None:
-        """Prepare kernels from declared Program layouts without numerical storage.
+    def prepare_layout(self, region: FusedRegion) -> None:
+        """Prepare kernels from the declared region layouts without numerical storage.
 
-        Polynomial extents follow either the declared shape or the component,
-        batch, prime-row and ring-dimension state; missing strides are assumed
-        contiguous. Lowering prepares any other operand layout it meets.
+        Polynomial extents follow either the declared shape or the component, batch, prime-row and ring-dimension state; missing strides are assumed contiguous. Lowering prepares any other operand layout it meets.
         """
         from torch._subclasses.fake_tensor import FakeTensorMode
 
-        declared = declared_layouts(operation)
-        if declared is None:
+        descriptions = declared_layouts(region)
+        if descriptions is None:
             return
-        descriptions, _ = declared
         with FakeTensorMode():
             values = tuple(
                 torch.empty_strided(shape, strides, dtype=dtype, device=device)
@@ -663,8 +625,6 @@ class PreparedFusion:
         run = self._plans.get(_layout_signature(inputs))
         if run is None:
             with builder.suspended():
-                if self.graph is None:
-                    self.graph = self._region().graph
                 run = self._prepare(inputs)
         return run(inputs)
 
@@ -678,7 +638,7 @@ class TritonFusionImplementation:
     every external result and identity-view alias. ``include_ntt`` admits transform
     dependencies; their execution plans compose generated endpoints, native stage
     ranges or complete transforms according to the selected algorithm.
-    Match checks consume known Program facts, while missing layout/resource facts
+    Match checks consume known operation facts, while missing layout/resource facts
     are checked when binding execution. Device compilation is lazy.
 
     ``max_ntt_endpoints`` bounds transform endpoints per generated kernel while
@@ -707,8 +667,10 @@ class TritonFusionImplementation:
     max_ntt_anchors: int | None = 8
     kernel_budget: KernelBudget = DEFAULT_KERNEL_BUDGET
     pointwise_kernel_budget: KernelBudget = DEFAULT_POINTWISE_BUDGET
-    operation_types: tuple[type[Operation], ...] = (fusion.FusedOp,)
+    operations: tuple[str, ...] = ("fhelium_rns.fused",)
     supports_in_place: bool = False
+    # Region matching admits CUDA Tensors only.
+    device_types: tuple[str, ...] = ("cuda",)
 
     def __post_init__(self):
         for name in ("max_ntt_endpoints", "max_ntt_anchors"):
@@ -755,27 +717,19 @@ class TritonFusionImplementation:
             "table_count": table_count(policy),
         }
 
-    def new_fusion_matcher(self) -> FusionMatcher:
-        """Create candidate analysis scoped to a read-only scheduling window."""
-        from ._matching import RegionMatcher
-
-        return RegionMatcher(
-            include_ntt=self.include_ntt, max_anchors=self.max_ntt_anchors
-        )
-
-    def match_fusion(self, operations: Sequence[Operation]) -> int | None:
-        """Match Program facts against this implementation's RNS/NTT support."""
+    def match_fusion(self, region: FusedRegion) -> int | None:
+        """Match the region against this implementation's RNS/NTT support."""
         from ._matching import match_region
 
         count = match_region(
-            operations,
+            region,
             include_ntt=self.include_ntt,
             max_anchors=self.max_ntt_anchors,
         )
         if count and self.include_ntt:
             from ._ntt import _fusion_qualified
 
-            if not _fusion_qualified(operations, self.max_ntt_endpoints):
+            if not _fusion_qualified(region, self.max_ntt_endpoints):
                 return None
         return count
 
@@ -784,34 +738,12 @@ class TritonFusionImplementation:
     ) -> tuple[ResourceRequirement, ...]:
         return ()
 
-    def preparation_key(self, operation: Operation) -> Hashable | None:
-        """Return the key under which equal fusion regions share one preparation.
-
-        Alpha-equivalent bodies with equal input types and material-view grouping generate the same kernels for each operand layout.
-        """
-        if not isinstance(operation, fusion.FusedOp):
-            return None
-        return (
-            structural_key(operation),
-            material_view_owners(
-                operation, tuple(range(len(operation.inputs)))
-            ),
-        )
-
-    def prepare_operation(self, operation: Operation) -> PreparedFusion:
-        if not isinstance(operation, fusion.FusedOp):
-            raise TypeError(
-                "Triton fusion preparation requires a fusion region"
-            )
+    def prepare_region(self, region: FusedRegion) -> PreparedFusion:
         from ._matching import match_region
 
         if (
             match_region(
-                tuple(
-                    op
-                    for op in operation.body.block.ops
-                    if not isinstance(op, fusion.YieldOp)
-                ),
+                region,
                 include_ntt=self.include_ntt,
                 max_anchors=self.max_ntt_anchors,
             )
@@ -821,13 +753,13 @@ class TritonFusionImplementation:
                 "The selected fusion implementation does not support this region"
             )
         prepared = PreparedFusion(
-            ExpressionGraph(operation),
+            ExpressionGraph(region),
             name=self.name,
             max_ntt_endpoints=self.max_ntt_endpoints,
             kernel_budget=self.kernel_budget,
             pointwise_kernel_budget=self.pointwise_kernel_budget,
         )
-        prepared.prepare_layout(operation)
+        prepared.prepare_layout(region)
         return prepared
 
     def lower(

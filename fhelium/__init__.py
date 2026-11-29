@@ -39,7 +39,7 @@ from fhelium.serialization import (
     save_value,
 )
 
-from . import errors
+from . import errors, knobs
 
 __all__ = [
     "__version__",
@@ -71,6 +71,7 @@ __all__ = [
     "ValueFileMetadata",
     "compatible_ntt_backends",
     "errors",
+    "knobs",
     "inspect_value",
     "load_value",
     "save_value",

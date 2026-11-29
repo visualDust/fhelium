@@ -1,6 +1,6 @@
 # Concepts
 
-Concepts explain the mental models that remain useful across APIs and implementations. FHElium's foundation consists of two usage models, shared CKKS value and operation semantics, and registered implementations. Eager evaluates one requested operation at a time. Compile captures a callable or takes a constructed Program, transforms it, and links it into an exec schedule that a native Runner executes.
+Concepts explain the mental models that remain useful across APIs and implementations. FHElium's foundation consists of two usage models, shared CKKS value and operation semantics, and registered implementations. Eager evaluates one requested operation at a time. Compile captures the Engine operations of a Python function as an MLIR module, transforms it with a pass pipeline, and links it into an exec schedule that a native Runner executes.
 
 ## Core model
 
@@ -16,17 +16,16 @@ graph TB
     end
 
     subgraph Compile
-        MANUAL[Manual Compilation and Pipeline]
-        CALLABLE[Callable capture and specialization]
-        CACHE[(Specialization cache<br/>resident or on disk)]
-        PROGRAM[Partially specified Program]
-        PASSES[Analysis and transformation passes]
-        LINK[Implementation selection and linking]
+        CALLABLE[Compiled callable<br/>and call signature]
+        CACHE[(Specializations<br/>resident or on disk)]
+        MODULE[Captured MLIR module]
+        PASSES[Caller pipeline<br/>and preparation outlining]
+        LOWER[RNS/NTT lowering<br/>and fusion]
+        LINK[Linking]
         SCHED[Exec schedule]
         CALLABLE --> CACHE
-        CACHE -->|miss| PROGRAM
-        MANUAL --> PROGRAM
-        PROGRAM --> PASSES --> LINK --> SCHED
+        CACHE -->|miss| MODULE
+        MODULE --> PASSES --> LOWER --> LINK --> SCHED
         SCHED -. store .-> CACHE
     end
 
@@ -75,14 +74,14 @@ Eager and Compile differ in when CKKS state and scheduling decisions are made. E
     href="/concepts/ckks/value-model-and-identity"
   />
   <DocCard
-    title="Understand a Program"
-    description="Learn how mixed-level SSA, partial CKKS state, symbolic references, and structural validity coexist in one neutral representation."
-    href="/concepts/neutral-ir-programs"
+    title="Read the compiler IR"
+    description="Learn the FHElium MLIR dialects, typed CKKS value state, materials, preparation functions, and bootstrap callees."
+    href="/concepts/compiler-ir"
   />
   <DocCard
-    title="Compose a Compile pipeline"
-    description="Understand manual and callable Compile, shared transformation state, Tensor materials, implementation selection, linking, and specialization."
-    href="/concepts/open-compiler-stack"
+    title="Follow the Compile pipeline"
+    description="Trace capture, caller pipelines, preparation outlining, lowering, linking, specialization reuse, and the persistent cache."
+    href="/concepts/compile-pipeline"
   />
   <DocCard
     title="Trace system ownership"
@@ -117,8 +116,8 @@ Eager and Compile differ in when CKKS state and scheduling decisions are made. E
 | --- | --- |
 | [Architecture](architecture/system-overview.md) | How do Eager, Compile, shared operation semantics, Backend implementations, runtime mechanisms, and native execution fit together? |
 | [CKKS semantics](ckks/value-model-and-identity.md) | What mathematical and representational state does a value carry, and how does each operation change it? |
-| [Program representation](neutral-ir-programs.md) | What can a partially specified, mixed-level Program represent before it is executable? |
-| [Compile pipelines](open-compiler-stack.md) | How do source capture, caller-composed passes, Backend linking, and runtime specialization remain separable? |
+| [Compiler IR](compiler-ir.md) | Which dialects, value types, and materials represent a compiled function? |
+| [Compile pipeline](compile-pipeline.md) | How do capture, caller-composed passes, Backend lowering and linking, and specialization reuse produce an executable schedule? |
 | [Distributed execution](distributed/spmd-model.md) | How do rank-local values and collective order define a multi-process computation? |
 | [Execution and lifecycle](execution/signatures-and-buffers.md) | How are repeated execution, buffers, CUDA Graphs, persistence, and live-value retention modeled? |
 | [Performance](performance/cost-model.md) | Which arithmetic, memory, launch, and communication costs determine a useful optimization? |
@@ -137,14 +136,14 @@ Architecture
 → Key lifecycle
 ```
 
-For Program transformation and execution:
+For compiled execution:
 
 ```text
 Architecture
-→ Neutral IR programs
-→ Open compiler stack
+→ Compiler IR
+→ Compile pipeline
+→ Compiled execution
 → Value-state transitions
-→ System ownership
 ```
 
 For runtime and multi-device work:

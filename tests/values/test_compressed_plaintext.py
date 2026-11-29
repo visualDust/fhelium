@@ -154,7 +154,10 @@ def engine(request: pytest.FixtureRequest) -> Iterator[Engine]:
         pytest.skip("CUDA is not available")
     previous_device = torch.get_default_device()
     torch.set_default_device(device)
-    instance = Engine(fh.Preset.slots8192_scale40_depth7)
+    # Random rounding makes a coefficient that encodes to zero up to roundoff
+    # nonzero with small probability; a fixed seed makes the encodings, and the
+    # exact-representability assertions on them, reproducible.
+    instance = Engine(fh.Preset.slots8192_scale40_depth7, rng_seed=7)
     yield instance
     torch.set_default_device(previous_device)
     del instance

@@ -1,6 +1,6 @@
 [project]
 name = "fhelium"
-version = "0.50.0"
+version = "0.60.0"
 description = "A tensor-native CKKS framework with Python and PyTorch for CPU, NVIDIA CUDA, and experimental AMD ROCm source builds."
 authors = [
     { name = "Gavin Gong", email = "gavin@gong.host" },
@@ -65,11 +65,12 @@ wheel.packages = ["fhelium"]
 sdist.exclude = ["cloudflare/**", "uv.lock"]
 
 [[tool.dynamic-metadata]]
-provider = { path = "scripts", module = "release_dependencies" }
+provider = { path = "packaging", module = "release_dependencies" }
 field = "dependencies"
 
 [build-system]
 requires = [
+    "nanobind==2.15.0",
     "scikit-build-core==1.0.3",
 ]
 build-backend = "scikit_build_core.build"
@@ -113,6 +114,9 @@ known-first-party = ["fhelium"]
 
 [tool.pyright]
 include = ["fhelium", "scripts"]
+# Generated MLIR Python bindings; their modules are resolved through the
+# extension stubs installed with them.
+exclude = ["fhelium/_mlir"]
 pythonVersion = "3.12"
 typeCheckingMode = "basic"
 reportMissingImports = "error"
@@ -121,6 +125,7 @@ reportMissingTypeStubs = "none"
 [dependency-groups]
 build = [
     "cmake==4.4.2",
+    "nanobind==2.15.0",
     "ninja==1.13.0",
     "scikit-build-core==1.0.3",
 ]
@@ -137,6 +142,7 @@ dev = [
 [tool.uv.extra-build-dependencies]
 fhelium = [
     "cmake==4.4.2",
+    "nanobind==2.15.0",
     "ninja==1.13.0",
     "torch==2.15.0",
 ]

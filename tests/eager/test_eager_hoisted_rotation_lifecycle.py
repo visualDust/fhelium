@@ -10,9 +10,7 @@ from fhelium.eager import Engine
 
 
 def _assert_hoisted_rotation_lifecycle(device: str) -> None:
-    engine = Engine(
-        Preset.slots8192_scale40_depth7, rng_seed=941, rng_nonce=17
-    )
+    engine = Engine(Preset.slots8192_scale40_depth7, rng_seed=941, rng_nonce=17)
     with torch.device(device):
         message = torch.linspace(
             -0.01, 0.01, engine.num_slots, dtype=torch.float64

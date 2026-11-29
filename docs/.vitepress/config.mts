@@ -84,7 +84,7 @@ const learningSidebar = [
     collapsed: false,
     items: [
       { text: '01 - Basic CKKS workflow', link: '/tutorial/basic-ckks-workflow' },
-      { text: '02 - Key creation and installation', link: '/tutorial/key-materials' },
+      { text: '02 - Evaluation keys', link: '/tutorial/key-materials' },
       { text: '03 - Depth and scale', link: '/tutorial/depth-and-scale' },
       { text: '04 - NTT reuse and late relinearization', link: '/tutorial/late-relinearization-and-ntt-reuse' },
       { text: '05 - Rotation hoisting', link: '/tutorial/rotation-hoisting' },
@@ -113,8 +113,8 @@ const learningSidebar = [
     collapsed: false,
     items: [
       { text: '12 - Compile a layer', link: '/tutorial/compile-layer' },
-      { text: '13 - Program pipelines and textual IR', link: '/tutorial/compose-and-execute-compile-pipeline' },
-      { text: '14 - Custom BSGS transformation', link: '/tutorial/customize-compile-pass-and-pipeline' },
+      { text: '13 - Captured IR and pass pipelines', link: '/tutorial/compose-and-execute-compile-pipeline' },
+      { text: '14 - A Python rewrite pass', link: '/tutorial/customize-compile-pass-and-pipeline' },
       { text: '15 - Export and load a compiled callable', link: '/tutorial/export-and-load' },
     ],
   },
@@ -141,7 +141,7 @@ const learningSidebar = [
       { text: '20 - Data-parallel encrypted batches', link: '/tutorial/spmd-independent-ciphertexts' },
       { text: '21 - Additive partial results', link: '/tutorial/spmd-rotation-parallel-matvec' },
       { text: '22 - RNS-sharded execution', link: '/tutorial/spmd-limb-parallel-pipeline' },
-      { text: '23 - Rank-local collective IR', link: '/tutorial/rank-local-collective-ir' },
+      { text: '23 - Compiled ciphertext all-reduce', link: '/tutorial/rank-local-collective-ir' },
     ],
   },
   {
@@ -163,19 +163,27 @@ const howToSidebar = [
   {
     text: 'Describe and execute calculations',
     items: [
+      { text: 'Write computations with operators', link: '/how-to/use-ciphertext-operators' },
       { text: 'Compile a callable', link: '/how-to/compile-callable' },
       { text: 'Choose compile boundaries', link: '/how-to/choose-compile-boundaries' },
-      { text: 'Build a Program pipeline and write passes', link: '/how-to/build-program-pipeline' },
-      { text: 'Inspect Program transformations', link: '/how-to/visualize-mixed-level-ir' },
+      { text: 'Compose a pass pipeline', link: '/how-to/compose-pass-pipeline' },
+      { text: 'Inspect compiled IR', link: '/how-to/inspect-compiled-ir' },
     ],
   },
   {
     text: 'Parameters and implementations',
     items: [
       { text: 'Choose parameters and depth', link: '/how-to/choose-preset-and-depth' },
-      { text: 'Provision evaluation keys', link: '/how-to/provision-keyset' },
-      { text: 'Select an operation implementation', link: '/how-to/select-operation-implementation' },
+      { text: 'Manage evaluation keys', link: '/how-to/provision-keyset' },
+      { text: 'Choose operation implementations', link: '/how-to/select-operation-implementation' },
       { text: 'Choose an NTT implementation', link: '/how-to/choose-ntt-implementation' },
+    ],
+  },
+  {
+    text: 'Bootstrapping',
+    items: [
+      { text: 'Compose a bootstrap plan', link: '/how-to/compose-bootstrap-circuit' },
+      { text: 'Implement a bootstrap component', link: '/how-to/implement-bootstrap-component' },
     ],
   },
   {
@@ -183,7 +191,6 @@ const howToSidebar = [
     items: [
       { text: 'Deploy a compiled callable', link: '/how-to/deploy-compiled-callable' },
       { text: 'Serve compiled requests', link: '/how-to/serve-compiled-requests' },
-      { text: 'Save and relink a Program', link: '/how-to/save-and-relink-program' },
       { text: 'Store named values', link: '/how-to/manage-value-store' },
       { text: 'Place computation on CPU or CUDA', link: '/how-to/switch-cpu-cuda' },
       { text: 'Call the native library from C++', link: '/how-to/call-native-library-from-cpp' },
@@ -218,8 +225,6 @@ const howToSidebar = [
   {
     text: 'Experimental',
     items: [
-      { text: 'Compose a bootstrap circuit', link: '/how-to/compose-bootstrap-circuit' },
-      { text: 'Implement a bootstrap component', link: '/how-to/implement-bootstrap-component' },
       { text: 'Use multiparty CKKS', link: '/how-to/use-multiparty-ckks' },
     ],
   },
@@ -245,20 +250,20 @@ const developerSidebar = [
     items: [
       { text: 'Value state and Eager execution', link: '/developer/compiler-state-and-eager-execution' },
       { text: 'Operation definitions and registration', link: '/developer/operation-registration-and-selection' },
-      { text: 'IR operations and implementations', link: '/developer/ir-operation-implementation-index' },
+      { text: 'Operations and implementations', link: '/developer/ir-operation-implementation-index' },
     ],
   },
   {
-    text: 'Programs and Compile',
+    text: 'Compiler',
     items: [
-      { text: 'IR, capture, and passes', link: '/developer/ir-capture-and-passes' },
-      { text: 'Materials and preparation', link: '/developer/materials-and-preparation' },
+      { text: 'Dialects, capture, and passes', link: '/developer/ir-capture-and-passes' },
+      { text: 'Materials and preparation functions', link: '/developer/materials-and-preparation' },
     ],
   },
   {
     text: 'Backend execution',
     items: [
-      { text: 'Linking, exec schedules, and the Runner', link: '/developer/linking-and-runner' },
+      { text: 'Lowering, linking, and the Runner', link: '/developer/linking-and-runner' },
       { text: 'Generated kernels and fusion', link: '/developer/compiled-execution-and-kernels' },
     ],
   },
@@ -269,12 +274,13 @@ const developerSidebar = [
       { text: 'RNS and NTT', link: '/developer/rns-and-ntt' },
       { text: 'Multiplication, key switching, and rescale', link: '/developer/multiplication-keyswitch-rescale' },
       { text: 'Compressed plaintext', link: '/developer/compressed-plaintext-internals' },
+      { text: 'CKKS bootstrap internals', link: '/developer/composable-ckks-bootstrap' },
     ],
   },
   {
     text: 'Runtime, storage, and communication',
     items: [
-      { text: 'Program files and the compile cache', link: '/developer/compilation-persistence' },
+      { text: 'The compile cache', link: '/developer/compilation-persistence' },
       { text: 'Compiled artifact format', link: '/developer/compiled-artifact-format' },
       { text: 'ValueStore format', link: '/developer/value-store-v1' },
       { text: 'Buffers and CUDA Graphs', link: '/developer/execution-buffers-and-cuda-graphs' },
@@ -290,12 +296,6 @@ const developerSidebar = [
       { text: 'Native operator workflow', link: '/developer/native-operator-workflow' },
       { text: 'Binary packaging', link: '/developer/binary-packaging-and-release' },
       { text: 'Documentation tooling', link: '/developer/documentation' },
-    ],
-  },
-  {
-    text: 'Experimental',
-    items: [
-      { text: 'CKKS bootstrapping', link: '/developer/composable-ckks-bootstrap' },
     ],
   },
 ]
@@ -475,15 +475,15 @@ export default defineConfig({
           ],
         },
         {
-          text: 'Programs and compilation',
+          text: 'Compilation',
           items: [
             {
-              text: 'Neutral IR programs',
-              link: '/concepts/neutral-ir-programs',
+              text: 'Compiler IR',
+              link: '/concepts/compiler-ir',
             },
             {
-              text: 'Open compiler stack',
-              link: '/concepts/open-compiler-stack',
+              text: 'Compile pipeline',
+              link: '/concepts/compile-pipeline',
             },
           ],
         },
@@ -505,6 +505,10 @@ export default defineConfig({
             {
               text: 'Evaluator operation transitions',
               link: '/concepts/ckks/evaluator-operation-transitions',
+            },
+            {
+              text: 'Ciphertext operators',
+              link: '/concepts/ckks/ciphertext-operators',
             },
             {
               text: 'Key lifecycle',

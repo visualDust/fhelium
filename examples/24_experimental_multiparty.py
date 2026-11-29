@@ -37,29 +37,30 @@ def announce(state: str, detail: str) -> None:
 
 def fixed_impulse(
     engine,
+    device: torch.device,
     *,
     coefficient: int,
     value: int,
 ) -> torch.Tensor:
-    """Return one fixed compact coefficient fixture on the engine device."""
+    """Return one fixed compact coefficient fixture on ``device``."""
 
     result = torch.zeros(
         engine.config.N,
         dtype=engine.dtype,
-        device=torch.get_default_device(),
+        device=device,
     )
     result[coefficient] = value
     return result
 
 
-def fixed_ternary(engine, *, shift: int) -> torch.Tensor:
-    """Return one fixed compact ternary fixture on the engine device."""
+def fixed_ternary(engine, device: torch.device, *, shift: int) -> torch.Tensor:
+    """Return one fixed compact ternary fixture on ``device``."""
 
     values = (
         torch.arange(
             engine.config.N,
             dtype=engine.dtype,
-            device=torch.get_default_device(),
+            device=device,
         )
         % 3
     ) - 1
@@ -72,6 +73,7 @@ def main() -> None:
     args = parser.parse_args()
 
     engine = make_engine(args)
+    device = torch.device(args.device)
 
     print(
         "Scope: arithmetic correctness with synthetic data, throwaway keys, "
@@ -91,7 +93,7 @@ def main() -> None:
 
     # Application-owned transition: CREATED -> CKG_COLLECTING.
     party_secret_shares = tuple(
-        mpc.sample_secret_share(engine) for _ in range(2)
+        mpc.sample_secret_share(engine, device=device) for _ in range(2)
     )
     announce(
         "CKG_COLLECTING",
@@ -112,7 +114,7 @@ def main() -> None:
     # Application-owned transition: CKG_COLLECTING -> PUBLIC_READY -> ACTIVE.
     # Protocol 1 is one round: every party receives the same common `a`, emits
     # one `b_i`, and the application aggregates only those public shares.
-    ckg_common_a = mpc.sample_common_uniform(engine, basis="Q")
+    ckg_common_a = mpc.sample_common_uniform(engine, basis="Q", device=device)
     ckg_shares = tuple(
         mpc.ckg_share(engine, secret_share, ckg_common_a)
         for secret_share in party_secret_shares
@@ -136,9 +138,11 @@ def main() -> None:
         engine,
         basis="QP",
         count=digit_count,
+        device=device,
     )
     rkg_ephemeral_by_party = tuple(
-        mpc.sample_secret_share(engine) for _ in party_secret_shares
+        mpc.sample_secret_share(engine, device=device)
+        for _ in party_secret_shares
     )
     rkg_round1_by_party = tuple(
         mpc.rkg_round1_share(
@@ -177,6 +181,7 @@ def main() -> None:
         engine,
         basis="QP",
         count=digit_count,
+        device=device,
     )
     rotation_shares = tuple(
         mpc.rotation_key_share(
@@ -199,6 +204,7 @@ def main() -> None:
         engine,
         basis="QP",
         count=digit_count,
+        device=device,
     )
     conjugation_shares = tuple(
         mpc.conjugation_key_share(
@@ -216,7 +222,9 @@ def main() -> None:
     announce("CONJUGATION:COMPLETE", "one conjugation-key request completed")
 
     # Public evaluation while the collective epoch remains ACTIVE.
-    positions = torch.arange(engine.num_slots, dtype=torch.float64)
+    positions = torch.arange(
+        engine.num_slots, dtype=torch.float64, device=device
+    )
     real = 0.008 * torch.sin(positions * 0.013) + 0.004 * torch.cos(
         positions * 0.007
     )
@@ -249,7 +257,7 @@ def main() -> None:
     # These opposite fixed impulses cancel in the fused arithmetic.  They are
     # small deterministic correctness fixtures.  They supply no smudging
     # distribution or privacy property.
-    p3_error0 = fixed_impulse(engine, coefficient=0, value=1)
+    p3_error0 = fixed_impulse(engine, device, coefficient=0, value=1)
     p3_error_by_party = (p3_error0, -p3_error0)
     p3_shares = tuple(
         mpc.unsafe_collective_decryption_share(
@@ -287,17 +295,19 @@ def main() -> None:
     # fixed ternary ephemerals and opposite component errors below exercise PCKS
     # arithmetic only.  They supply neither fresh randomness nor a privacy
     # property.
-    destination_secret = engine.create_secret_key(modulus_basis="QP")
+    destination_secret = engine.create_secret_key(
+        modulus_basis="QP", device=device
+    )
     destination_public = engine.create_public_key(destination_secret)
-    p4_error0 = fixed_impulse(engine, coefficient=0, value=1)
-    p4_error1 = fixed_impulse(engine, coefficient=1, value=-1)
+    p4_error0 = fixed_impulse(engine, device, coefficient=0, value=1)
+    p4_error1 = fixed_impulse(engine, device, coefficient=1, value=-1)
     p4_errors_by_party = (
         (p4_error0, p4_error1),
         (-p4_error0, -p4_error1),
     )
     p4_ephemeral_by_party = (
-        fixed_ternary(engine, shift=1),
-        fixed_ternary(engine, shift=2),
+        fixed_ternary(engine, device, shift=1),
+        fixed_ternary(engine, device, shift=2),
     )
     p4_shares = tuple(
         mpc.unsafe_public_key_switch_share(

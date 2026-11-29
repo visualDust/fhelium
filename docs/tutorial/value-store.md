@@ -21,7 +21,7 @@ The example verifies Tensor equality before and after replacement and prints the
 
 ## Security and other payloads
 
-Stored data is unencrypted. Typed SecretKey persistence requires `allow_secret=True`; sensitivity labels do not provide access control. The store also accepts a Compilation with `include_materials` selecting its saved Tensor bindings. That uses the same Program file codec as `fhelium.serialization.save_compilation`; see [Save and relink a Program](../how-to/save-and-relink-program.md). Arbitrary Tensor contents are not automatically classified as secret or public.
+Stored data is unencrypted. Typed SecretKey persistence requires `allow_secret=True`; sensitivity labels do not provide access control. Arbitrary Tensor contents are not automatically classified as secret or public.
 
 ::: details Source
 <<< @/../examples/11_value_store.py

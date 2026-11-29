@@ -57,18 +57,22 @@ def main() -> None:
     args = parser.parse_args()
     dist.init()
     try:
-        torch.set_default_device(dist.local_device())
+        device = dist.local_device()
         engine = Engine(
             args.preset,
             allow_automatic_key_generation=False,
         )
 
-        message_a = torch.linspace(-0.008, 0.011, 32, dtype=torch.float64)
-        message_b = torch.linspace(0.006, -0.004, 32, dtype=torch.float64)
+        message_a = torch.linspace(
+            -0.008, 0.011, 32, dtype=torch.float64, device=device
+        )
+        message_b = torch.linspace(
+            0.006, -0.004, 32, dtype=torch.float64, device=device
+        )
         addition_ranges = _limb_ranges(engine.config.num_q_primes)
 
         if dist.get_rank() == 0:
-            secret_key = engine.create_secret_key()
+            secret_key = engine.create_secret_key(device=device)
             public_key = engine.create_public_key(secret_key)
             relinearization_key = engine.create_relinearization_key(secret_key)
             ciphertext_a = engine.encrypt_message(message_a, public_key)

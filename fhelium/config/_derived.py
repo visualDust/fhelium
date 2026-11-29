@@ -1,6 +1,6 @@
 """Configuration facts derived once per CKKS parameter set.
 
-Program operations carry their CKKS parameters as JSON text. :func:`config_from_text` returns one :class:`CkksConfig` object per distinct text, so the facts that capture, lowering, selection and Backend preparation derive from the same parameters are stored once in :func:`derived_fact`'s table on that object.
+Compiler operations carry their CKKS parameters as JSON text. :func:`config_from_text` returns one :class:`CkksConfig` object per distinct text, so the facts that capture, lowering, selection and Backend preparation derive from the same parameters are stored once in :func:`derived_fact`'s table on that object.
 """
 
 from __future__ import annotations

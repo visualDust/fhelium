@@ -80,7 +80,7 @@ class NttContext:
         """Return native numerical tables in the selected row order and direction.
 
         Parameter generation belongs to this context. The returned Tensors can
-        be supplied directly or placed in a Program's external material table.
+        be supplied directly or bound as materials of a compiled function.
         """
         cache = self._tensor_operands
         identity = (prime_ids, inverse)

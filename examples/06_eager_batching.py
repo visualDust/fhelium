@@ -53,19 +53,19 @@ def matrix_and_vectors(
     batch_size: int,
     *,
     seed: int,
+    device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    row = torch.arange(size, dtype=torch.float64).view(-1, 1)
-    column = torch.arange(size, dtype=torch.float64).view(1, -1)
+    row = torch.arange(size, dtype=torch.float64, device=device).view(-1, 1)
+    column = torch.arange(size, dtype=torch.float64, device=device).view(1, -1)
     matrix = 0.018 * torch.sin((row + 1) * (column + 2) * 0.17)
     matrix += 0.007 * torch.cos((row + column + 1) * 0.23)
-    generator = torch.Generator(device=torch.get_default_device()).manual_seed(
-        seed
-    )
+    generator = torch.Generator(device=device).manual_seed(seed)
     vectors = (
         torch.randn(
             (batch_size, size),
             generator=generator,
             dtype=torch.float64,
+            device=device,
         )
         * 0.025
     )
@@ -170,10 +170,11 @@ def main() -> None:
     args = parser.parse_args()
 
     engine = make_engine(args)
-    if torch.get_default_device().type == "cuda":
+    device = torch.device(args.device)
+    if device.type == "cuda":
         # The shared synchronization helper and allocator statistics follow
         # the process-current CUDA device.
-        torch.cuda.set_device(torch.get_default_device())
+        torch.cuda.set_device(device)
     if args.size <= 0 or engine.num_slots % args.size != 0:
         parser.error(
             f"--size must be positive and divide num_slots={engine.num_slots}"
@@ -186,9 +187,9 @@ def main() -> None:
     if args.warmup < 0 or args.runs <= 0:
         parser.error("--warmup must be non-negative and --runs positive")
 
-    matrix, _ = matrix_and_vectors(args.size, 1, seed=700)
+    matrix, _ = matrix_and_vectors(args.size, 1, seed=700, device=device)
     transform = dense_transform(matrix, engine.num_slots)
-    secret_key = engine.create_secret_key()
+    secret_key = engine.create_secret_key(device=device)
     public_key = engine.create_public_key(secret_key)
     keys = EvaluationKeySet(
         engine.create_rotation_key(step, secret_key)
@@ -215,6 +216,7 @@ def main() -> None:
             args.size,
             batch_size,
             seed=700 + batch_size,
+            device=device,
         )
         source = engine.encrypt_message(
             periodic_slots(vectors, engine.num_slots),
@@ -256,16 +258,12 @@ def main() -> None:
             looped,
             warmup=args.warmup,
             runs=args.runs,
-            device=torch.get_default_device(),
+            device=device,
         )
         speedup = looped_ms / batched_ms
         faster_path = "batch" if speedup >= 1.0 else "loop"
-        batch_peak = peak_allocated_mib(
-            batched, device=torch.get_default_device()
-        )
-        loop_peak = peak_allocated_mib(
-            looped, device=torch.get_default_device()
-        )
+        batch_peak = peak_allocated_mib(batched, device=device)
+        loop_peak = peak_allocated_mib(looped, device=device)
         rows.append(
             [
                 batch_size,

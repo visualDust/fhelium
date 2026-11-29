@@ -10,9 +10,10 @@ Docs: [Diagnose a value-state mismatch](https://fhelium.550w.host/how-to/diagnos
 | `StateError: add operands disagree on depth: 0 and 1; align them before the operation` (also `prime_ids`, basis, domain, components) | Operands in different states | `mod_switch_to_depth(value, other.depth)` on the shallower operand; convert domains to match |
 | `ScaleMismatchError: add requires exactly equal scales: lhs.scale=..., rhs.scale=..., ratio=...` | Operands with different actual scales (`add`, `subtract`, `add_plaintext`, `sum_ciphertexts`, `sum_plaintext_products`) | Match rescale paths, or adjust one operand with `multiply_constant` and rescale |
 | `MaximumDepthError: Ciphertext modulus-chain depth is exhausted: depth=7, maximum_depth=7.` | More rescales than the preset provides | Larger-depth preset, fewer multiplicative levels, or bootstrapping |
-| `KeyError: 'No installed rotation-key path can realize step S'` | Rotation by step without an installed key, automatic generation disabled | Create `engine.create_rotation_key(S, sk)` and pass it (`rotate_with_key`) or install it |
-| `KeyError: 'No relinearization key is installed'` | `relinearize(v)` without a key | `engine.create_relinearization_key(sk)`, pass as second argument |
-| `RuntimeError: Secret-key generation is disabled` | Installed-key path needs a secret key | Create keys explicitly |
+| `KeyError: 'engine.keys has no rotation key path for step S; it holds rotation steps [...]'` | Rotation whose step has no key and no path over the held steps, automatic generation disabled | Add the key: `engine.keys.add(engine.create_rotation_key(S, sk))`, or `engine.create_keys(compiled.required_keys(x))` |
+| `KeyError: 'engine.keys has no RelinearizationKey for Q rows of depth d on DEVICE ...'` | Product or `relinearize(v)` without a key in `engine.keys`, generation disabled | `engine.keys.add(engine.create_relinearization_key(sk, device=...))` |
+| `ValueError: Operator operands belong to different Engines` / `This Ciphertext has no Engine` | Operator on values of two Engines, or on a loaded value | `engine.attach(ct)` binds a value to one Engine |
+| `RuntimeError: Secret-key generation is disabled` | A missing key would be generated, but the Engine has no secret key | Provision the keys in `engine.keys` before evaluation |
 | `ValueError: <op> requires <Key> material on cuda:N, but the selected key is on ...` | Key on another device | Create keys with `device=`, `.to(device)`, or `Engine(allow_automatic_key_replication=True)` |
 | `ValueError: The periodic message must admit a shorter encoded axis` | `prepare_compressed_plaintext` with a full-length message that does not tile | Pass the period (e.g. 16 values) or use an uncompressed plaintext |
 | `NativeExtensionError` on import or first operation | Native library missing or ABI mismatch with installed PyTorch | `python scripts/check_env.py`; reinstall a matching wheel ([Installation](https://fhelium.550w.host/tutorial/installation)) |
@@ -22,12 +23,12 @@ Docs: [Diagnose a value-state mismatch](https://fhelium.550w.host/how-to/diagnos
 
 | Message | Cause | Fix |
 | --- | --- | --- |
-| `Captured computation cannot branch on Tensor or ciphertext data` | `if`/`while` on decrypted, Tensor, or ciphertext data | Move the decision outside; branch on static metadata (`value.depth`) or a Python scalar argument |
-| `Captured computation cannot mutate bound object state` / `... bound mapping state` | Assigning an attribute or dict entry of a captured object | Set state before the call; return new values |
-| `<Type>.<method> cannot run inside a compiled computation; call it between compiled calls and pass the resulting values as arguments` | Residency manager, scope, controller, or lease called inside | Call between compiled calls, pass leased values |
-| `<role> requires an evaluation key` | A keyed operation without a key the capture can bind | Create the key and pass it to the operation or `fc.compile(..., keys=...)` |
-| `Captured functions cannot declare *args or **kwargs` | Variadic signature | Use explicit parameters |
-| `Operands disagree on scale; capture does not insert alignment` (also `depth`) | Mismatched operands | Align as in Eager |
+| `compile found <n> Engines reachable from the source and its arguments; select one with engine=` | Zero or several Engines among the arguments and the source's closure, globals, defaults, or instance | Pass `fc.compile(fn, engine=engine)` |
+| `compiled functions take at least one Ciphertext argument` | All arguments are plaintexts, Tensors, or scalars | Pass the encrypted input as an argument |
+| `captured outputs must be traced values, got <type>` (`TypeError`) | The function returns a captured key, plaintext, or Python object | Return ciphertexts computed from the arguments, in tuples or lists |
+| `Compiled argument <name> has unsupported type <type>` (`TypeError`) | An argument outside CKKS values, keys, Tensors, Engines, Python scalars, and containers of them | Pass that object through the closure or convert it |
+
+Capture runs the Python body once on traced ciphertexts: Python branches and loops are evaluated at capture time, and a Residency call or a branch on traced data inside the body does not become part of the schedule. Keep such decisions outside the compiled function.
 
 ## Compiled calls, cache, export, load
 
@@ -37,7 +38,8 @@ Docs: [Diagnose a value-state mismatch](https://fhelium.550w.host/how-to/diagnos
 | `stats()["cache"] == {'ineligible': 'Unsupported Python cache syntax: ImportFrom'}` | Source outside the cacheable subset (also `Unsupported method call: <name>`, `Unsupported external callable`, `Dynamic call targets are not cached`) | Optional: move imports and unsupported calls out of the function; otherwise each process captures again |
 | Many specializations, slow first calls | A scalar argument varies by value, or inputs at different depths | Pass varying values as Tensors/plaintexts; normalize depth |
 | `ExportError: Schedules with Python calls cannot be exported: ...` | Operation without a native implementation in the schedule | Remove the Python-only operation or keep the callable in-process |
-| `ExportError: ... the executable is lowered per input layout` | Lowering depends on runtime input layouts | Not exportable; use in-process compile |
+| `ValueError: a call cannot run on declared keys; ...` / `the specialization reads declared keys without data; ...` | A call reads keys from `engine.declare_key` | Declared keys are for `prepare` and `fc.export`; call with generated keys of the same role and layout |
+| `ExportError: material <sym> is a compact key; export expanded keys` | An example call read a compact key | Expand it with `KeySwitchKey.expand` before export; `fc.load` accepts compact keys |
 | `ValueError: No supplied key matches artifact keys <sym> (<role>)` | `fc.load(keys=...)` missing a key or wrong layout | Supply the key the exporter used (same step, depth layout); save keys with `fh.save_value` |
 | `Artifact identity mismatch: <field>` | Different FHElium native build, Triton, Torch ABI, or CUDA runtime between export and load | Load with the same build, or re-export |
 | `Unsupported artifact schema version in <path>` | Artifact from another FHElium version | Re-export |

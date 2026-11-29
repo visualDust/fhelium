@@ -12,12 +12,24 @@ from fhelium.algorithms.polynomial import (
 )
 
 COEFFICIENTS = (
-    0.01, 0.2, -0.3, 0.125, -0.0625, 0.03125, -0.015625,
-    0.0078125, -0.00390625, 0.001953125, -0.0009765625,
-    0.00048828125, -0.000244140625,
+    0.01,
+    0.2,
+    -0.3,
+    0.125,
+    -0.0625,
+    0.03125,
+    -0.015625,
+    0.0078125,
+    -0.00390625,
+    0.001953125,
+    -0.0009765625,
+    0.00048828125,
+    -0.000244140625,
 )
 POLYNOMIAL = Polynomial(
-    basis="power", coefficients=COEFFICIENTS, domain=(-1.0, 1.0),
+    basis="power",
+    coefficients=COEFFICIENTS,
+    domain=(-1.0, 1.0),
     name="dense-power-d12",
 )
 METHODS = {

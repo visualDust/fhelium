@@ -308,6 +308,9 @@ if(MSVC)
   string(REGEX REPLACE "(^|[ \t])(-gencode|--generate-code)(=|[ \t]+)[^ \t]+"
                        "" CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS}")
   string(STRIP "${CMAKE_CUDA_FLAGS}" CMAKE_CUDA_FLAGS)
+  # CCCL in CUDA 13 rejects the traditional MSVC preprocessor, which Torch also
+  # replaces for its C++ sources.
+  string(APPEND CMAKE_CUDA_FLAGS " -Xcompiler=/Zc:preprocessor")
 else()
   separate_arguments(_FHELIUM_TORCH_CUDA_FLAGS UNIX_COMMAND
                      "${CMAKE_CUDA_FLAGS}")

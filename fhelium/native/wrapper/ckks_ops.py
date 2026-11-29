@@ -3137,14 +3137,16 @@ def rotation_sum(
     output_domain: str,
     key_seeds: list[torch.Tensor],
     key_rounds: int,
-    remaining_q_count: int,
+    rescale: bool,
+    joint_drop_count: int,
+    joint_drop_is_prefix: bool,
 ) -> torch.Tensor:
     """
     Typed wrapper for ``fhelium_ckks_ops::rotation_sum``.
 
     Torch schema::
 
-        fhelium_ckks_ops::rotation_sum(Tensor[] sources, Tensor[] keys, int[] steps, Tensor?[] galois, Tensor?[] tables, str ntt_backend, int[] digits, int key_row_start, int key_p_row_start, int[] key_q_rows, str basis_conversion, int p_count, str moddown_rounding, str input_domain, str output_domain, Tensor[] key_seeds, int key_rounds, int remaining_q_count) -> Tensor
+        fhelium_ckks_ops::rotation_sum(Tensor[] sources, Tensor[] keys, int[] steps, Tensor?[] galois, Tensor?[] tables, str ntt_backend, int[] digits, int key_row_start, int key_p_row_start, int[] key_q_rows, str basis_conversion, int p_count, str moddown_rounding, str input_domain, str output_domain, Tensor[] key_seeds, int key_rounds, bool rescale, int joint_drop_count, bool joint_drop_is_prefix) -> Tensor
 
     Args:
         sources: list[torch.Tensor].
@@ -3164,7 +3166,9 @@ def rotation_sum(
         output_domain: str.
         key_seeds: list[torch.Tensor].
         key_rounds: int.
-        remaining_q_count: int.
+        rescale: bool.
+        joint_drop_count: int.
+        joint_drop_is_prefix: bool.
 
     Returns: torch.Tensor.
     """
@@ -3187,7 +3191,9 @@ def rotation_sum(
         output_domain,
         key_seeds,
         key_rounds,
-        remaining_q_count,
+        rescale,
+        joint_drop_count,
+        joint_drop_is_prefix,
     )
 
 
@@ -3354,14 +3360,16 @@ def rotation_sum_finish_(
     output_domain: str,
     key_seeds: list[torch.Tensor],
     key_rounds: int,
-    remaining_q_count: int,
+    rescale: bool,
+    joint_drop_count: int,
+    joint_drop_is_prefix: bool,
 ) -> torch.Tensor:
     """
     Typed wrapper for ``fhelium_ckks_ops::rotation_sum_finish_``.
 
     Torch schema::
 
-        fhelium_ckks_ops::rotation_sum_finish_(Tensor(a!) ordinary, Tensor(b!) products, Tensor?[] tables, str ntt_backend, int[] digits, int key_row_start, int key_p_row_start, int[] key_q_rows, str basis_conversion, int p_count, str moddown_rounding, str input_domain, str output_domain, Tensor[] key_seeds, int key_rounds, int remaining_q_count) -> Tensor
+        fhelium_ckks_ops::rotation_sum_finish_(Tensor(a!) ordinary, Tensor(b!) products, Tensor?[] tables, str ntt_backend, int[] digits, int key_row_start, int key_p_row_start, int[] key_q_rows, str basis_conversion, int p_count, str moddown_rounding, str input_domain, str output_domain, Tensor[] key_seeds, int key_rounds, bool rescale, int joint_drop_count, bool joint_drop_is_prefix) -> Tensor
 
     Args:
         ordinary: torch.Tensor (modified in-place).
@@ -3379,7 +3387,9 @@ def rotation_sum_finish_(
         output_domain: str.
         key_seeds: list[torch.Tensor].
         key_rounds: int.
-        remaining_q_count: int.
+        rescale: bool.
+        joint_drop_count: int.
+        joint_drop_is_prefix: bool.
 
     Returns: torch.Tensor.
     """
@@ -3400,7 +3410,9 @@ def rotation_sum_finish_(
         output_domain,
         key_seeds,
         key_rounds,
-        remaining_q_count,
+        rescale,
+        joint_drop_count,
+        joint_drop_is_prefix,
     )
 
 
@@ -3420,7 +3432,9 @@ def rotation_sum_finish_out_(
     output_domain: str,
     key_seeds: list[torch.Tensor],
     key_rounds: int,
-    remaining_q_count: int,
+    rescale: bool,
+    joint_drop_count: int,
+    joint_drop_is_prefix: bool,
     out: torch.Tensor,
     workspace: torch.Tensor | None = None,
 ) -> None:
@@ -3429,7 +3443,7 @@ def rotation_sum_finish_out_(
 
     Torch schema::
 
-        fhelium_ckks_ops::rotation_sum_finish_out_(Tensor(a!) ordinary, Tensor(b!) products, Tensor?[] tables, str ntt_backend, int[] digits, int key_row_start, int key_p_row_start, int[] key_q_rows, str basis_conversion, int p_count, str moddown_rounding, str input_domain, str output_domain, Tensor[] key_seeds, int key_rounds, int remaining_q_count, Tensor(c!) out, Tensor(d!)? workspace=None) -> ()
+        fhelium_ckks_ops::rotation_sum_finish_out_(Tensor(a!) ordinary, Tensor(b!) products, Tensor?[] tables, str ntt_backend, int[] digits, int key_row_start, int key_p_row_start, int[] key_q_rows, str basis_conversion, int p_count, str moddown_rounding, str input_domain, str output_domain, Tensor[] key_seeds, int key_rounds, bool rescale, int joint_drop_count, bool joint_drop_is_prefix, Tensor(c!) out, Tensor(d!)? workspace=None) -> ()
 
     Args:
         ordinary: torch.Tensor (modified in-place).
@@ -3447,7 +3461,9 @@ def rotation_sum_finish_out_(
         output_domain: str.
         key_seeds: list[torch.Tensor].
         key_rounds: int.
-        remaining_q_count: int.
+        rescale: bool.
+        joint_drop_count: int.
+        joint_drop_is_prefix: bool.
         out: torch.Tensor (modified in-place).
         workspace: torch.Tensor | None (modified in-place).
 
@@ -3470,7 +3486,9 @@ def rotation_sum_finish_out_(
         output_domain,
         key_seeds,
         key_rounds,
-        remaining_q_count,
+        rescale,
+        joint_drop_count,
+        joint_drop_is_prefix,
         out,
         workspace,
     )
@@ -3492,14 +3510,16 @@ def rotation_sum_finish_workspace_bytes(
     output_domain: str,
     key_seeds: list[torch.Tensor],
     key_rounds: int,
-    remaining_q_count: int,
+    rescale: bool,
+    joint_drop_count: int,
+    joint_drop_is_prefix: bool,
 ) -> int:
     """
     Typed wrapper for ``fhelium_ckks_ops::rotation_sum_finish_workspace_bytes``.
 
     Torch schema::
 
-        fhelium_ckks_ops::rotation_sum_finish_workspace_bytes(Tensor ordinary, Tensor products, Tensor?[] tables, str ntt_backend, int[] digits, int key_row_start, int key_p_row_start, int[] key_q_rows, str basis_conversion, int p_count, str moddown_rounding, str input_domain, str output_domain, Tensor[] key_seeds, int key_rounds, int remaining_q_count) -> int
+        fhelium_ckks_ops::rotation_sum_finish_workspace_bytes(Tensor ordinary, Tensor products, Tensor?[] tables, str ntt_backend, int[] digits, int key_row_start, int key_p_row_start, int[] key_q_rows, str basis_conversion, int p_count, str moddown_rounding, str input_domain, str output_domain, Tensor[] key_seeds, int key_rounds, bool rescale, int joint_drop_count, bool joint_drop_is_prefix) -> int
 
     Args:
         ordinary: torch.Tensor.
@@ -3517,7 +3537,9 @@ def rotation_sum_finish_workspace_bytes(
         output_domain: str.
         key_seeds: list[torch.Tensor].
         key_rounds: int.
-        remaining_q_count: int.
+        rescale: bool.
+        joint_drop_count: int.
+        joint_drop_is_prefix: bool.
 
     Returns: int.
     """
@@ -3538,7 +3560,9 @@ def rotation_sum_finish_workspace_bytes(
         output_domain,
         key_seeds,
         key_rounds,
-        remaining_q_count,
+        rescale,
+        joint_drop_count,
+        joint_drop_is_prefix,
     )
 
 
@@ -3560,7 +3584,9 @@ def rotation_sum_out(
     output_domain: str,
     key_seeds: list[torch.Tensor],
     key_rounds: int,
-    remaining_q_count: int,
+    rescale: bool,
+    joint_drop_count: int,
+    joint_drop_is_prefix: bool,
     out: torch.Tensor,
 ) -> None:
     """
@@ -3568,7 +3594,7 @@ def rotation_sum_out(
 
     Torch schema::
 
-        fhelium_ckks_ops::rotation_sum_out(Tensor[] sources, Tensor[] keys, int[] steps, Tensor?[] galois, Tensor?[] tables, str ntt_backend, int[] digits, int key_row_start, int key_p_row_start, int[] key_q_rows, str basis_conversion, int p_count, str moddown_rounding, str input_domain, str output_domain, Tensor[] key_seeds, int key_rounds, int remaining_q_count, Tensor(a!) out) -> ()
+        fhelium_ckks_ops::rotation_sum_out(Tensor[] sources, Tensor[] keys, int[] steps, Tensor?[] galois, Tensor?[] tables, str ntt_backend, int[] digits, int key_row_start, int key_p_row_start, int[] key_q_rows, str basis_conversion, int p_count, str moddown_rounding, str input_domain, str output_domain, Tensor[] key_seeds, int key_rounds, bool rescale, int joint_drop_count, bool joint_drop_is_prefix, Tensor(a!) out) -> ()
 
     Args:
         sources: list[torch.Tensor].
@@ -3588,7 +3614,9 @@ def rotation_sum_out(
         output_domain: str.
         key_seeds: list[torch.Tensor].
         key_rounds: int.
-        remaining_q_count: int.
+        rescale: bool.
+        joint_drop_count: int.
+        joint_drop_is_prefix: bool.
         out: torch.Tensor (modified in-place).
 
     Returns: None.
@@ -3612,7 +3640,9 @@ def rotation_sum_out(
         output_domain,
         key_seeds,
         key_rounds,
-        remaining_q_count,
+        rescale,
+        joint_drop_count,
+        joint_drop_is_prefix,
         out,
     )
 
@@ -3623,7 +3653,6 @@ def rotation_sum_table_set(
     log_n: int,
     q_prime_ids: list[int],
     p_prime_ids: list[int],
-    next_prime_ids: list[int],
     rounding: str,
 ) -> tuple[list[str], list[torch.Tensor]]:
     """
@@ -3631,7 +3660,7 @@ def rotation_sum_table_set(
 
     Torch schema::
 
-        fhelium_ckks_ops::rotation_sum_table_set(Tensor parameters, int[] moduli, int log_n, int[] q_prime_ids, int[] p_prime_ids, int[] next_prime_ids, str rounding) -> (str[], Tensor[])
+        fhelium_ckks_ops::rotation_sum_table_set(Tensor parameters, int[] moduli, int log_n, int[] q_prime_ids, int[] p_prime_ids, str rounding) -> (str[], Tensor[])
 
     Args:
         parameters: torch.Tensor.
@@ -3639,20 +3668,13 @@ def rotation_sum_table_set(
         log_n: int.
         q_prime_ids: list[int].
         p_prime_ids: list[int].
-        next_prime_ids: list[int].
         rounding: str.
 
     Returns: tuple[list[str], list[torch.Tensor]].
     """
     _require_native()
     return torch.ops.fhelium_ckks_ops.rotation_sum_table_set(
-        parameters,
-        moduli,
-        log_n,
-        q_prime_ids,
-        p_prime_ids,
-        next_prime_ids,
-        rounding,
+        parameters, moduli, log_n, q_prime_ids, p_prime_ids, rounding
     )
 
 

@@ -33,7 +33,7 @@ release-output/
 downloads/
 eggs/
 .eggs/
-lib/
+/lib/
 lib64/
 parts/
 sdist/
@@ -205,3 +205,4 @@ cython_debug/
 
 # Local agent/dev notes (not tracked)
 dev-docs/
+fhelium/_mlir/

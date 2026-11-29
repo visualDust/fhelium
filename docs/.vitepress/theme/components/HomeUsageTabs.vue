@@ -51,7 +51,7 @@ print(y.depth, y.scale)`,
     label: 'Compile',
     title: 'Compile the same code into a schedule',
     description:
-      'The first call captures a Program, applies the default passes, and links an exec schedule; later calls with the same signature run that schedule.',
+      'The first call captures an MLIR module, runs the default passes, lowers and links it into a schedule; later calls with the same signature run that schedule.',
     link: 'Open tutorial',
     href: '/tutorial/compile-layer',
     code: `from fhelium import compile as fc

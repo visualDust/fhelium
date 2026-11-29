@@ -33,4 +33,13 @@ elseif(FHELIUM_BUILD_HIP)
     cuda_info "${CMAKE_CURRENT_SOURCE_DIR}/csrc/runtime/hip_info.cpp" cuda)
 endif()
 
+# MLIR compiler and its Python package fhelium._mlir.
+if(SKBUILD_STATE STREQUAL "editable")
+  set(FHELIUM_MLIR_PYTHON_INSTALL_DIR
+      "${CMAKE_CURRENT_SOURCE_DIR}/fhelium/_mlir")
+elseif(SKBUILD)
+  set(FHELIUM_MLIR_PYTHON_INSTALL_DIR "_mlir")
+endif()
+add_subdirectory(csrc/compiler)
+
 fhelium_finalize_native_install()

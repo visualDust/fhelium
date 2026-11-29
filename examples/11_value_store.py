@@ -37,7 +37,9 @@ def main() -> None:
     )
     args = parser.parse_args()
     engine = make_engine(args)
-    message = small_complex_vector(engine.num_slots, seed=10)
+    message = small_complex_vector(
+        engine.num_slots, seed=10, device=args.device
+    )
     source = engine.encrypt_message(message)
     replacement = engine.negate(source)
     context = (

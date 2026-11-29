@@ -99,8 +99,6 @@ component count, polynomial domain, residue representation, and scale
 
 Use those fields when debugging a schedule. A tensor with the expected shape but the wrong domain or Montgomery representation is not a compatible operand.
 
-For represented programs, the Compile stack can insert relinearization automatically. [Compose and execute a pipeline from built-in Compile passes](compose-and-execute-compile-pipeline.md) shows `InsertRelinearizationPass` placing the operation in a transformed Program.
-
 ::: details Source
 <<< @/../examples/04_eager_ntt_reuse.py
 :::

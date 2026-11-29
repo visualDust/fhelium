@@ -17,11 +17,11 @@ If you use FHElium as software, please cite the repository, see also [`CITATION.
 
 ```bibtex
 @misc{gong2026fhelium,
-  title        = {FHElium: A Cross-Stack CKKS Research Framework for CPU and CUDA},
+  title        = {FHElium: A Cross-Stack CKKS Research Framework},
   author       = {Gong, Zhaoting and Liang, Jiaming and Ran, Ran and Wen, Wujie},
   year         = {2026},
   month        = jul,
-  note         = {Version 0.10.0},
+  note         = {Version 0.60.0},
   url          = {https://github.com/VisualDust/fhelium}
 }
 ```

@@ -1,6 +1,6 @@
 # Eager, Compile, and native execution
 
-FHElium provides two ways to run CKKS computations. **Eager** executes an operation when an `Engine` method is called. **Compile** represents a computation as an intermediate representation (IR), transforms that Program, and links it into a `ProgramExecutable`. Compile offers equally supported manual Program/Compilation/Pipeline execution and callable specialization over the same machinery. Eager and Compile manage CKKS state at different times, but both select implementations from the same Backend registry and supply those implementations with Tensor payloads and arithmetic resources.
+FHElium provides two ways to run CKKS computations. **Eager** executes an operation when an `Engine` method is called. **Compile** captures a function of Engine calls as an MLIR module, transforms and lowers it with a pass pipeline, and links it into one Runner schedule per call signature. Eager and Compile manage CKKS state at different times, but both select implementations from the same Backend registry and supply those implementations with Tensor payloads and arithmetic resources.
 
 An implementation may perform a whole CKKS operation or a composition of lower-level residue number system (RNS) and number-theoretic transform (NTT) operations. Implementations that reach FHElium's native arithmetic call typed Python wrappers over registered PyTorch operators. PyTorch then selects the CPU or CUDA implementation from the operand Tensor's dispatch key.
 
@@ -14,17 +14,16 @@ graph TB
         ENGINE --> ECALL --> EDISP
     end
     subgraph Compile
-        MANUAL[Manual Program and Compilation]
-        CALLABLE[Callable capture and specialization]
+        CALLABLE[fhelium.compile.compile<br/>specialization per call signature]
         CACHE[(Specialization cache<br/>resident or on disk)]
-        INPUT[Captured or constructed Program]
-        PASSES[Caller-composed passes<br/>state, lowering, scheduling, selection]
-        LINK[Backend linking<br/>lower selected implementations<br/>to exec instructions]
+        INPUT[Captured fhelium_ckks module]
+        PASSES[Pass pipeline<br/>state, preparation outlining]
+        LOWER[Hoist rotations, lower to RNS/NTT,<br/>fuse residue arithmetic]
+        LINK[Link implementations<br/>to exec fragments]
         EXEC[Exec schedule]
         CALLABLE --> CACHE
         CACHE -->|miss| INPUT
-        MANUAL --> INPUT
-        INPUT --> PASSES --> LINK --> EXEC
+        INPUT --> PASSES --> LOWER --> LINK --> EXEC
         EXEC -. store .-> CACHE
     end
     IMPL[Registered Backend implementation<br/>Tensor payloads + bound resources]
@@ -42,7 +41,6 @@ graph TB
     CUDA[CUDA kernels<br/>RNS, NTT, key switch, rescale]
 
     APP --> ENGINE
-    APP --> MANUAL
     APP --> CALLABLE
     EDISP --> IMPL
     IMPL --> PYALG --> WRAP --> OPS --> DISP --> LIB
@@ -57,7 +55,7 @@ graph TB
     LIB -->|CUDA tensor| GPU --> CUDA
 ```
 
-Eager direct dispatch and Compile Program execution are independent entry paths. Their common execution interface is the registered Backend implementation. Below that interface, the same `torch.ops` schema serves CPU and CUDA. Each registered kernel is a public function of the native library `libfhelium`, which C++ applications call directly. Tensor placement is the dispatch input: ordinary operations do not copy an operand between CPU and CUDA to satisfy a call.
+Eager direct dispatch and compiled execution are independent entry paths. Their common execution interface is the registered Backend implementation. Below that interface, the same `torch.ops` schema serves CPU and CUDA. Each registered kernel is a public function of the native library `libfhelium`, which C++ applications call directly. Tensor placement is the dispatch input: ordinary operations do not copy an operand between CPU and CUDA to satisfy a call.
 
 ## Stack by layer
 
@@ -65,9 +63,9 @@ Eager direct dispatch and Compile Program execution are independent entry paths.
 | --- | --- | --- |
 | Runtime values | `fhelium.values` | Carry Tensor payloads and represented CKKS state at public interfaces |
 | Eager use model | `fhelium.eager.Engine` | Apply the called operation's metadata transition, select device-local resources from operand placement, and invoke one registered implementation without an SSA graph |
-| Compile use model | `fhelium.ir`, `fhelium.compile` | Represent partially specified Programs; capture source; analyze, transform, lower, schedule, and assign implementations through caller-composed passes |
-| Program linking and execution | Backend-stage passes and `ProgramExecutable` | Resolve every executable operation, bind materials and resources, translate the Program into an exec schedule that a native Runner executes over Tensor payloads, and reconstruct declared public outputs |
-| Shared Backend interface | `OperationBackend`, `OperationImplementationRegistry`, and `BackendWorkspace` | Own the implementation registry, named non-Tensor handles, and optional handle materialization; Compilation owns Tensor materials |
+| Compile use model | `fhelium.compile`, `fhelium._mlir` | Capture functions as `fhelium_ckks` modules, run pass pipelines, lower CKKS operations to RNS and NTT operations, and fuse residue arithmetic |
+| Linking and execution | `fhelium.compile.mlir`, `fhelium.backend.schedule`, `fhelium.backend.runner` | Resolve every lowered operation to a Backend implementation, bind tables and materials, compose one exec schedule that a native Runner executes over Tensor payloads, and restore the output structure |
+| Shared Backend interface | `OperationBackend`, `OperationImplementationRegistry`, and `BackendWorkspace` | Own the implementation registry, named non-Tensor handles, and the device resources from which tables are read |
 | CKKS and arithmetic implementations | `fhelium.backend.ckks`, `fhelium.backend.rns`, `fhelium.backend.ntt` | Execute whole CKKS operations or lower-level RNS/NTT compositions with concrete parameter, table, key, and index resources |
 | Python/native bridge | Generated modules in `fhelium.native.wrapper` | Present typed Python call signatures and invoke registered `torch.ops.fhelium_*` operators |
 | Native operator ABI | `TORCH_LIBRARY_FRAGMENT` schemas in `csrc/torchops` | Define names, arguments, returns, mutation aliases, and the common CPU/CUDA operator surface; register the libfhelium function of the same name as the kernel |
@@ -89,11 +87,9 @@ This route resolves and executes one graph-free operation call. A whole-operatio
 
 ### Compile
 
-Compile begins with a captured, parsed, or programmatically constructed `Program`. Its SSA value types may leave depth, scale, prime identity, domain, basis, or representation state unknown until a pass assigns or transforms that information. Caller-composed passes can preserve a CKKS operation for a whole-operation implementation or lower it to registered RNS/NTT operations.
+Compile captures a function by calling it once on traced ciphertexts and recording each Engine call as an `fhelium_ckks` operation whose types carry the value state that Eager computes. The pass pipeline assigns state that logical operations leave unassigned and outlines the ciphertext-independent work into a preparation function. Rotation hoisting, `fhelium-lower-ckks-to-rns`, and `fhelium-fuse-rns` then rewrite the CKKS operations into RNS and NTT operations and fused regions; key switches can remain whole CKKS operations.
 
-Manual Compile runs `Pipeline.run(compilation)` and links the resulting Compilation. Callable Compile captures or accepts a Program, specializes input facts, runs the same pass machinery, and retains linked specializations for repeated calls. `default_lower_and_fuse_pipeline` is the common editable recipe; both routes can provide their own pipelines and Backend implementations.
-
-`OperationBackend.link(compilation)` runs Compile-owned linking passes on fresh workspace and binding mappings. They resolve Tensor facts and implementations, initialize non-Tensor resources, bind material references, and construct a `ProgramExecutable`. Its Runner executes the lowered schedule of the selected implementations, including supported structured control flow. Input and output adapters apply the declared public value interface when invoked; incomplete output state can remain an execution-time error. See [Linking, exec schedules, and the Runner](linking-and-runner.md) for the preparation sequence and lifetime rules.
+Linking lowers each operation through the Backend implementation that the registry resolves for it into an exec fragment, composes the fragments into one schedule, and builds a native Runner for it. A compiled callable keeps one such specialization per call signature and stores it in the persistent cache. See [Dialects, capture, and passes](ir-capture-and-passes.md) and [Lowering, linking, and the Runner](linking-and-runner.md).
 
 ### Shared implementation and native path
 
@@ -263,7 +259,7 @@ graph TD
     DATA --> CO
 ```
 
-Eager obtains the result state from the called operation's semantics. Compile obtains it from the Program result type produced by its passes. Backend and native code receive the selected Tensor payloads and resources in either case. For standard RNS addition, CPU and CUDA produce residues in `[0, q_i)`. The functional schema allocates new output; the trailing-underscore schema mutates only its annotated destination.
+Eager obtains the result state from the called operation's semantics. Compile obtains it from the MLIR result type inferred during capture and lowering. Backend and native code receive the selected Tensor payloads and resources in either case. For standard RNS addition, CPU and CUDA produce residues in `[0, q_i)`. The functional schema allocates new output; the trailing-underscore schema mutates only its annotated destination.
 
 ## Native operator families
 
@@ -303,7 +299,7 @@ graph LR
     SO --> MF
 ```
 
-`FHELIUM_NATIVE_BACKENDS` accepts:
+`FHELIUM_NATIVE_BACKENDS`, a CMake option passed through `CMAKE_ARGS` ([Environment variables](../api/environment-variables.md#build)), accepts:
 
 - `AUTO`: follow the selected Torch package;
 - `CPU`: compile CPU implementations and exclude CUDA sources/toolkit discovery;
@@ -318,7 +314,7 @@ CPU targets link `torch_cpu` and `c10`. CUDA-enabled targets additionally link t
 
 `fhelium.native.runtime` locates the `_ops` binary for the current CPython extension suffix and its adjacent build manifest before registering operators. The manifest is compared with the running environment, including project and Python identity, pinned Torch build, Torch CUDA variant, C++ ABI, and compiled backend set. A mismatch fails before Eager or a linked executable uses a native operator.
 
-After validation, `torch.ops.load_library` installs the schemas and backend registrations into the process. Loading `_ops` also loads `libfhelium` through the module's runtime search path on Linux and through the DLL directory that the loader adds on Windows. An Eager operation or `ProgramExecutable` then requires the matching native backend for its selected Tensor device. This separates two questions:
+After validation, `torch.ops.load_library` installs the schemas and backend registrations into the process. Loading `_ops` also loads `libfhelium` through the module's runtime search path on Linux and through the DLL directory that the loader adds on Windows. An Eager operation or compiled schedule then requires the matching native backend for its selected Tensor device. This separates two questions:
 
 1. whether this binary is ABI-compatible with the running Python and Torch;
 2. whether it contains an implementation for the requested tensor device.
@@ -331,8 +327,8 @@ The separate `fhelium.native.cuda.cuda_info` extension reports CUDA device and p
 - **PyTorch-owned allocation:** functional outputs use ATen allocation on the operand device; in-place schemas preserve annotated storage.
 - **PyTorch-owned parallel context:** CPU work uses Torch intra-op execution; CUDA work uses the current PyTorch CUDA stream.
 - **Arithmetic data:** modulus parameters, twiddles, schedules, indices, and key digits enter native execution as Tensor arguments.
-- **Use-model-owned CKKS semantics:** native operators return or mutate Tensors. Eager methods apply immediate metadata transitions; Compile passes represent and transform state in Program values. Backend execution consumes the resulting concrete operation and resources.
-- **Shared implementation interface:** Eager direct calls and linked Programs invoke the same registered Backend implementations. CPU/CUDA registrations implement one stable `torch.ops` schema, and each registration is the `libfhelium` function that C++ applications call.
+- **Use-model-owned CKKS semantics:** native operators return or mutate Tensors. Eager methods apply immediate metadata transitions; Compile records and transforms state in MLIR value types. Backend execution consumes the resulting concrete operation and resources.
+- **Shared implementation interface:** Eager direct calls and compiled schedules invoke the same registered Backend implementations. CPU/CUDA registrations implement one stable `torch.ops` schema, and each registration is the `libfhelium` function that C++ applications call.
 
 ## Continue
 

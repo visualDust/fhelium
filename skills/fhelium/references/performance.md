@@ -54,7 +54,7 @@ Encrypted model inference is usually bounded by the bytes of plaintext weights a
 - Streaming weights. Stream layer weights from pinned host memory with `fhelium.runtime.DoubleBuffer`: one buffer ahead brings a layer close to `max(transfer, compute)`. A deeper window (`count > 2`) adds memory and gains nothing unless transfer-bound and compute-bound layers alternate. `DoubleBuffer` moves values in the form the code wrote them, so compact keys stay compact and expanded keys stay expanded.
 - Streaming keys. Moving keys inside the compiled function (`key.to(device)`) is a schedule transfer; such specializations run without CUDA Graphs (host inputs). When transfer-bound, compact keys halve the transferred bytes and are the largest single gain. When keys of a hoisted rotation are needed together at the start of a request, prefetch them during the previous request rather than one key ahead.
 - Sizing rule. Transfer hides behind compute when the compute time per weight byte exceeds the transfer time per byte, that is, when the reuse factor of each streamed byte (ciphertexts or requests that read it per transfer) exceeds about `HBM bandwidth / PCIe bandwidth`. Batching more ciphertexts per streamed layer raises the reuse factor.
-- Export. With `fc.export(..., weights="raw")` (default) the artifact stores cleartext weights and encodes them at load; `weights="embedded"` stores encoded plaintexts, so the file carries the byte sizes above.
+- Export. The artifact embeds the encoded plaintexts that the preparation function computes and the Tensors the function reads, so the file carries the byte sizes above; keys stay out of it.
 
 ## Mechanisms by dominant cost
 

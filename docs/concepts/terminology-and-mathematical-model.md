@@ -39,7 +39,7 @@ A **slot** is one packed complex message position. Applications decide how vecto
 | `Preset` | A reviewed named recipe that resolves to a `CkksConfig` containing prime values. Its name records slot capacity, default-scale target, maximum public depth, and the default Engine residue dtype selected by its primes. |
 | `CkksConfig` | The immutable CKKS parameter set: ring, ordered Q primes, per-depth active Q bases and default scales, P special primes, Galois generator, Gaussian error standard deviation, security category, and budget-enforcement policy. |
 | `RnsExecutionFormat` | The device-local residue dtype and Montgomery radix selected from the configured prime values, optionally constrained by an expert Engine override. |
-| `fhelium.eager.Engine` | The process-local eager evaluator. It selects an RNS execution format, lazily creates device resources, owns installed keys, and invokes registered implementations. |
+| `fhelium.eager.Engine` | The process-local eager evaluator. It selects an RNS execution format, lazily creates device resources, selects evaluation keys from its key set `engine.keys`, and invokes registered implementations. |
 
 Runtime values and keys do not store a parameter-set identifier. The caller retains provenance and supplies mathematically compatible configurations, values, and keys.
 
@@ -512,15 +512,15 @@ Collective-decryption shares fuse into an output under the experimental module's
 | `CopyHandle` | Handle for one reusable-buffer copy. It retains source storage and exposes event-based completion and stream-wait operations. |
 | Eager execution | Immediate operation dispatch using the supplied values and execution resources. |
 | CUDA Graph | Captured fixed GPU schedule replayed with stable addresses. A compiled specialization captures each Graph segment of its schedule; `CudaGraphProgram` captures a deterministic process-local callable with fixed value signatures. |
-| Exec schedule | The linked form of a Program: buffers with storage classes and static layouts, host registers, and instructions for operator calls, kernel launches, views, copies, collectives, calls, branches, and loops. |
+| Exec schedule | The linked form of a compiled function: buffers with storage classes and static layouts, host registers, and instructions for operator calls, kernel launches, views, copies, collectives, calls, branches, and loops. |
 | Runner | The native executor of an exec schedule, available from Python and C++. |
 | Graph segment | A maximal run of capture-safe instructions at the top level of an exec schedule, captured and replayed as one CUDA Graph. |
 | Shared arena | One device buffer per CUDA device that holds the temporaries of every compiled function on that device at planned offsets. |
 | Output region | Runner-owned storage at fixed addresses that holds Graph results; a result the caller still references moves to fresh storage before the region is written again. |
 | Compiled execution memory | Device memory of the shared arena and the CUDA Graph pool, reported by `compiled_execution_bytes(device)` and counted in Residency budgets. |
 | Borrowed output | Output backed by storage retained and reused by a manual CUDA Graph program. A later replay may overwrite it; an owned copy is required for retention. |
-| Compiled artifact | A file written by `fhelium.compile.export` with the linked schedules, kernel images, constants, table recipes, and stored weights of a compiled callable's specializations. It is loaded with caller keys in Python or C++. |
-| Value store | A local repository, `fhelium.store.ValueStore`, of values and Compilations under logical names with immutable generations. |
+| Compiled artifact | A file written by `fhelium.compile.export` with the planned schedules, kernel images, constants, table recipes, and embedded materials of a compiled callable's specializations. It is loaded with caller keys in Python or C++. |
+| Value store | A local repository, `fhelium.store.ValueStore`, of values under logical names with immutable generations. |
 
 **Residency** is process-local management of logical FHElium values and their concrete storage locations. Reusable buffers and CUDA Graph programs retain ownership of their fixed storage.
 
@@ -541,23 +541,24 @@ Collective-decryption shares fuse into an output under the experimental module's
 
 | Term | Definition |
 | --- | --- |
-| `Program` | Source-independent `fhelium.ir.Program` containing one structurally valid mixed-dialect xDSL module. Consumers separately check semantic completeness, CKKS consistency, Backend coverage, and executable readiness. |
-| `Compilation` | A Program together with a Compile workspace, ordered pass reports, and one `material_bindings` dictionary shared by successive passes. |
-| Material binding | An assignment from a Program symbol to a live Tensor payload. Descriptions communicate purpose; the binding supplies numerical data used by operations. |
-| Specialization | A prepared input variant containing its source and transformed Compilations, selected Backend, and linked executable. Its call signature, made of input metadata, CKKS state, and Python scalar values, selects its reuse; ordinary input Tensor contents may change. |
-| Compile | Capture, Program transformation and callable preparation, with pass reports retained alongside the represented computation. |
-| Compiled callable | The result of `@fc.compile`: a `CompiledCallable` whose call prepares a missing specialization before executing it and reuses the resident executable afterwards. |
-| Compile cache | The on-disk store of prepared specializations, keyed by function source or captured Program, that lets a new process skip capture or linking. |
-| Pass / pipeline | A pass analyzes or transforms recognized Program patterns. A pipeline is a caller-selected ordered pass sequence; unmatched or extension operations may remain. |
-| Backend | `OperationBackend` owns an operation registry and an immutable resource workspace. Compile prepares and links the executable against those implementations and resources; `backend.link(compilation)` provides a direct entry to that linking procedure. Implementations may invoke native operations or generate kernels for selected fusion regions. |
+| Captured module | The MLIR module that capture records for one call: an `@entry` function of `fhelium_ckks` operations on the call's Ciphertext arguments, held by a `CapturedFunction` with its material bindings. |
+| Material | A value a compiled function reads without receiving it as a Ciphertext argument, such as an evaluation key, a public Tensor, a fixed plaintext, or a process group. A `fhelium_ckks.material` operation names it by symbol. |
+| Preparation function | The function `@entry_prepare` that preparation outlining moves the ciphertext-independent operations into; its results are the prepared materials `prepared_<i>`. |
+| Specialization | The compiled form of one call signature: its captured module, prepared materials, linked function, planned schedule, and material guard. The call signature, made of argument types, layouts, CKKS state, Python scalar values, and Torch modes, selects its reuse; Tensor contents may change. |
+| Material guard | The locations of a specialization's materials in the call arguments, the source function, and the Engine's key inventory, checked on each call to rebind replaced materials. |
+| Compile | Capture, the MLIR pass pipeline, Backend lowering and linking, and callable specialization. |
+| Compiled callable | The result of `@fc.compile`: a `CompiledCallable` whose call prepares a missing specialization before executing it and reuses the resident schedule afterwards. |
+| Compile cache | The on-disk store of specializations under `$FHELIUM_CACHE_DIR/mlir`, found by a trace key of the captured module or a source key of the Python source, that lets a new process skip lowering and linking, and with a source key also capture. |
+| Pass / pipeline | A pass is an MLIR pass, native or written in Python, that transforms the captured module. A pipeline is a caller-selected ordered sequence of passes run in one MLIR PassManager. |
+| Backend | `OperationBackend` owns an operation registry keyed by MLIR operation name and the device resources from which tables are built. Compile links each lowered operation to a Backend fragment; Eager dispatches each operation to the same implementations. Implementations invoke native operators or generate kernels for fused regions. |
 | Native operator stack | PyTorch dispatcher schemas, C++ registrations/bindings, CPU/CUDA implementations, and generated Python interfaces loaded by FHElium. |
 | Dispatcher schema | Backend-neutral `torch.ops` contract for arguments, returns, mutation, and aliasing. CPU and CUDA registrations implement the same schema where supported. |
 | Generated wrapper | Mechanical typed Python interface generated from registered native schemas; handwritten API/orchestration documentation defines the mathematical semantics. |
 | ABI | Application binary interface among CPython, the exact PyTorch build and CUDA variant, the local CUDA toolkit, the C++ ABI, target GPU architectures, and FHElium native binaries. FHElium records the additional compatibility identity absent from ordinary wheel tags in its native manifest. |
 
-The word **backend** needs a qualifier when ambiguity is possible: NTT backend policy selects an NTT implementation; a process-group communication backend such as NCCL or Gloo transports distributed data; a Python build backend drives package construction; and a compiler backend builds an executable for a covered Program. These are independent choices.
+The word **backend** needs a qualifier when ambiguity is possible: NTT backend policy selects an NTT implementation; a process-group communication backend such as NCCL or Gloo transports distributed data; a Python build backend drives package construction; and the compile Backend links a lowered module to its implementations. These are independent choices.
 
-See [The Compile lifecycle](open-compiler-stack.md), [Compiled execution](execution/compiled-execution.md), and [Neutral IR programs](neutral-ir-programs.md).
+See [Compile pipeline](compile-pipeline.md), [Compiled execution](execution/compiled-execution.md), and [Compiler IR](compiler-ir.md).
 
 ## Distinctions to retain
 

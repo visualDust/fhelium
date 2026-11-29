@@ -14,7 +14,7 @@ def ckks_engine(
     device: torch.device | str,
     ntt_backend: str | None = None,
 ) -> Engine:
-    """Create an Eager Engine whose secret key, and therefore every automatically generated key, resides on ``device``."""
+    """Create an Eager Engine whose secret key resides on ``device``; keys its operations generate reside on the operation device."""
 
     engine = Engine(config, ntt_backend=ntt_backend)
     engine.set_secret_key(engine.create_secret_key(device=device))

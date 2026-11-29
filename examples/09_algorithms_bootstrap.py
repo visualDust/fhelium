@@ -79,15 +79,17 @@ def refresh(engine, plan, keys, value, execution):
 
 def main() -> None:
     args = parse_args()
-    torch.set_default_device("cuda:0")
+    device = torch.device("cuda:0")
     if args.construction == "fast":
-        config = fh.CkksConfig.parse(fh.Preset.slots32768_scale40_depth29_boot13)
+        config = fh.CkksConfig.parse(
+            fh.Preset.slots32768_scale40_depth29_boot13
+        )
     else:
         config = fh.CkksConfig.catalog_suffix_chain(
             logN=16, scale_bits=50, depth=27, p_count=4, galois_generator=5
         )
     engine = Engine(config, allow_automatic_key_generation=False)
-    secret_key = engine.create_secret_key()
+    secret_key = engine.create_secret_key(device=device)
     public_key = engine.create_public_key(secret_key)
 
     if args.construction == "fast":
@@ -102,7 +104,9 @@ def main() -> None:
     else:
         plan = bootstrap.plan(engine, "7/44")
     for stage in plan.stages():
-        print(f"{stage.name}: depth {stage.input_depth} -> {stage.output_depth}")
+        print(
+            f"{stage.name}: depth {stage.input_depth} -> {stage.output_depth}"
+        )
     print(f"refresh window: {plan.refresh_window}")
     keys = bootstrap.create_evaluation_keys(engine, plan, secret_key)
     key_bytes = sum(key.data.numel() * key.data.element_size() for key in keys)
@@ -110,18 +114,22 @@ def main() -> None:
 
     generator = torch.Generator(device="cpu").manual_seed(0)
     real, imag = torch.rand(
-        2, engine.num_slots, generator=generator, dtype=torch.float64, device="cpu"
-    )
+        2, engine.num_slots, generator=generator, dtype=torch.float64
+    ).to(device)
     values = (2 * real - 1) + 1j * (2 * imag - 1)
-    ciphertext = engine.encrypt_message(values, public_key, depth=plan.source_depth)
+    ciphertext = engine.encrypt_message(
+        values, public_key, depth=plan.source_depth
+    )
 
     torch.cuda.reset_peak_memory_stats()
     refreshed, seconds = refresh(engine, plan, keys, ciphertext, args.execution)
-    error = (engine.decrypt_message(refreshed, secret_key).cpu() - values).abs()
+    error = (engine.decrypt_message(refreshed, secret_key) - values).abs()
     print(f"depth {ciphertext.depth} -> {refreshed.depth}")
     print(f"bootstrap seconds ({args.execution}): {seconds:.4f}")
     print(f"max error: {error.max().item():.3e}")
-    print(f"peak allocated GPU GiB: {torch.cuda.max_memory_allocated() / 2**30:.3f}")
+    print(
+        f"peak allocated GPU GiB: {torch.cuda.max_memory_allocated() / 2**30:.3f}"
+    )
 
 
 if __name__ == "__main__":

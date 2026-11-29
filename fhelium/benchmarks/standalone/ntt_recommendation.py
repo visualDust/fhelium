@@ -30,6 +30,7 @@ from fhelium.backend.ntt.context import NttContext
 from fhelium.backend.rns.context import RnsContext
 from fhelium.benchmarks.synthetic import ckks_engine, ckks_message
 from fhelium.eager import Engine
+from fhelium.values import EvaluationKeyRequirements
 from fhelium.benchmarks.timing import measure
 from fhelium.config import CkksConfig
 from fhelium.config.ntt import compatible_ntt_backends
@@ -164,9 +165,18 @@ def _primitive_setup(
     ciphertext_y = engine.encrypt_message(message_y, device=device)
     ciphertext_x_ntt = engine.coefficient_domain_to_ntt_domain(ciphertext_x)
     ciphertext_y_ntt = engine.coefficient_domain_to_ntt_domain(ciphertext_y)
-    relinearization_key = engine.relinearization_key
     rotation_steps = (1, 2, 4, 8)
-    rotation_keys = tuple(engine.rotation_key(step) for step in rotation_steps)
+    keys = engine.create_keys(
+        EvaluationKeyRequirements(
+            rotation_steps=frozenset(rotation_steps),
+            requires_relinearization=True,
+        ),
+        device=device,
+    )
+    (relinearization_key,) = keys.relinearization_keys
+    rotation_keys = tuple(
+        engine.rotation_key(step, device=device) for step in rotation_steps
+    )
 
     operations: dict[str, Callable[[], object]] = {
         "encrypt_message": lambda: engine.encrypt_message(

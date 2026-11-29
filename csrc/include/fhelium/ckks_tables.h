@@ -89,15 +89,14 @@ key_switch_table_set(const at::Tensor& parameters,
                      c10::IntArrayRef target_prime_ids,
                      std::string rescale_rounding);
 
-/// Named rotation-sum quotient tables (`sum_*` slots of `KeySwitchTables`);
-/// `next_prime_ids` lists the Q rows that remain after the quotient.
+/// Named quotient tables of a rotation sum without rescale (`sum_*` slots of
+/// `KeySwitchTables`), which divide the QP rows by P.
 FHELIUM_API std::tuple<std::vector<std::string>, std::vector<at::Tensor>>
 rotation_sum_table_set(const at::Tensor& parameters,
                        c10::IntArrayRef moduli,
                        int64_t log_n,
                        c10::IntArrayRef q_prime_ids,
                        c10::IntArrayRef p_prime_ids,
-                       c10::IntArrayRef next_prime_ids,
                        std::string_view rounding);
 
 /// Named `EncapsulationTables` of an encapsulated modulus raise: the low

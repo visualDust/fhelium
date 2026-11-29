@@ -15,7 +15,9 @@ import re
 from pathlib import Path
 
 
-def project(report: dict, selection: dict | None = None, *, partial: bool = False) -> dict:
+def project(
+    report: dict, selection: dict | None = None, *, partial: bool = False
+) -> dict:
     specification = report["specification"]
     digest = hashlib.sha256(
         json.dumps(
@@ -30,7 +32,11 @@ def project(report: dict, selection: dict | None = None, *, partial: bool = Fals
         report["coverage"] != ("partial" if partial else "full")
         or report["status"] != "completed"
         or len(actual) != len(report["results"])
-        or (not actual.keys() <= expected.keys() if partial else actual.keys() != expected.keys())
+        or (
+            not actual.keys() <= expected.keys()
+            if partial
+            else actual.keys() != expected.keys()
+        )
     ):
         raise ValueError(
             "Only complete suite inventories can enter the catalog"
@@ -58,7 +64,9 @@ def project(report: dict, selection: dict | None = None, *, partial: bool = Fals
                 values.get("qualification") != "exact-residues"
                 or values["max_absolute_error"] != 0
             ):
-                raise ValueError(f"Unqualified residue measurement {identifier}")
+                raise ValueError(
+                    f"Unqualified residue measurement {identifier}"
+                )
             timing = [values[k] for k in ("q25_ms", "median_ms", "q75_ms")]
             if any(
                 not math.isfinite(v) or v <= 0 for v in timing
@@ -74,12 +82,20 @@ def project(report: dict, selection: dict | None = None, *, partial: bool = Fals
         rows.append(row)
     comparison = specification if selection is None else selection
     if partial:
-        comparison = {**comparison, "cells": [cell for cell in comparison["cells"] if cell["id"] in actual]}
+        comparison = {
+            **comparison,
+            "cells": [
+                cell for cell in comparison["cells"] if cell["id"] in actual
+            ],
+        }
     selected_cells = {cell["id"]: cell for cell in comparison["cells"]}
     if not selected_cells.keys() <= expected.keys():
         raise ValueError("The run does not cover the selected comparison cells")
     for key, value in comparison.items():
-        if key not in ("cells", "configurations") and specification.get(key) != value:
+        if (
+            key not in ("cells", "configurations")
+            and specification.get(key) != value
+        ):
             raise ValueError(f"Measurement definition differs: {key}")
     for identifier, cell in selected_cells.items():
         if expected[identifier] != cell:
@@ -88,9 +104,9 @@ def project(report: dict, selection: dict | None = None, *, partial: bool = Fals
         if specification["configurations"].get(name) != config:
             raise ValueError(f"Comparison configuration differs: {name}")
     rows = [row for row in rows if row["id"] in selected_cells]
-    comparison_digest = hashlib.sha256(json.dumps(
-        comparison, sort_keys=True, separators=(",", ":")
-    ).encode()).hexdigest()
+    comparison_digest = hashlib.sha256(
+        json.dumps(comparison, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
     configs = []
     for name, config in comparison["configurations"].items():
         groups = config["q_depth_groups"]
@@ -142,7 +158,11 @@ def project(report: dict, selection: dict | None = None, *, partial: bool = Fals
             )
         },
         "results": rows,
-        **({"polynomial": specification["polynomial"]} if "polynomial" in specification else {}),
+        **(
+            {"polynomial": specification["polynomial"]}
+            if "polynomial" in specification
+            else {}
+        ),
     }
 
 
@@ -150,14 +170,36 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reports", nargs="+", type=Path)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--pages", type=Path, help="Write each run page beside the catalog projection.")
-    parser.add_argument("--selection", type=Path, help="Comparison specification covered by every input run.")
-    parser.add_argument("--supplement", nargs=2, action="append", default=[], metavar=("RUN_ID", "REPORT"), help="Attach separately dated supplemental measurements to an existing run page.")
+    parser.add_argument(
+        "--pages",
+        type=Path,
+        help="Write each run page beside the catalog projection.",
+    )
+    parser.add_argument(
+        "--selection",
+        type=Path,
+        help="Comparison specification covered by every input run.",
+    )
+    parser.add_argument(
+        "--supplement",
+        nargs=2,
+        action="append",
+        default=[],
+        metavar=("RUN_ID", "REPORT"),
+        help="Attach separately dated supplemental measurements to an existing run page.",
+    )
     args = parser.parse_args()
-    selection = json.loads(args.selection.read_text()) if args.selection else None
-    runs = [project(json.loads(path.read_text()), selection) for path in args.reports]
+    selection = (
+        json.loads(args.selection.read_text()) if args.selection else None
+    )
+    runs = [
+        project(json.loads(path.read_text()), selection)
+        for path in args.reports
+    ]
     if len({run["comparison_hash"] for run in runs}) != 1:
-        raise ValueError("Compared runs must cover the same measurement definition")
+        raise ValueError(
+            "Compared runs must cover the same measurement definition"
+        )
     if len({run["id"] for run in runs}) != len(runs):
         raise ValueError("Duplicate run IDs")
     for parent_id, path in args.supplement:
@@ -167,8 +209,13 @@ def main() -> None:
         supplement = project(json.loads(Path(path).read_text()), partial=True)
         if supplement["platform"]["name"] != parent["platform"]["name"]:
             raise ValueError("Supplement hardware differs from its parent")
-        by_config = {config["id"]: config for config in parent["configurations"]}
-        if any(by_config.get(config["id"]) != config for config in supplement["configurations"]):
+        by_config = {
+            config["id"]: config for config in parent["configurations"]
+        }
+        if any(
+            by_config.get(config["id"]) != config
+            for config in supplement["configurations"]
+        ):
             raise ValueError("Supplement mathematical configuration differs")
         parent.setdefault("additional_runs", []).append(supplement)
     if args.pages is not None:

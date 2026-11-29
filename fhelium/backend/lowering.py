@@ -1,36 +1,28 @@
-"""Lower registered operations to exec schedules.
+"""Lower registered operations to ``exec`` functions.
 
-An implementation's ``lower`` receives its Tensor operands as layout-carrying placeholder Tensors and writes ordinary PyTorch and native operator calls on them. :class:`ExecBuilder` records each call as an ``exec`` operation: operators that read placeholders become ``exec.call_op``, view operators become static ``exec.view`` operations, allocation operators become ``exec.alloc``/``exec.zero``, and operators whose Tensor inputs are all link-time constants run once while lowering and become bound materials. Kernel launches, Python calls and mutable resource state are recorded through the builder's methods.
+An implementation's ``lower`` receives its Tensor operands as layout-carrying placeholder Tensors and writes ordinary PyTorch and native operator calls on them. :class:`ExecBuilder` records each call as an operation of the MLIR ``exec`` dialect: operators that read placeholders become ``exec.call_op``, view operators become static ``exec.view`` operations, allocation operators become ``exec.alloc``/``exec.zero``, and operators whose Tensor inputs are all link-time constants run once while lowering and become ``exec.constant`` buffers. Kernel launches, Python calls, collectives and mutable resource state are recorded through the builder's methods.
 
-Lowering runs once per operation and operand layout: link lowers a Program, and Eager caches one fragment per operation, attributes and operand layouts. :mod:`fhelium.backend.runner` builds the schedules into libfhelium Runners.
+Lowering runs once per operation and operand layout: link lowers the operations of a compiled module, and Eager caches one :class:`Fragment` per operation, attributes and operand layouts. A fragment prints as an ``exec`` function (:meth:`Fragment.to_mlir`); :mod:`fhelium.backend.schedule` translates ``exec`` functions into Runner schedules.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Hashable, Iterator, Sequence
-from contextvars import ContextVar
+import struct
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_flatten, tree_map, tree_unflatten
-from xdsl.dialects.builtin import (
-    ArrayAttr,
-    FloatAttr,
-    IntAttr,
-    IntegerAttr,
-    NoneAttr,
-    StringAttr,
-    f64,
-    i64,
-)
-from xdsl.ir import Attribute, Block, Operation, Region, SSAValue
 
-from fhelium.ir.dialects import exec as ex
+if TYPE_CHECKING:
+    from .schedule import ObjectTable
+
 
 aten = torch.ops.aten
 
@@ -103,62 +95,6 @@ def layout_key(tensor: torch.Tensor) -> tuple[object, ...]:
     # context, which otherwise dominate the cost of a per-call cache key.
     with torch._C.DisableTorchFunction():
         return (tensor.shape, tensor.stride(), tensor.dtype, tensor.device)
-
-
-def _buffer_type(storage: str, tensor: torch.Tensor | None) -> ex.BufferType:
-    if tensor is None:
-        return ex.buffer_type(storage)
-    return _cached_buffer_type(
-        storage,
-        tuple(tensor.shape),
-        tuple(tensor.stride()),
-        str(tensor.dtype),
-        str(tensor.device),
-    )
-
-
-_BUFFER_TYPES: dict[tuple[object, ...], ex.BufferType] = {}
-
-
-def _cached_buffer_type(
-    storage: str,
-    sizes: tuple[int, ...],
-    strides: tuple[int, ...],
-    dtype: str,
-    device: str,
-) -> ex.BufferType:
-    key = (storage, sizes, strides, dtype, device)
-    cached = _BUFFER_TYPES.get(key)
-    if cached is None:
-        cached = _BUFFER_TYPES[key] = ex.buffer_type(
-            storage, sizes, strides, dtype, device
-        )
-    return cached
-
-
-TorchConstant = ex.TorchConstant
-
-
-def _torch_constant(value: object) -> Attribute | None:
-    if isinstance(value, torch.dtype):
-        return TorchConstant(StringAttr("dtype"), StringAttr(str(value)))
-    if isinstance(value, torch.device):
-        return TorchConstant(StringAttr("device"), StringAttr(str(value)))
-    if isinstance(value, torch.layout):
-        return TorchConstant(StringAttr("layout"), StringAttr(str(value)))
-    if isinstance(value, torch.memory_format):
-        return TorchConstant(
-            StringAttr("memory_format"), StringAttr(str(value))
-        )
-    return None
-
-
-def torch_constant_value(attribute: TorchConstant) -> object:
-    """Decode a PyTorch constant argument."""
-    kind, value = attribute.kind.data, attribute.value.data
-    if kind == "device":
-        return torch.device(value)
-    return getattr(torch, value.removeprefix("torch."))
 
 
 class LoweringError(RuntimeError):
@@ -263,61 +199,248 @@ def _with_arguments(schema, args, kwargs, values: dict[str, object]):
     return tuple(args), kwargs
 
 
+# Recorded exec operations ------------------------------------------------------
+
+
+def mlir_string(value: str) -> str:
+    """Return ``value`` as an MLIR string literal."""
+    out = ['"']
+    for byte in value.encode():
+        if byte in (0x22, 0x5C) or not 0x20 <= byte < 0x7F:
+            out.append(f"\\{byte:02X}")
+        else:
+            out.append(chr(byte))
+    out.append('"')
+    return "".join(out)
+
+
+def mlir_float(value: float) -> str:
+    """Return ``value`` as an ``f64`` MLIR attribute with its IEEE-754 bits."""
+    bits = struct.unpack("<Q", struct.pack("<d", value))[0]
+    return f"0x{bits:016X} : f64"
+
+
+def _sequence(values: Sequence[int]) -> str:
+    return "[" + ", ".join(map(str, values)) + "]"
+
+
+_BUFFER_TYPES: dict[tuple[object, ...], str] = {}
+
+
+def buffer_type(storage: str, tensor: torch.Tensor) -> str:
+    """Return the ``!exec.buffer`` type of a buffer with the static layout of ``tensor``."""
+    key = (
+        storage,
+        tuple(tensor.shape),
+        tuple(tensor.stride()),
+        tensor.dtype,
+        tensor.device,
+    )
+    text = _BUFFER_TYPES.get(key)
+    if text is None:
+        text = _BUFFER_TYPES[key] = (
+            f"!exec.buffer<{mlir_string(storage)}, {_sequence(key[1])}, "
+            f"{_sequence(key[2])}, {mlir_string(str(tensor.dtype))}, "
+            f"{mlir_string(str(tensor.device))}>"
+        )
+    return text
+
+
+GROUP_TYPE = '!exec.resource<"process-group">'
+
+
+class Value:
+    """SSA value of a recorded ``exec`` operation or function argument with its MLIR type."""
+
+    __slots__ = ("type", "owner", "uses")
+
+    def __init__(self, value_type: str, owner: Operation | None = None) -> None:
+        self.type = value_type
+        self.owner = owner
+        self.uses = 0
+
+
+@dataclass(frozen=True)
+class ObjectAttribute:
+    """``i64`` attribute holding the object-table index of ``value``."""
+
+    value: object
+
+
+class Operation:
+    """One recorded ``exec`` operation.
+
+    ``attributes`` maps names to MLIR attribute text, or to an :class:`ObjectAttribute` resolved against the object table when the operation prints. ``pure`` operations are removed when their results are unused.
+    """
+
+    __slots__ = ("name", "operands", "results", "attributes", "pure")
+
+    def __init__(
+        self,
+        name: str,
+        operands: Sequence[Value],
+        result_types: Sequence[str],
+        attributes: Mapping[str, object],
+        pure: bool,
+    ) -> None:
+        self.name = name
+        self.operands = tuple(operands)
+        for operand in self.operands:
+            operand.uses += 1
+        self.results = tuple(Value(t, self) for t in result_types)
+        self.attributes = attributes
+        self.pure = pure
+
+
+def remove_dead_operations(
+    operations: list[Operation], outputs: Sequence[Value]
+) -> list[Operation]:
+    """Return ``operations`` without the pure operations whose results neither another operation nor ``outputs`` use."""
+    for value in outputs:
+        value.uses += 1
+    kept: list[Operation] = []
+    for operation in reversed(operations):
+        if operation.pure and not any(
+            result.uses for result in operation.results
+        ):
+            for operand in operation.operands:
+                operand.uses -= 1
+            continue
+        kept.append(operation)
+    for value in outputs:
+        value.uses -= 1
+    kept.reverse()
+    return kept
+
+
+def print_function(
+    name: str,
+    arguments: Sequence[Value],
+    operations: Sequence[Operation],
+    outputs: Sequence[Value],
+    table: ObjectTable,
+    *,
+    private: bool = False,
+    read_in_place: Sequence[bool] = (),
+) -> str:
+    """Print recorded operations as the MLIR ``func.func @name`` in generic operation form."""
+    names: dict[int, str] = {}
+
+    def define(value: Value) -> str:
+        text = names[id(value)] = f"%{len(names)}"
+        return text
+
+    header = []
+    for index, argument in enumerate(arguments):
+        flag = (
+            " {exec.read_in_place}"
+            if index < len(read_in_place) and read_in_place[index]
+            else ""
+        )
+        header.append(f"{define(argument)}: {argument.type}{flag}")
+    lines = []
+    for operation in operations:
+        operands = ", ".join(names[id(v)] for v in operation.operands)
+        operand_types = ", ".join(v.type for v in operation.operands)
+        defined = ", ".join(define(result) for result in operation.results)
+        prefix = f"{defined} = " if defined else ""
+        properties = ""
+        if operation.attributes:
+            properties = (
+                " {"
+                + ", ".join(
+                    f"{key} = "
+                    + (
+                        f"{table.index(value.value)} : i64"
+                        if isinstance(value, ObjectAttribute)
+                        else cast(str, value)
+                    )
+                    for key, value in operation.attributes.items()
+                )
+                + "}"
+            )
+        result_types = ", ".join(result.type for result in operation.results)
+        lines.append(
+            f'{prefix}"{operation.name}"({operands}){properties} : ({operand_types}) -> ({result_types})'
+        )
+    returned = ", ".join(names[id(v)] for v in outputs)
+    returned_types = ", ".join(v.type for v in outputs)
+    lines.append(f'"func.return"({returned}) : ({returned_types}) -> ()')
+    visibility = "private " if private else ""
+    body = "\n  ".join(lines)
+    return f"func.func {visibility}@{name}({', '.join(header)}) -> ({returned_types}) {{\n  {body}\n}}\n"
+
+
+def _argument_text(value: object) -> str | None:
+    """MLIR attribute text of one constant operator argument."""
+    if value is None:
+        return "unit"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return f"{value} : i64"
+    if isinstance(value, float):
+        return mlir_float(value)
+    if isinstance(value, str):
+        return mlir_string(value)
+    for kind, types in _TORCH_CONSTANTS:
+        if isinstance(value, types):
+            return (
+                f"#exec.torch<{mlir_string(kind)}, {mlir_string(str(value))}>"
+            )
+    return None
+
+
+_TORCH_CONSTANTS = (
+    ("dtype", torch.dtype),
+    ("device", torch.device),
+    ("layout", torch.layout),
+    ("memory_format", torch.memory_format),
+)
+
+
+def torch_constant_value(kind: str, value: str) -> object:
+    """Decode a PyTorch constant operator argument."""
+    if kind == "device":
+        return torch.device(value)
+    return getattr(torch, value.removeprefix("torch."))
+
+
 @dataclass
 class ExecBuilder:
-    """Record exec operations for operations lowered at one insertion point.
+    """Record ``exec`` operations for operations lowered at one insertion point.
 
-    ``buffers`` maps placeholder Tensors to their SSA values. ``constants`` binds link-time constant symbols to Tensors; ``objects`` binds kernel, callable, resource and operator symbols to Python objects.
+    ``constants`` holds the link-time constant Tensors the recorded operations read, and ``launches`` the recorded kernels with their warm signatures: dtypes for Tensor arguments, values otherwise.
     """
 
     operations: list[Operation] = field(default_factory=list)
-    constants: dict[str, torch.Tensor] = field(default_factory=dict)
-    objects: dict[str, object] = field(default_factory=dict)
+    constants: list[torch.Tensor] = field(default_factory=list)
     fake_mode: FakeTensorMode = field(
         default_factory=lambda: FakeTensorMode(allow_non_fake_inputs=False)
     )
-    _buffers: dict[int, tuple[torch.Tensor, SSAValue]] = field(
+    _buffers: dict[int, tuple[torch.Tensor, Value]] = field(
         default_factory=dict
     )
     _constant_buffers: dict[int, tuple[torch.Tensor, torch.Tensor]] = field(
         default_factory=dict
     )
-    _host: dict[int, SSAValue] = field(default_factory=dict)
-    _symbols: dict[int, str] = field(default_factory=dict)
-    _ordinal: int = 0
-    regions: tuple[Region, ...] = ()
-    """Regions of the operation being lowered."""
-    _bodies: list[tuple[Region, tuple[object, ...]]] = field(
-        default_factory=list
-    )
+    _host: dict[int, Value] = field(default_factory=dict)
+    _groups: dict[int, Value] = field(default_factory=dict)
     _memo: dict[Hashable, Any] = field(default_factory=dict)
-    _inline: (
-        Callable[[Region, tuple[object, ...]], tuple[object, ...]] | None
-    ) = None
     _pending: list[tuple[Any, dict[str, object]]] = field(default_factory=list)
+    _host_mode: bool = False
     launches: list[tuple[Any, tuple[object, ...]]] = field(default_factory=list)
-    """Recorded kernels with warm signatures: dtypes for Tensor arguments, values otherwise."""
-    launch_signatures: dict[Operation, tuple[object, ...]] = field(
-        default_factory=dict
-    )
-    """Warm signature of each recorded ``exec.launch``."""
     destinations: bool = False
     """Record functional operator calls that have a destination-passing overload as an allocation and a call of that overload, so that a planned schedule can place their results in its arena."""
 
     # Placeholders -------------------------------------------------------
 
-    def placeholder(
-        self,
-        value: SSAValue,
-        layout: Layout | torch.Tensor,
-    ) -> torch.Tensor:
-        """Bind one SSA value to a placeholder with a static layout."""
-        if isinstance(layout, torch.Tensor):
-            layout = Layout.of(layout)
+    def placeholder(self, value: Value, layout: torch.Tensor) -> torch.Tensor:
+        """Bind one SSA value to a placeholder with the static layout of ``layout``."""
         with self.fake_mode:
             fake = torch.empty_strided(
-                layout.sizes,
-                layout.strides,
+                tuple(layout.shape),
+                tuple(layout.stride()),
                 dtype=layout.dtype,
                 device=layout.device,
             )
@@ -340,29 +463,19 @@ class ExecBuilder:
                 device=tensor.device if device is None else device,
             )
 
-    def host_scalar(self, value: SSAValue, sample: float) -> HostScalar:
+    def host_scalar(self, value: Value, sample: float) -> HostScalar:
         """Bind one host scalar SSA value for use as an operator argument."""
         index = len(self._host)
         self._host[index] = value
         return HostScalar(sample, index)
 
-    def host_integer(self, value: SSAValue, sample: int) -> HostInt:
+    def host_integer(self, value: Value, sample: int) -> HostInt:
         """Bind one host integer SSA value for use as an operator argument."""
         index = len(self._host)
         self._host[index] = value
         return HostInt(sample, index)
 
-    def drain(self) -> list[Operation]:
-        """Return and forget the operations recorded since the last drain."""
-        operations, self.operations = self.operations, []
-        return operations
-
-    def drain_bodies(self) -> list[tuple[Region, tuple[object, ...]]]:
-        """Return Python-call bodies with the sample values of their arguments."""
-        bodies, self._bodies = self._bodies, []
-        return bodies
-
-    def value(self, tensor: torch.Tensor | HostScalar | HostInt) -> SSAValue:
+    def value(self, tensor: torch.Tensor | HostScalar | HostInt) -> Value:
         """Return the SSA value of a placeholder, host scalar or constant."""
         if isinstance(tensor, _HOST):
             return self._host[tensor.index]
@@ -377,14 +490,34 @@ class ExecBuilder:
         return id(tensor) in self._buffers
 
     @contextmanager
-    def tracing(self) -> Iterator[None]:
-        """Record PyTorch operator calls and kernel launches made inside this context."""
+    def tracing(self, *, host: bool = True) -> Iterator[None]:
+        """Record PyTorch operator calls and kernel launches made inside this context.
+
+        ``host`` keeps host scalars passed to operators as runtime inputs (:meth:`host_arguments`); a lowering whose operands and attributes hold no host scalar leaves it off.
+        """
         token = _ACTIVE.set(self)
         try:
-            with _TraceMode(self), _HostArgumentMode(self):
-                yield
+            with _TraceMode(self):
+                if host:
+                    with self.host_arguments():
+                        yield
+                else:
+                    yield
         finally:
             _ACTIVE.reset(token)
+
+    @contextmanager
+    def host_arguments(self) -> Iterator[None]:
+        """Keep :class:`HostScalar` and :class:`HostInt` operator arguments made inside this context as runtime inputs of the recorded calls."""
+        if self._host_mode:
+            yield
+            return
+        self._host_mode = True
+        try:
+            with _HostArgumentMode(self):
+                yield
+        finally:
+            self._host_mode = False
 
     @contextmanager
     def suspended(self) -> Iterator[None]:
@@ -401,42 +534,52 @@ class ExecBuilder:
 
     # Recorded primitives -----------------------------------------------
 
-    def _append(self, operation: Operation) -> Operation:
+    def _append(
+        self,
+        name: str,
+        operands: Sequence[Value] = (),
+        result_types: Sequence[str] = (),
+        attributes: Mapping[str, object] = {},
+        *,
+        pure: bool = False,
+    ) -> Operation:
+        operation = Operation(name, operands, result_types, attributes, pure)
         self.operations.append(operation)
         return operation
 
-    def _symbol(self, prefix: str, value: object) -> str:
-        symbol = self._symbols.get(id(value))
-        if symbol is None:
-            symbol = f"{prefix}{self._ordinal}"
-            self._ordinal += 1
-            self.objects[symbol] = value
-            self._symbols[id(value)] = symbol
-        return symbol
-
     def _result(
-        self,
-        operation: Operation,
-        index: int,
-        tensor: torch.Tensor,
+        self, operation: Operation, index: int, tensor: torch.Tensor
     ) -> torch.Tensor:
         self._buffers[id(tensor)] = (tensor, operation.results[index])
         return tensor
 
-    def _constant(self, tensor: torch.Tensor) -> SSAValue:
+    def _constant(self, tensor: torch.Tensor) -> Value:
         entry = self._constant_buffers.get(id(tensor))
         if entry is not None:
             return self._buffers[id(entry[1])][1]
-        symbol = f"constant{self._ordinal}"
-        self._ordinal += 1
-        self.constants[symbol] = tensor
+        self.constants.append(tensor)
         fake = self.fake(tensor)
         operation = self._append(
-            ex.MaterialOp(symbol, _buffer_type("material", tensor))
+            "exec.constant",
+            (),
+            (buffer_type("material", tensor),),
+            {"object": ObjectAttribute(tensor)},
+            pure=True,
         )
         self._constant_buffers[id(tensor)] = (tensor, fake)
         self._result(operation, 0, fake)
         return operation.results[0]
+
+    def _alloc(
+        self, storage: str, fake: torch.Tensor, zero: bool
+    ) -> torch.Tensor:
+        operation = self._append(
+            "exec.alloc", (), (buffer_type(storage, fake),), pure=True
+        )
+        self._result(operation, 0, fake)
+        if zero:
+            self._append("exec.zero", operation.results)
+        return fake
 
     def alloc(
         self,
@@ -456,39 +599,51 @@ class ExecBuilder:
                     tuple(sizes), tuple(strides), dtype=dtype, device=device
                 )
             )
-        operation = self._append(ex.AllocOp(_buffer_type("arena", fake)))
-        self._result(operation, 0, fake)
-        if zero:
-            self._append(ex.ZeroOp(operation.results[0]))
-        return fake
+        return self._alloc("arena", fake, zero)
 
     def copy(self, target: torch.Tensor, source: torch.Tensor) -> None:
         """Copy ``source`` into the storage of ``target``."""
         self._check_writable(target)
-        self._append(ex.CopyOp(self.value(target), self.value(source)))
+        self._append("exec.copy", (self.value(target), self.value(source)))
 
     def state(self, resource: object, field_name: str) -> torch.Tensor:
         """Bind one mutable Tensor field of a live resource."""
         tensor = getattr(resource, field_name)
-        symbol = self._symbol("resource", resource)
         fake = self.fake(tensor)
         operation = self._append(
-            ex.StateOp(
-                symbol,
-                type(resource).__name__,
-                field_name,
-                _buffer_type("state", tensor),
-            )
+            "exec.state",
+            (),
+            (buffer_type("state", tensor),),
+            {
+                "resource": ObjectAttribute(resource),
+                "kind": mlir_string(type(resource).__name__),
+                "field": mlir_string(field_name),
+            },
+            pure=True,
         )
         return self._result(operation, 0, fake)
 
-    def _group(self, resource: object) -> SSAValue:
-        symbol = self._symbol("group", resource)
-        return self._append(ex.ResourceOp(symbol, "process-group")).results[0]
+    def _group(self, resource: object) -> Value:
+        value = self._groups.get(id(resource))
+        if value is None:
+            value = self._groups[id(resource)] = self._append(
+                "exec.resource",
+                (),
+                (GROUP_TYPE,),
+                {"object": ObjectAttribute(resource)},
+                pure=True,
+            ).results[0]
+        return value
 
     def group_query(self, kind: str, resource: object, sample: int) -> HostInt:
         """Read the ``rank`` or ``size`` of a bound process group when the schedule runs; ``sample`` is its value at link time."""
-        operation = self._append(ex.GroupQueryOp(kind, self._group(resource)))
+        operation = self._append(
+            "exec.group_query",
+            (self._group(resource),),
+            ("index",),
+            {"kind": mlir_string(kind)},
+            pure=True,
+        )
         return self.host_integer(operation.results[0], sample)
 
     def collective(
@@ -503,22 +658,21 @@ class ExecBuilder:
         for output in outputs:
             self._check_writable(output)
         self._append(
-            ex.CollectiveOp(
-                kind,
+            "exec.collective",
+            (
                 self._group(resource),
-                [self.value(item) for item in inputs],
-                [self.value(item) for item in outputs],
-                options,
-            )
+                *(self.value(item) for item in inputs),
+                *(self.value(item) for item in outputs),
+            ),
+            (),
+            {
+                "kind": mlir_string(kind),
+                "options": "["
+                + ", ".join(f"{int(o)} : i64" for o in options)
+                + "]",
+                "input_count": f"{len(inputs)} : i64",
+            },
         )
-
-    def inline(
-        self, region: Region, arguments: Sequence[object]
-    ) -> tuple[object, ...]:
-        """Record the operations of the single-block ``region`` of the operation being lowered at this point of the schedule, with ``arguments`` for its block arguments, and return the values it yields."""
-        if self._inline is None:
-            raise LoweringError("This lowering cannot inline regions")
-        return self._inline(region, tuple(arguments))
 
     def launch(
         self,
@@ -529,20 +683,27 @@ class ExecBuilder:
         grid: Sequence[int] = (),
     ) -> None:
         """Launch a prepared kernel whose Tensor arguments are buffers."""
-        inputs: list[SSAValue] = []
-        encoded = ArrayAttr(
-            self._encode(argument, inputs) for argument in arguments
+        inputs: list[Value] = []
+        encoded = (
+            "[" + ", ".join(self._encode(a, inputs) for a in arguments) + "]"
         )
-        symbol = self._symbol("kernel", kernel)
-        self.objects.setdefault(f"{symbol}_device", device)
         signature = tuple(
             a.dtype if isinstance(a, torch.Tensor) else a for a in arguments
         )
         self.launches.append((kernel, signature))
-        operation = self._append(
-            ex.LaunchOp(symbol, tuple(grid), encoded, inputs)
+        grid = tuple(grid) or tuple(cast(Any, kernel).grid)
+        self._append(
+            "exec.launch",
+            inputs,
+            (),
+            {
+                "kernel": ObjectAttribute(kernel),
+                "signature": ObjectAttribute(signature),
+                "device": f"{device.index or 0} : i64",
+                "grid": "[" + ", ".join(f"{int(g)} : i64" for g in grid) + "]",
+                "arguments": encoded,
+            },
         )
-        self.launch_signatures[operation] = signature
 
     def python_call(
         self,
@@ -550,92 +711,26 @@ class ExecBuilder:
         inputs: Sequence[object],
         *,
         results: Sequence[torch.Tensor] | None = None,
-        bodies: Sequence[tuple[Region, Sequence[object]]] = (),
     ) -> tuple[torch.Tensor, ...]:
-        """Call a Python function from the schedule.
+        """Call a Python function with the operands as positional arguments from the schedule.
 
-        Without ``bodies`` the function receives the operands as positional arguments; with them it receives the operand tuple and one callable per body, each taking and returning a Tensor tuple. Each body pairs a Region, which this call takes from its operation, with placeholder samples of its arguments; the bodies are lowered with the rest of the schedule. ``results`` gives placeholders with the layouts of the returned Tensors; when omitted, a function without bodies runs once on the placeholders to determine them.
+        ``results`` gives placeholders with the layouts of the returned Tensors; when omitted, the function runs once on the placeholders to determine them.
         """
         values = [self.value(item) for item in inputs]  # type: ignore[arg-type]
         if results is None:
-            if bodies:
-                raise LoweringError(
-                    "A Python call with bodies requires results"
-                )
             with self.fake_mode:
                 results = tuple(
                     function(*(self._as_fake(item) for item in inputs))
                 )
-        regions = []
-        for region, samples in bodies:
-            if region.parent is not None:
-                region.parent.detach_region(region)
-            regions.append(region)
-            self._bodies.append((region, tuple(samples)))
-        symbol = self._symbol("python", function)
         operation = self._append(
-            ex.PythonCallOp(
-                symbol,
-                values,
-                [_buffer_type("internal", tensor) for tensor in results],
-                regions,
-            )
+            "exec.python_call",
+            values,
+            [buffer_type("internal", tensor) for tensor in results],
+            {"callee": ObjectAttribute(function)},
         )
         return tuple(
             self._result(operation, index, self.like(tensor))
             for index, tensor in enumerate(results)
-        )
-
-    def call_schedule(
-        self,
-        function: Callable[..., Sequence[object]],
-        inputs: Sequence[object],
-        results: Sequence[Layout],
-        destinations: Sequence[int] = (),
-    ) -> tuple[torch.Tensor, ...]:
-        """Call another lowered schedule with buffer operands.
-
-        The results at ``destinations`` are allocated here and passed after the inputs for the callee to write; the call returns the others.
-        """
-        values = [self.value(item) for item in inputs]  # type: ignore[arg-type]
-        written = {
-            index: self.alloc(
-                results[index].sizes,
-                strides=results[index].strides,
-                dtype=results[index].dtype,
-                device=results[index].device,
-            )
-            for index in destinations
-        }
-        values.extend(self.value(written[index]) for index in destinations)
-        placeholders = []
-        for index, layout in enumerate(results):
-            if index in written:
-                continue
-            with self.fake_mode:
-                placeholders.append(
-                    torch.empty_strided(
-                        layout.sizes,
-                        layout.strides,
-                        dtype=layout.dtype,
-                        device=layout.device,
-                    )
-                )
-        symbol = self._symbol("schedule", function)
-        operation = self._append(
-            ex.CallScheduleOp(
-                symbol,
-                values,
-                [_buffer_type("internal", tensor) for tensor in placeholders],
-            )
-        )
-        returned = iter(
-            self._result(operation, index, tensor)
-            for index, tensor in enumerate(placeholders)
-        )
-        return tuple(
-            written[index] if index in written else next(returned)
-            for index in range(len(results))
         )
 
     def _check_writable(
@@ -656,41 +751,54 @@ class ExecBuilder:
 
     # Operator recording --------------------------------------------------
 
-    def _encode(self, value: object, inputs: list[SSAValue]) -> Attribute:
+    def _encode(self, value: object, inputs: list[Value]) -> str:
         if isinstance(value, (torch.Tensor, *_HOST)):
             inputs.append(self.value(value))
-            return ex.OperandRef(IntAttr(len(inputs) - 1))
-        if value is None:
-            return NoneAttr()
-        if isinstance(value, bool):
-            return IntegerAttr(int(value), 1)
-        if isinstance(value, int):
-            return IntegerAttr(value, 64)
-        if isinstance(value, float):
-            return FloatAttr(value, f64)
-        if isinstance(value, str):
-            return StringAttr(value)
+            return f"#exec.ref<{len(inputs) - 1}>"
         if isinstance(value, (list, tuple)):
-            return ArrayAttr(self._encode(item, inputs) for item in value)
-        constant = _torch_constant(value)
-        if constant is None:
+            return (
+                "["
+                + ", ".join(self._encode(item, inputs) for item in value)
+                + "]"
+            )
+        text = _argument_text(value)
+        if text is None:
             raise LoweringError(
                 f"Unsupported operator argument of type {type(value).__name__}"
             )
-        return constant
+        return text
+
+    def _call(
+        self, func, args, kwargs, fresh: Sequence[torch.Tensor]
+    ) -> Operation:
+        inputs: list[Value] = []
+        encoded = (
+            "["
+            + ", ".join(
+                self._encode(
+                    _schema_argument(func._schema, args, kwargs, a.name), inputs
+                )
+                for a in func._schema.arguments
+            )
+            + "]"
+        )
+        return self._append(
+            "exec.call_op",
+            inputs,
+            [buffer_type("internal", tensor) for tensor in fresh],
+            {"schema": mlir_string(_schema_name(func)), "arguments": encoded},
+            pure=bool(fresh) and _pure_operator(func),
+        )
 
     def _dispatch(self, func, args, kwargs):
         if self._pending and self._pending[-1][0] is func:
             args, kwargs = _with_arguments(
                 func._schema, args, kwargs, self._pending[-1][1]
             )
-        tensors = [
-            leaf
-            for leaf in tree_flatten((args, kwargs))[0]
-            if isinstance(leaf, torch.Tensor)
-        ]
+        leaves = tree_flatten((args, kwargs))[0]
+        tensors = [leaf for leaf in leaves if isinstance(leaf, torch.Tensor)]
         traced = any(id(tensor) in self._buffers for tensor in tensors) or any(
-            isinstance(leaf, _HOST) for leaf in tree_flatten((args, kwargs))[0]
+            isinstance(leaf, _HOST) for leaf in leaves
         )
         if func in _ALLOCATIONS:
             return self._allocation(func, args, kwargs)
@@ -705,17 +813,14 @@ class ExecBuilder:
             return args[0]
         if func in _ZEROS:
             self._check_writable(args[0])
-            self._append(ex.ZeroOp(self.value(args[0])))
+            self._append("exec.zero", (self.value(args[0]),))
             return args[0]
         if self.destinations:
             if func is aten.clone.default:
                 fake = cast(torch.Tensor, self._as_fake(args[0]))
                 with self.fake_mode:
                     output = func(fake, **kwargs)
-                operation = self._append(
-                    ex.AllocOp(_buffer_type("arena", output))
-                )
-                result = self._result(operation, 0, output)
+                result = self._alloc("arena", output, False)
                 self.copy(result, args[0])
                 return result
             destination = _destination_overload(func, _dispatch_key(tensors))
@@ -756,14 +861,9 @@ class ExecBuilder:
             self._check_writable(
                 cast(
                     torch.Tensor,
-                    self._argument(schema, args, kwargs, argument.name),
+                    _schema_argument(schema, args, kwargs, argument.name),
                 )
             )
-        inputs: list[SSAValue] = []
-        encoded = []
-        for index, argument in enumerate(schema.arguments):
-            value = self._argument(schema, args, kwargs, argument.name)
-            encoded.append(self._encode(value, inputs))
         if not written and not any(
             isinstance(item, torch.Tensor) for item in tree_flatten(output)[0]
         ):
@@ -783,14 +883,7 @@ class ExecBuilder:
             for item, alias in zip(items, aliases, strict=True)
             if isinstance(item, torch.Tensor) and alias is None
         ]
-        operation = self._append(
-            ex.CallOperatorOp(
-                _schema_name(func),
-                ArrayAttr(encoded),
-                inputs,
-                [_buffer_type("internal", tensor) for tensor in fresh],
-            )
-        )
+        operation = self._call(func, args, kwargs, fresh)
         for index, tensor in enumerate(fresh):
             self._result(operation, index, tensor)
         bound = [
@@ -808,25 +901,11 @@ class ExecBuilder:
 
         Placeholder arguments read their buffers and other Tensors become link-time constants. Every Tensor of ``output`` becomes a fresh result of the recorded call, in flattening order; the returned structure mirrors ``output`` with placeholders in their place.
         """
-        inputs: list[SSAValue] = []
-        encoded = [
-            self._encode(
-                self._argument(func._schema, args, kwargs, a.name), inputs
-            )
-            for a in func._schema.arguments
-        ]
         leaves, spec = tree_flatten(output)
         fresh = [
             self.fake(leaf) for leaf in leaves if isinstance(leaf, torch.Tensor)
         ]
-        operation = self._append(
-            ex.CallOperatorOp(
-                _schema_name(func),
-                ArrayAttr(encoded),
-                inputs,
-                [_buffer_type("internal", tensor) for tensor in fresh],
-            )
-        )
+        operation = self._call(func, args, kwargs, fresh)
         for index, tensor in enumerate(fresh):
             self._result(operation, index, tensor)
         placed = iter(fresh)
@@ -854,10 +933,7 @@ class ExecBuilder:
         with self.fake_mode:
             output = func(*fake_args, **fake_kwargs)
         items = list(output) if isinstance(output, (list, tuple)) else [output]
-        allocated = []
-        for item in items:
-            operation = self._append(ex.AllocOp(_buffer_type("arena", item)))
-            allocated.append(self._result(operation, 0, item))
+        allocated = [self._alloc("arena", item, False) for item in items]
         out = allocated if isinstance(output, (list, tuple)) else allocated[0]
         # The destination overload declares no defaults: pass every argument.
         values: dict[str, object] = {
@@ -921,9 +997,6 @@ class ExecBuilder:
                 return candidate
         return item
 
-    def _argument(self, schema, args, kwargs, name: str) -> object:
-        return _schema_argument(schema, args, kwargs, name)
-
     def _alias_source(self, schema, args, kwargs, returned) -> torch.Tensor:
         sets = returned.alias_info.before_set
         for argument in schema.arguments:
@@ -931,7 +1004,7 @@ class ExecBuilder:
             if argument.alias_info is not None and (
                 not sets or argument.alias_info.before_set & sets
             ):
-                source = self._argument(schema, args, kwargs, argument.name)
+                source = _schema_argument(schema, args, kwargs, argument.name)
                 return cast(torch.Tensor, source)
         raise LoweringError(f"View operator {schema.name} has no source")
 
@@ -959,13 +1032,19 @@ class ExecBuilder:
             self._buffers[id(output)] = (output, self.value(source_fake))
             return output
         operation = self._append(
-            ex.ViewOp(
-                self.value(source_fake),
-                tuple(output.shape),
-                tuple(output.stride()),
-                int(output.storage_offset() - source_fake.storage_offset()),
-                _buffer_type("view", output),
-            )
+            "exec.view",
+            (self.value(source_fake),),
+            (buffer_type("view", output),),
+            {
+                "sizes": "["
+                + ", ".join(f"{s} : i64" for s in output.shape)
+                + "]",
+                "strides": "["
+                + ", ".join(f"{s} : i64" for s in output.stride())
+                + "]",
+                "offset": f"{int(output.storage_offset() - source_fake.storage_offset())} : i64",
+            },
+            pure=True,
         )
         return self._result(operation, 0, output)
 
@@ -976,11 +1055,7 @@ class ExecBuilder:
         # Page-locked host storage keeps its own storage class: the Runner
         # allocates it from pinned memory outside the arena.
         storage = "pinned" if kwargs.get("pin_memory") else "arena"
-        operation = self._append(ex.AllocOp(_buffer_type(storage, output)))
-        self._result(operation, 0, output)
-        if _ALLOCATIONS[func]:
-            self._append(ex.ZeroOp(operation.results[0]))
-        return output
+        return self._alloc(storage, output, _ALLOCATIONS[func])
 
 
 _DESTINATIONS: dict[tuple[object, str], object] = {}
@@ -1089,126 +1164,100 @@ def resolve_operator(schema: str):
     return getattr(getattr(getattr(torch.ops, namespace), name), overload)
 
 
-def _pure(operation: Operation) -> bool:
-    if isinstance(
-        operation, (ex.ViewOp, ex.MaterialOp, ex.AllocOp, ex.StateOp)
-    ):
-        return True
-    if isinstance(operation, ex.CallOperatorOp) and operation.results:
-        schema = resolve_operator(operation.schema.data)._schema
-        return (
-            not any(
-                argument.alias_info is not None and argument.alias_info.is_write
-                for argument in schema.arguments
-            )
-            and not schema.is_mutable
-        )
-    return False
+def _pure_operator(func) -> bool:
+    schema = func._schema
+    return not schema.is_mutable and not any(
+        argument.alias_info is not None and argument.alias_info.is_write
+        for argument in schema.arguments
+    )
 
 
-def remove_dead_operations(block: Block) -> None:
-    """Erase side-effect-free exec operations whose results are unused."""
-    for operation in reversed(tuple(block.ops)):
-        for region in operation.regions:
-            for nested in region.blocks:
-                remove_dead_operations(nested)
-        if _pure(operation) and not any(
-            result.uses for result in operation.results
-        ):
-            operation.detach()
-            operation.erase()
-
-
-__all__ = [
-    "ExecBuilder",
-    "Fragment",
-    "HostInt",
-    "HostScalar",
-    "Layout",
-    "LoweredCall",
-    "LoweringError",
-    "TorchConstant",
-    "active_builder",
-    "compile_fragment",
-    "layout_key",
-    "remove_dead_operations",
-    "resolve_operator",
-    "torch_constant_value",
-]
-
-
-@dataclass(frozen=True)
+@dataclass(eq=False)
 class Fragment:
-    """Lowered exec block of one operation call and its Runner function."""
+    """Lowered ``exec`` operations of one operation call.
 
-    block: Block
-    function: Callable[..., tuple[object, ...]]
+    ``arguments`` are the function arguments in sample order, ``results`` the placeholders of the returned values and ``builder`` the recording builder, whose ``launches`` list the fragment's kernels. :attr:`function` runs the fragment on a Runner, or calls its single operator directly.
+    """
+
+    arguments: tuple[Value, ...]
+    operations: tuple[Operation, ...]
+    outputs: tuple[Value, ...]
+    results: tuple[torch.Tensor, ...]
+    builder: ExecBuilder
+    _function: Callable[..., tuple[object, ...]] | None = None
+
+    def to_mlir(
+        self, table: ObjectTable, name: str, *, private: bool = True
+    ) -> str:
+        """Print the fragment as the ``exec`` function ``name``; its objects become entries of ``table``."""
+        return print_function(
+            name,
+            self.arguments,
+            self.operations,
+            self.outputs,
+            table,
+            private=private,
+        )
+
+    @property
+    def function(self) -> Callable[..., tuple[object, ...]]:
+        if self._function is None:
+            from .schedule import fragment_function
+
+            self._function = fragment_function(self)
+        return self._function
 
 
 def compile_fragment(
     lower: Callable[[ExecBuilder, tuple[object, ...]], Sequence[torch.Tensor]],
     samples: Sequence[object],
+    *,
+    destinations: bool = False,
 ) -> Fragment:
     """Lower one call into a fragment.
 
-    ``samples`` lists the fragment inputs in order: Tensors fix the layouts of runtime Tensors, Python floats and integers become :class:`HostScalar` and :class:`HostInt` inputs. ``lower`` receives the builder and the corresponding placeholders and returns the results; a :class:`HostInt` result is returned as a 0-dim int64 CPU Tensor.
+    ``samples`` lists the fragment inputs in order: Tensors fix the layouts of runtime Tensors, Python floats and integers become :class:`HostScalar` and :class:`HostInt` inputs. ``lower`` receives the builder and the corresponding placeholders and returns the results; a :class:`HostInt` result is returned as a 0-dim int64 CPU Tensor. With ``destinations``, operators that have a destination overload write their results, and their workspaces, into allocated buffers that a schedule's arena can place (:attr:`ExecBuilder.destinations`).
     """
     with isolated():
-        return _compile_fragment(lower, samples)
-
-
-def _compile_fragment(
-    lower: Callable[[ExecBuilder, tuple[object, ...]], Sequence[torch.Tensor]],
-    samples: Sequence[object],
-) -> Fragment:
-    from .runner import fragment_function, translate_block
-
-    builder = ExecBuilder()
-    block = Block(
-        arg_types=tuple(
-            _buffer_type("input", sample)
-            if isinstance(sample, torch.Tensor)
-            else f64
-            if isinstance(sample, float)
-            else i64
+        builder = ExecBuilder(destinations=destinations)
+        arguments = tuple(
+            Value(
+                buffer_type("input", sample)
+                if isinstance(sample, torch.Tensor)
+                else "f64"
+                if isinstance(sample, float)
+                else "i64"
+            )
             for sample in samples
         )
-    )
-    values = tuple(
-        builder.placeholder(argument, sample)
-        if isinstance(sample, torch.Tensor)
-        else builder.host_scalar(argument, sample)
-        if isinstance(sample, float)
-        else builder.host_integer(argument, cast(int, sample))
-        for argument, sample in zip(block.args, samples)
-    )
-    with builder.tracing():
-        # A host integer result is returned as a 0-dim int64 CPU Tensor.
-        results = tuple(
-            torch.ops.aten.full.default(
-                [], result, dtype=torch.int64, device=torch.device("cpu")
-            )
-            if isinstance(result, HostInt)
-            else result
-            for result in lower(builder, values)
-        )
-    outputs = [builder.value(result) for result in results]
-    block.add_ops(builder.operations)
-    block.add_op(ex.YieldOp(*outputs))
-    remove_dead_operations(block)
-    schedule = translate_block(
-        block,
-        arguments=tuple(
-            ("buffer", argument.type)
+        values = tuple(
+            builder.placeholder(argument, sample)
             if isinstance(sample, torch.Tensor)
-            else ("float" if isinstance(sample, float) else "int", None)
-            for argument, sample in zip(block.args, samples, strict=True)
-        ),
-        objects=builder.objects,
-        constants=builder.constants,
-        signatures=builder.launch_signatures,
-    )
-    return Fragment(block, fragment_function(schedule))
+            else builder.host_scalar(argument, sample)
+            if isinstance(sample, float)
+            else builder.host_integer(argument, cast(int, sample))
+            for argument, sample in zip(arguments, samples)
+        )
+        with builder.tracing(
+            host=any(not isinstance(sample, torch.Tensor) for sample in samples)
+        ):
+            results = tuple(lower(builder, values))
+            with builder.host_arguments():
+                # A host integer result is returned as a 0-dim int64 CPU Tensor.
+                results = tuple(
+                    torch.ops.aten.full.default(
+                        [],
+                        result,
+                        dtype=torch.int64,
+                        device=torch.device("cpu"),
+                    )
+                    if isinstance(result, HostInt)
+                    else result
+                    for result in results
+                )
+        outputs = tuple(builder.value(result) for result in results)
+        operations = remove_dead_operations(builder.operations, outputs)
+        return Fragment(arguments, tuple(operations), outputs, results, builder)
 
 
 class LoweredCall:
@@ -1244,3 +1293,26 @@ class LoweredCall:
             ).function
             self._fragments[key] = fragment
         return cast(tuple[torch.Tensor, ...], fragment(*payloads))
+
+
+__all__ = [
+    "ExecBuilder",
+    "Fragment",
+    "HostInt",
+    "HostScalar",
+    "Layout",
+    "LoweredCall",
+    "LoweringError",
+    "Operation",
+    "Value",
+    "active_builder",
+    "buffer_type",
+    "compile_fragment",
+    "layout_key",
+    "mlir_float",
+    "mlir_string",
+    "print_function",
+    "remove_dead_operations",
+    "resolve_operator",
+    "torch_constant_value",
+]

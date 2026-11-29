@@ -37,7 +37,7 @@ The application retains the returned process-group state. This keeps:
 | --- | --- |
 | Global rank, world size, and local device | Launcher and process-group init |
 | Which rank owns a sample, rotation, key, or limb range | Workload/application |
-| Local arithmetic | Eager execution or a prepared rank-local Program |
+| Local arithmetic | Eager execution or a rank-local compiled function |
 | Ordinary tensor collective semantics | `torch.distributed` |
 | Receiver allocation for typed HE values | `fhelium.distributed` |
 | Modular ciphertext reduction | Typed HE collective plus local engine add |
@@ -71,13 +71,13 @@ Current typed families include:
 
 Typed operations exchange value descriptors and payloads. A descriptor supplies the receiver's allocation shape and arithmetic state; communication completion determines when the reconstructed value can be consumed.
 
-## Collectives represented in Programs
+## Collectives in compiled functions
 
-A Program can represent rank queries, transfers, broadcasts, and reductions alongside local arithmetic. A process-group reference binds the rank-local handle for that group. The Program records each operation's operands and order; the application initializes the participating processes and binds their corresponding handles.
+A compiled function can contain a ciphertext all-reduce alongside local arithmetic. When the source calls `fhelium.distributed.all_reduce_ciphertext` during capture, the call is recorded as `fhelium_dist.all_reduce_add_ciphertext` on a process-group material, and its result replaces the reduced ciphertext as the Eager collective updates its argument in place. The process group is a material located in the source, so the compiled schedule runs the collective on the group the source passes; an exported artifact declares the group by symbol and the loading process binds a rank-local group to it.
 
-An additive ciphertext reduction combines partial results with modular addition. A generic reduction instead represents its combine calculation as a region with input and result values. The grouping and ordering selected by the collective must satisfy that region's mathematical requirements. Every participating rank follows a compatible collective sequence even when its local arithmetic work differs.
+The additive reduction combines partial results with modular addition, so the summed residues are independent of the grouping chosen by the collective. Every participating rank compiles the same collective sequence even when its local arithmetic work differs, and the ranks run their compiled calls in the same order.
 
-This model allows a worker to compose Python-controlled communication, represented collectives, and prepared local computation. [Communication semantics](communication-semantics.md) distinguishes independent objects, additive partials, and RNS shards.
+This model allows a worker to compose Python-controlled communication, compiled collectives, and compiled local computation. [Communication semantics](communication-semantics.md) distinguishes independent objects, additive partials, and RNS shards.
 
 ## Descriptor before payload
 

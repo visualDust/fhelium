@@ -28,16 +28,16 @@ def _state(ct: fh.Ciphertext) -> str:
 
 
 def late_relinearization(
-    engine: Engine, pair_count: int
+    engine: Engine, pair_count: int, device: torch.device
 ) -> tuple[fh.Ciphertext, torch.Tensor]:
     accumulator: fh.Ciphertext | None = None
     reference: torch.Tensor | None = None
     for index in range(pair_count):
         multiplicand = small_complex_vector(
-            engine.num_slots, seed=100 + index, scale=0.005
+            engine.num_slots, seed=100 + index, scale=0.005, device=device
         )
         multiplier = small_complex_vector(
-            engine.num_slots, seed=200 + index, scale=0.005
+            engine.num_slots, seed=200 + index, scale=0.005, device=device
         )
         multiplicand_ntt = cast(
             fh.Ciphertext,
@@ -68,9 +68,11 @@ def late_relinearization(
 
 
 def ntt_reuse(
-    engine: Engine,
+    engine: Engine, device: torch.device
 ) -> tuple[fh.Ciphertext, torch.Tensor]:
-    fixed_values = small_complex_vector(engine.num_slots, seed=300, scale=0.005)
+    fixed_values = small_complex_vector(
+        engine.num_slots, seed=300, scale=0.005, device=device
+    )
     fixed = cast(
         fh.Ciphertext,
         engine.coefficient_domain_to_ntt_domain(
@@ -81,7 +83,7 @@ def ntt_reuse(
     reference = torch.zeros_like(fixed_values)
     for index in range(3):
         source_values = small_complex_vector(
-            engine.num_slots, seed=301 + index, scale=0.005
+            engine.num_slots, seed=301 + index, scale=0.005, device=device
         )
         source = engine.coefficient_domain_to_ntt_domain(
             engine.encrypt_message(source_values)
@@ -104,8 +106,9 @@ def main() -> None:
     args = parser.parse_args()
     engine = make_engine(args)
 
-    late, late_reference = late_relinearization(engine, args.pair_count)
-    reuse, reuse_reference = ntt_reuse(engine)
+    device = torch.device(args.device)
+    late, late_reference = late_relinearization(engine, args.pair_count, device)
+    reuse, reuse_reference = ntt_reuse(engine, device)
     rows = []
     for name, value, reference in [
         ("late relinearization", late, late_reference),

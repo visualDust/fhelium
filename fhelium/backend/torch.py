@@ -9,14 +9,11 @@ from __future__ import annotations
 import json
 import operator
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
-from xdsl.dialects.builtin import StringAttr
-from xdsl.ir import Operation
 
-from fhelium.ir.dialects.torch import CallOp, TensorCallOp
 from .implementation import OperationInvocation
 from .lowering import ExecBuilder
 from .resources import BoundResource, ResourceRequirement
@@ -230,43 +227,17 @@ def prepare_tensor_call(
 
 @dataclass(frozen=True)
 class TorchCallImplementation:
-    """Run one registered Tensor function with caller-supplied Tensor operands."""
+    """Run one registered Tensor function with caller-supplied Tensor operands.
+
+    ``fhelium_ckks.tensor_call`` names the function by its ``target`` attribute, a key of :data:`TORCH_FUNCTIONS`, and passes its operands as described by the JSON ``descriptor`` attribute.
+    """
 
     name: str = "torch-tensor"
-    operation_types: tuple[type[Operation], ...] = (CallOp, TensorCallOp)
+    operations: tuple[str, ...] = ("fhelium_ckks.tensor_call",)
     supports_in_place: bool = False
-    _function: Callable[..., Any] | None = None
-    _descriptor: Any = None
-    _call: Callable | None = None
-
-    def supports_operation(self, operation: Operation) -> bool:
-        target = operation.attributes.get("fhelium.call.target")
-        kind = operation.attributes.get("fhelium.call.kind")
-        return (
-            isinstance(target, StringAttr)
-            and target.data in TORCH_FUNCTIONS
-            and kind == StringAttr("function")
-        )
-
-    def prepare_operation(
-        self, operation: Operation
-    ) -> TorchCallImplementation:
-        if not self.supports_operation(operation):
-            raise NotImplementedError(
-                f"Unsupported ordinary Tensor call: {operation.attributes.get('fhelium.call.target')}"
-            )
-        target = operation.attributes["fhelium.call.target"]
-        descriptor = operation.attributes["fhelium.call.arguments"]
-        assert isinstance(target, StringAttr) and isinstance(
-            descriptor, StringAttr
-        )
-        arguments = json.loads(descriptor.data)
-        function = TORCH_FUNCTIONS[target.data]
-        return TorchCallImplementation(
-            _function=function,
-            _descriptor=arguments,
-            _call=prepare_tensor_call(function, arguments),
-        )
+    _calls: dict[tuple[str, str], Callable] = field(
+        default_factory=dict, compare=False
+    )
 
     def resource_requirements(
         self, invocation: OperationInvocation
@@ -281,8 +252,19 @@ class TorchCallImplementation:
         builder: ExecBuilder,
         /,
     ) -> tuple[torch.Tensor, ...]:
-        assert self._call is not None
-        return self._call(inputs)
+        target = str(invocation.attributes["target"])
+        descriptor = str(invocation.attributes["descriptor"])
+        call = self._calls.get((target, descriptor))
+        if call is None:
+            function = TORCH_FUNCTIONS.get(target)
+            if function is None:
+                raise NotImplementedError(
+                    f"Unsupported ordinary Tensor call: {target}"
+                )
+            call = self._calls[(target, descriptor)] = prepare_tensor_call(
+                function, json.loads(descriptor)
+            )
+        return call(inputs)
 
 
 __all__ = ["TorchCallImplementation"]

@@ -1,0 +1,17 @@
+add_mlir_dialect_library(
+  FHEliumCKKSTransforms
+  AssignCkksDepths.cpp
+  AssignCkksScales.cpp
+  HoistRotations.cpp
+  OutlinePreparation.cpp
+  SinkModSwitch.cpp
+  DEPENDS
+  FHEliumCKKSIncGen
+  FHEliumCKKSPassIncGen
+  LINK_LIBS
+  PUBLIC
+  FHEliumCKKSDialect
+  FHEliumCKKSUtils
+  MLIRFuncDialect
+  MLIRIR
+  MLIRPass)

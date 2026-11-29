@@ -2,7 +2,7 @@
 
 **Example source:** [`examples/12_compile_layer.py`](https://github.com/VisualDust/fhelium/blob/main/examples/12_compile_layer.py)
 
-`@fc.compile` returns a `CompiledCallable` over the same Program, passes, and Backend as manual compilation. The first call with a new input specialization captures the function, transforms and links it, and executes it; later compatible calls reuse the resident specialization. On CUDA, the callable captures CUDA Graphs of its schedule's capture-safe segments at the second execution of a specialization and keeps each Graph only where replay is faster (`graph="auto"`, the default).
+`@fc.compile` returns a `CompiledCallable`. The first call with a new input specialization captures the function as an MLIR module, runs the pass pipeline, lowers and links it on the Backend, and executes it; later compatible calls reuse the resident specialization. On CUDA, the callable captures CUDA Graphs of its schedule's capture-safe segments at the second execution of a specialization and keeps each Graph only where replay is faster (`graph="auto"`, the default).
 
 Example 12 compiles one encrypted dense layer
 
@@ -60,9 +60,9 @@ $$
 
 ## Methods, nested calls, and scalar arguments
 
-A compiled method keeps one `CompiledCallable` per instance, with its own specializations; the two layers in the example each report two specializations. Capture reads instance attributes such as `self.prepared` as live material bindings; assignments to them inside the method are rejected.
+A compiled method keeps one `CompiledCallable` per instance, with its own specializations; the two layers in the example each report two specializations. Capture reads instance attributes such as `self.prepared` as materials, which each call locates again on the instance.
 
-`forward` calls the compiled `activate`. A compiled helper called during capture is inlined from its Python source and compiled under the options of the outer callable, so `forward` has one Program and one schedule. Calling `layer.activate(...)` directly uses its own specializations.
+`forward` calls the compiled `activate`. A compiled helper called during capture runs its source function on the traced arguments, so it is inlined and compiled under the options of the outer callable, and `forward` has one captured module and one schedule. Calling `layer.activate(...)` directly uses its own specializations.
 
 Python scalars are static parameters. Each `gain` value selects its own specialization; a quantity that changes from call to call should be a Tensor or value argument. Specialization records value kind, shape, strides, dtype, device, CKKS state, and static scalar arguments; Tensor contents and storage addresses are not part of it, so a new ciphertext with the same state reuses the specialization.
 
@@ -75,7 +75,7 @@ stats["cache"]      # source-cache eligibility
 stats["graphs"]     # one record per specialization and execution context
 ```
 
-`prepare_seconds` sums capture, pipeline, linking, binding, and kernel warm-up over all specializations. `cache` reports why the source cannot be found in the persistent cache before capture; in this example the source of `fhelium.algorithms.linear` contains a `from ... import` statement, which is outside the statically checked subset, so later processes find the entry by its captured Program instead, which still skips the pass pipeline. Each record in `graphs` has a route `state` (`"captured"` after the capture, `"warming"` before it), its replay count, a fallback reason, and per-segment records whose `choice` is `"graph"`, `"direct"`, or `"measuring"`.
+`prepare_seconds` sums the stage timings of all specializations: capture, pipeline, lowering, linking, and scheduling. `cache` reports why the source cannot be found in the persistent cache before capture; in this example the source of `fhelium.algorithms.linear` contains a `from ... import` statement, which is outside the statically checked subset, so later processes find the entry by the key of the captured module instead, which skips the pipeline, lowering, and linking. Each record in `graphs` has a route `state` (`"captured"` after the capture, `"warming"` before it), its replay count, a fallback reason, and per-segment records whose `choice` is `"graph"`, `"direct"`, or `"measuring"`.
 
 `layer.forward.prepare(x, 1.0)` prepares a specialization without executing it, and `clear()` releases the resident specializations and their Graphs. Steady latency excludes the first two calls of each specialization: the first runs the prepared schedule, the second captures its Graph segments.
 
@@ -83,11 +83,12 @@ stats["graphs"]     # one record per specialization and execution context
 
 ```python
 variant = layer.forward.specializations[0]
-variant.signature
-variant.compilation.program            # transformed Program
-for report in variant.compilation.reports:
-    print(report.name, report.seconds, report.stats)
+variant.path                           # "compiled", "trace", or "source"
+variant.timings                        # host seconds per stage
+print(variant.compiled.captured.to_text())   # lowered and fused function
 ```
+
+`path` records whether the call compiled the specialization or loaded it from the persistent cache by the key of its captured module (`"trace"`) or of its source (`"source"`). `compiled` holds the captured and linked function when the call compiled it.
 
 [Example 13](compose-and-execute-compile-pipeline.md) runs the same compiler stages with a caller-selected pipeline. [Choose compile boundaries](../how-to/choose-compile-boundaries.md) explains how function size, loops, scalars, and runtime decisions affect specializations, and [Compile a callable](../how-to/compile-callable.md) lists the options of `fc.compile`.
 

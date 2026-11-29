@@ -53,7 +53,7 @@ An SPMD workload selects subsets of the layout's prime IDs for each rank.
 - Montgomery multiply and conversions;
 - row selection and extension/reduction helpers;
 
-`NttContext` composes one `RnsContext` and owns the selected number theoretic transform (NTT) policy, device tables, prepared numerical calls, and forward/inverse transform methods. The two contexts share the native parameter tensor because the native NTT application binary interface reads both RNS parameters and inverse-transform normalization from that tensor. Context-owned numerical tables can be supplied as Program Tensor materials. The selected implementation consumes those tensors directly.
+`NttContext` composes one `RnsContext` and owns the selected number theoretic transform (NTT) policy, device tables, prepared numerical calls, and forward/inverse transform methods. The two contexts share the native parameter tensor because the native NTT application binary interface reads both RNS parameters and inverse-transform normalization from that tensor. Linking reads the context-owned numerical tables that lowered operations describe as `fhelium_rns.table` values. The selected implementation consumes those tensors directly.
 
 A caller or lowering supplies the physical basis role and any internal digit-row mapping. A native operator must not infer a global prime solely from an ambiguous local row count.
 

@@ -42,7 +42,7 @@ The Compile, Deploy, and Serve snippets reuse the Engine, keys, and ciphertext f
   />
   <DocCard
     title="Understand the architecture"
-    description="Follow values, CKKS state, Programs, Backend implementations, runtime mechanisms, and native execution."
+    description="Follow values, CKKS state, the compiler IR, Backend implementations, runtime mechanisms, and native execution."
     href="/concepts/"
   />
   <DocCard

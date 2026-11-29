@@ -1,0 +1,25 @@
+"""Run nanobind's stubgen on the built package rather than an installed one.
+
+The top-level package of a dotted ``--module`` is bound to its directory under the
+``-i`` import paths before stubgen imports it, so that editable installs or
+source checkouts of the same package elsewhere on ``sys.path`` are not used.
+"""
+
+import importlib.machinery
+import importlib.util
+import os
+import runpy
+import sys
+
+arguments = sys.argv[1:]
+module = arguments[arguments.index("--module") + 1]
+top = module.split(".")[0]
+for index, argument in enumerate(arguments[:-1] if "." in module else ()):
+    directory = os.path.join(arguments[index + 1], top)
+    if argument == "-i" and os.path.isdir(directory):
+        spec = importlib.machinery.ModuleSpec(top, None, is_package=True)
+        spec.submodule_search_locations = [directory]
+        sys.modules[top] = importlib.util.module_from_spec(spec)
+        break
+sys.argv[0] = "@FHELIUM_NB_STUBGEN@"
+runpy.run_path("@FHELIUM_NB_STUBGEN@", run_name="__main__")

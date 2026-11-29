@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from fhelium.backend._native_operands import named_tables
-from fhelium.ir.dialects import rns
 from fhelium.native.wrapper import rns_ops
 import torch
 
@@ -25,7 +24,7 @@ class NativeCenteredBasisExtensionImplementation:
     """
 
     name: str = "native-centered-basis-extension"
-    operation_types: tuple = (rns.CenteredBasisExtendOp,)
+    operations: tuple[str, ...] = ("fhelium_rns.centered_basis_extend",)
     supports_in_place: bool = False
 
     def resource_requirements(self, invocation):

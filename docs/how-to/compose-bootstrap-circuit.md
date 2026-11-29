@@ -139,17 +139,9 @@ linear = BsgsPlan(
 
 `group_major` retains reusable babies and finishes bounded blocks of groups; `baby_major` consumes babies one at a time into retained group sums; `auto` chooses from the stage's group and baby extents. `baby_steps_by_transform` supplies stage-specific partitions by stage name, and `group_batch_size` bounds simultaneous group outputs.
 
-`giant_step_reduction="aggregate"` streams unrounded giant key products and performs one shared quotient by the auxiliary modulus product and the dropped Q product. `"independent"` completes each giant's rescale and key switch before adding the Q outputs.
+`giant_step_reduction="aggregate"` streams unrounded giant key products and performs one shared quotient by the auxiliary modulus product together with the rescale of the depth transition, which divides by the product of the dropped Q primes and multiplies by the product of the primes that the next depth adds. `"independent"` completes each giant's rescale and key switch before adding the Q outputs.
 
-For ordinary Eager composition, `engine.sum_rotations(terms, rescale=True)` consumes `(ciphertext, rotation_key)` pairs; `None` denotes an unrotated contribution. To rewrite an existing Program, insert `AggregateRotationSumsPass` into a pipeline:
-
-```python
-from fhelium import compile as fc
-
-pipeline = fc.default_lower_and_fuse_pipeline().before(
-    "rotation-hoisting", fc.AggregateRotationSumsPass()
-)
-```
+For ordinary Eager composition, `engine.sum_rotations(terms, rescale=True)` consumes `(ciphertext, rotation_key)` pairs; `None` denotes an unrotated contribution. Under `fc.compile`, the call is captured as one `fhelium_ckks.rotation_sum` operation, which keeps the aggregated quotient and rescale.
 
 ## Provision keys and execute
 

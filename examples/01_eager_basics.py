@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-"""Basic dense-tensor CKKS encrypt/decrypt and arithmetic flow."""
+"""Encrypted slot arithmetic with Ciphertext operators and with Engine operations."""
 
 from __future__ import annotations
 
@@ -13,64 +13,52 @@ from common import (
     make_engine,
     print_table,
     small_complex_vector,
-    sync_if_cuda,
 )
+
+from fhelium.testing import compare
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     add_engine_args(parser)
-    parser.add_argument("--depth", type=int, default=0)
     args = parser.parse_args()
-
+    device = torch.device(args.device)
     engine = make_engine(args)
     slots = engine.num_slots
-    x = small_complex_vector(slots, seed=1)
-    y = small_complex_vector(slots, seed=2)
-    ct_x = engine.encrypt_message(x, depth=args.depth)
-    ct_y = engine.encrypt_message(y, depth=args.depth)
+    x = small_complex_vector(slots, seed=1, device=device)
+    y = small_complex_vector(slots, seed=2, device=device)
+    w = small_complex_vector(slots, seed=3, device=device)
 
-    # These are three independent branches. add is out-of-place and does
-    # not feed the multiplication or rotation below.
-    ct_sum = engine.add(ct_x, ct_y)
+    # One function evaluates on Tensors and on Ciphertexts.
+    def model(a, b):
+        return ((a * b + w) * 0.5).roll(1) - a.sum()
 
-    # Direct CKKS operands enter multiplication at the ordinary scale. The
-    # pending square scale is consumed after relinearization.
-    mul_x = engine.coefficient_domain_to_ntt_domain(ct_x)
-    mul_y = engine.coefficient_domain_to_ntt_domain(ct_y)
-    product_triplet = engine.multiply(mul_x, mul_y)
-    ct_product = engine.rescale_to_next_depth(
-        engine.relinearize(product_triplet)
+    print(compare(model, x, y, engine=engine))
+
+    # The same kind of program with each CKKS step written out.
+    ct_x = engine.encrypt_message(x)
+    ct_y = engine.encrypt_message(y)
+    product = engine.relinearize(
+        engine.multiply(
+            engine.coefficient_domain_to_ntt_domain(ct_x),
+            engine.coefficient_domain_to_ntt_domain(ct_y),
+        ),
+        rescale=True,
     )
-
-    ct_rotated = engine.rotate_with_key(ct_x, engine.rotation_key(1))
-    sync_if_cuda(torch.get_default_device())
+    rotated = engine.rotate_with_key(
+        product, engine.rotation_key(1, device=device)
+    )
 
     rows = []
-    for name, ct, reference in [
-        ("add", ct_sum, x + y),
-        (
-            "NTT + multiplication + relinearization + rescale",
-            ct_product,
-            x * y,
-        ),
-        ("rotate(+1)", ct_rotated, torch.roll(x, shifts=1, dims=0)),
-    ]:
-        error = error_stats(engine.decrypt_message(ct).cpu(), reference, slots)
+    for name, ct, reference in (
+        ("multiply, relinearize, rescale", product, x * y),
+        ("rotate(+1)", rotated, torch.roll(x * y, 1)),
+    ):
+        error = error_stats(engine.decrypt_message(ct), reference)
         rows.append(
-            [name, ct.depth, f"{error['max_abs']:.3e}", f"{error['rms']:.3e}"]
+            [name, ct.depth, f"{ct.scale:.6e}", f"{error['max_abs']:.3e}"]
         )
-
-    print(engine)
-    print_table(
-        ["operation", "output depth", "max abs error", "rms error"], rows
-    )
-    print(
-        "Unbatched ciphertext layout: "
-        f"[component, limb, coeff]={tuple(ct_x.data.shape)}, "
-        f"batch_shape={tuple(ct_x.batch_shape)}, "
-        f"prime_ids={ct_x.prime_ids}, bytes={ct_x.data.nbytes}"
-    )
+    print_table(["operation", "depth", "scale", "max abs error"], rows)
 
 
 if __name__ == "__main__":

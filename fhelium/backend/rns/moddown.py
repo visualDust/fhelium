@@ -6,14 +6,11 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
-from xdsl.ir import Operation
 from fhelium.backend.implementation import OperationInvocation
 from fhelium.backend.resources import BoundResource, ResourceRequirement
 from fhelium.native.tables import table_slots
-from fhelium.ir.dialects import rns
 from fhelium.native.wrapper import rns_ops
 
-from ._preparation import native_moddown_requirements, prepare_native_moddown
 from fhelium.backend.lowering import ExecBuilder
 
 
@@ -34,23 +31,12 @@ class NativeModDownImplementation:
 
     name: str = "native-key-switch-moddown"
     supports_in_place: bool = False
-    operation_types: tuple[type[Operation], ...] = (
-        rns.ModDownQpToQOp,
-        rns.ModDownNttQpToQOp,
-        rns.ModDownAddRescaleOp,
-        rns.RoundedTrailingQuotientOp,
+    operations: tuple[str, ...] = (
+        "fhelium_rns.moddown_qp_to_q",
+        "fhelium_rns.moddown_ntt_qp_to_q",
+        "fhelium_rns.moddown_add_rescale",
+        "fhelium_rns.rounded_trailing_quotient",
     )
-
-    @staticmethod
-    def tensor_requirements(operation, config):
-        if isinstance(operation, rns.RoundedTrailingQuotientOp):
-            return None
-        return native_moddown_requirements(operation, config)
-
-    def prepare_operation(self, operation):
-        if isinstance(operation, rns.RoundedTrailingQuotientOp):
-            return self
-        return prepare_native_moddown(self, operation)
 
     def resource_requirements(
         self, invocation: OperationInvocation
@@ -70,13 +56,13 @@ class NativeModDownImplementation:
         attributes = invocation.attributes
         names = cast(tuple[str, ...], attributes["parameter_names"])
         tensors = dict(zip(names, values[len(values) - len(names) :]))
-        operation_type = invocation.operation_type
+        operation = invocation.operation
         rounding = str(
             attributes.get(
                 "rounding", attributes.get("moddown_rounding", "nearest")
             )
         )
-        if operation_type is rns.RoundedTrailingQuotientOp:
+        if operation == "fhelium_rns.rounded_trailing_quotient":
             return (
                 rns_ops.rounded_trailing_quotient(
                     values[0],
@@ -85,7 +71,7 @@ class NativeModDownImplementation:
                     str(attributes["rounding"]),
                 ),
             )
-        if operation_type is rns.ModDownAddRescaleOp:
+        if operation == "fhelium_rns.moddown_add_rescale":
             drop_count = attributes.get("joint_drop_count")
             if drop_count is None:
                 drop_count = tensors["joint_drop_positions"].numel()
@@ -102,7 +88,7 @@ class NativeModDownImplementation:
                 ),
             )
         p_count = int(cast(int, attributes["p_count"]))
-        if operation_type is rns.ModDownNttQpToQOp:
+        if operation == "fhelium_rns.moddown_ntt_qp_to_q":
             return (
                 rns_ops.moddown_ntt_qp_to_q(
                     values[0],

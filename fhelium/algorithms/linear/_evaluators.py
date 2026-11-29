@@ -190,8 +190,15 @@ class BsgsPlan:
             raise ValueError(
                 "giant_step_reduction must be aggregate or independent"
             )
-        if self.basis_conversion not in {None, "exact", "crt", "normalized_crt"}:
-            raise ValueError("basis_conversion must be exact, crt, or normalized_crt")
+        if self.basis_conversion not in {
+            None,
+            "exact",
+            "crt",
+            "normalized_crt",
+        }:
+            raise ValueError(
+                "basis_conversion must be exact, crt, or normalized_crt"
+            )
         stage_steps = dict(self.baby_steps_by_transform or {})
         if any(not name or step <= 0 for name, step in stage_steps.items()):
             raise ValueError(
@@ -305,7 +312,8 @@ class BsgsPlan:
                         for step in steps
                     ],
                     output_domain="ntt",
-                    basis_conversion=self.basis_conversion or arithmetic.basis_conversion,
+                    basis_conversion=self.basis_conversion
+                    or arithmetic.basis_conversion,
                 ),
                 strict=True,
             )
@@ -369,7 +377,8 @@ class BsgsPlan:
             return engine.sum_rotations(
                 self._rotation_terms(arithmetic, products, rotation_paths),
                 rescale=True,
-                basis_conversion=self.basis_conversion or arithmetic.basis_conversion,
+                basis_conversion=self.basis_conversion
+                or arithmetic.basis_conversion,
             )
         result: Ciphertext | None = None
         for giant, inner in products:
@@ -405,7 +414,8 @@ class BsgsPlan:
                     inner,
                     key,
                     output_domain="ntt",
-                    basis_conversion=self.basis_conversion or arithmetic.basis_conversion,
+                    basis_conversion=self.basis_conversion
+                    or arithmetic.basis_conversion,
                 )
             yield inner, path[-1]
             del inner
@@ -437,9 +447,9 @@ class BsgsPlan:
                 diagonal=diagonal,
             )
             # Native grouped products require one plaintext axis per batch axis.
-            if ciphertext.data.ndim > 3:
+            if ciphertext.is_batched:
                 assert plaintext.data is not None
-                batch_axes = (1,) * (ciphertext.data.ndim - 3)
+                batch_axes = (1,) * len(ciphertext.batch_shape)
                 fields = {
                     "data": plaintext.data.reshape(
                         *batch_axes, *plaintext.data.shape[-2:]

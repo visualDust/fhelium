@@ -159,6 +159,29 @@ function binaryCommand(
   "fhelium==${binary.fhelium_version}"`
 }
 
+// The compiler extension builds against the LLVM/MLIR installation built by
+// packaging/build_mlir.py; FHELIUM_MLIR_DIR names its CMake package.
+function mlirCommand(selection: InstallSelection, script: string): string {
+  if (selection.os === 'windows-x86_64') {
+    return `python ${script} \`
+  --prefix "$env:LOCALAPPDATA\\fhelium-mlir" \`
+  --work-dir "$env:TEMP\\fhelium-mlir-build"
+$env:FHELIUM_MLIR_DIR = "$env:LOCALAPPDATA\\fhelium-mlir\\lib\\cmake\\mlir"`
+  }
+  return `python ${script} \\
+  --prefix "$HOME/.local/opt/fhelium-mlir" \\
+  --work-dir "$HOME/.cache/fhelium-mlir-build"
+export FHELIUM_MLIR_DIR="$HOME/.local/opt/fhelium-mlir/lib/cmake/mlir"`
+}
+
+function mlirScriptDownload(selection: InstallSelection, version: string): string {
+  const url = `https://raw.githubusercontent.com/VisualDust/fhelium/v${version}/packaging/build_mlir.py`
+  if (selection.os === 'windows-x86_64') {
+    return `Invoke-WebRequest ${url} -OutFile build_mlir.py`
+  }
+  return `curl -fsSLO ${url}`
+}
+
 function sourcePipCommand(
   selection: InstallSelection,
   backend: 'CPU' | 'CPU+CUDA' | 'CPU+HIP',
@@ -183,12 +206,14 @@ function sourceGitHubCommand(
   if (selection.os === 'windows-x86_64') {
     return `git clone --branch "v${version}" --depth 1 https://github.com/VisualDust/fhelium.git
 Set-Location fhelium
+${mlirCommand(selection, 'packaging\\build_mlir.py')}
 $env:CMAKE_ARGS = "-DFHELIUM_NATIVE_BACKENDS=${backend}"
 python -m pip install . \`
   --no-build-isolation --no-cache-dir --verbose`
   }
   return `git clone --branch "v${version}" --depth 1 https://github.com/VisualDust/fhelium.git
 cd fhelium
+${mlirCommand(selection, 'packaging/build_mlir.py')}
 CMAKE_ARGS="-DFHELIUM_NATIVE_BACKENDS=${backend}" \\
   python -m pip install . --no-build-isolation --no-cache-dir --verbose`
 }
@@ -238,7 +263,8 @@ function resolvePackageInstall(
     return {
       selection, torch, source,
       commands: [
-        'python -m pip install "scikit-build-core==1.0.3" "cmake>=3.21" ninja',
+        'python -m pip install "scikit-build-core==1.0.3" "nanobind==2.15.0" "cmake>=3.21" ninja',
+        mlirCommand(selection, 'packaging/build_mlir.py'),
         'CMAKE_ARGS="-DFHELIUM_NATIVE_BACKENDS=CPU+HIP" python -m pip install . --no-build-isolation --no-cache-dir --verbose',
       ],
     }
@@ -249,10 +275,13 @@ function resolvePackageInstall(
     source,
     commands: [
       torchCommand(torch),
-      `python -m pip install "scikit-build-core>=1.0.3" "cmake>=3.18" ninja`,
-      selection.method === 'source-pip'
-        ? sourcePipCommand(selection, backend, catalog.fhelium_version)
-        : sourceGitHubCommand(selection, backend, catalog.fhelium_version),
+      `python -m pip install "scikit-build-core>=1.0.3" "nanobind==2.15.0" "cmake>=3.20" ninja`,
+      ...(selection.method === 'source-pip'
+        ? [
+            `${mlirScriptDownload(selection, catalog.fhelium_version)}\n${mlirCommand(selection, 'build_mlir.py')}`,
+            sourcePipCommand(selection, backend, catalog.fhelium_version),
+          ]
+        : [sourceGitHubCommand(selection, backend, catalog.fhelium_version)]),
     ],
   }
 }

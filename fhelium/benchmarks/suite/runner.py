@@ -97,7 +97,9 @@ def _qualify(prepared: PreparedWorkload, output: Any) -> dict[str, Any]:
     actual = prepared.decode(output)
     if isinstance(output, torch.Tensor):
         if not torch.equal(actual, prepared.expected):
-            raise ArithmeticError("Residue output differs from the integer oracle")
+            raise ArithmeticError(
+                "Residue output differs from the integer oracle"
+            )
         return {
             "max_absolute_error": 0,
             "rms_error": 0,

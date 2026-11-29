@@ -185,6 +185,7 @@ class Matrix:
     platforms: tuple[Platform, ...]
     configurations: tuple[Configuration, ...]
     scikit_build_core_version: str
+    nanobind_version: str
     jsonschema_version: str
     artifact_base_url: str
     simple_index_base_url: str
@@ -369,6 +370,7 @@ def load_matrix(
             Configuration.parse(item) for item in raw["configurations"]
         ),
         scikit_build_core_version=raw["scikit_build_core_version"],
+        nanobind_version=raw["nanobind_version"],
         jsonschema_version=raw["jsonschema_version"],
         artifact_base_url=raw["artifact_base_url"],
         simple_index_base_url=raw["simple_index_base_url"],
@@ -390,7 +392,9 @@ def selector_catalog(matrix: Matrix, *, fhelium_version: str) -> dict[str, Any]:
         if configuration.has_hip:
             compute = configuration.builder_environment
         elif configuration.torch_cuda_version is not None:
-            compute = f"cuda-{configuration.torch_cuda_version.replace('.', '')}"
+            compute = (
+                f"cuda-{configuration.torch_cuda_version.replace('.', '')}"
+            )
         else:
             compute = "cpu"
         for platform_id in configuration.platform_targets:

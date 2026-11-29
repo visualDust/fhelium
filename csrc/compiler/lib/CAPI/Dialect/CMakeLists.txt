@@ -1,0 +1,60 @@
+add_mlir_public_c_api_library(
+  FHEliumCAPICKKS
+  PARTIAL_SOURCES_INTENDED
+  CKKS.cpp
+  DEPENDS
+  FHEliumCKKSIncGen
+  LINK_LIBS
+  PUBLIC
+  FHEliumCKKSDialect)
+
+add_mlir_public_c_api_library(
+  FHEliumCAPILogical
+  PARTIAL_SOURCES_INTENDED
+  Logical.cpp
+  DEPENDS
+  FHEliumCKKSIncGen
+  FHEliumLogicalIncGen
+  LINK_LIBS
+  PUBLIC
+  FHEliumLogicalDialect)
+
+add_mlir_public_c_api_library(
+  FHEliumCAPIDist
+  PARTIAL_SOURCES_INTENDED
+  Dist.cpp
+  DEPENDS
+  FHEliumDistIncGen
+  LINK_LIBS
+  PUBLIC
+  FHEliumDistDialect)
+
+add_mlir_public_c_api_library(
+  FHEliumCAPIMemory
+  PARTIAL_SOURCES_INTENDED
+  Memory.cpp
+  DEPENDS
+  FHEliumMemoryIncGen
+  LINK_LIBS
+  PUBLIC
+  FHEliumMemoryDialect)
+
+add_mlir_public_c_api_library(
+  FHEliumCAPIRNS
+  PARTIAL_SOURCES_INTENDED
+  RNS.cpp
+  DEPENDS
+  FHEliumRNSIncGen
+  LINK_LIBS
+  PUBLIC
+  FHEliumRNSDialect)
+
+add_mlir_public_c_api_library(
+  FHEliumCAPINTT
+  PARTIAL_SOURCES_INTENDED
+  NTT.cpp
+  DEPENDS
+  FHEliumNTTIncGen
+  LINK_LIBS
+  PUBLIC
+  FHEliumNTTDialect)

@@ -247,10 +247,12 @@ FAKE_BODIES = {
     ),
     "fhelium_ckks_ops::rotation_sum": (
         "source = sources[0]\n"
-        "return source.new_empty((source.size(0), *source.shape[1:-2], remaining_q_count, source.size(-1)))"
+        "rows = _table(tables, 'key_switch', 'joint_remaining_parameters').size(1) if rescale else source.size(-2)\n"
+        "return source.new_empty((source.size(0), *source.shape[1:-2], rows, source.size(-1)))"
     ),
     "fhelium_ckks_ops::rotation_sum_finish_": (
-        "return ordinary.new_empty((ordinary.size(0), *ordinary.shape[1:-2], remaining_q_count, ordinary.size(-1)))"
+        "rows = _table(tables, 'key_switch', 'joint_remaining_parameters').size(1) if rescale else ordinary.size(-2)\n"
+        "return ordinary.new_empty((ordinary.size(0), *ordinary.shape[1:-2], rows, ordinary.size(-1)))"
     ),
     "fhelium_ckks_ops::grouped_rotation_weighted_sum": (
         "return source.new_empty((group_count, *source.shape))"

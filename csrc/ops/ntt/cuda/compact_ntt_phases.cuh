@@ -54,7 +54,8 @@ __device__ __forceinline__ void load_run(T (&out)[C], const T* p) {
       const int4 v = __ldg(reinterpret_cast<const int4*>(p + i));
       const T* vt = reinterpret_cast<const T*>(&v);
 #pragma unroll
-      for (int k = 0; k < 16 / static_cast<int>(sizeof(T)); ++k) out[i + k] = vt[k];
+      for (int k = 0; k < 16 / static_cast<int>(sizeof(T)); ++k)
+        out[i + k] = vt[k];
     }
   } else if constexpr (bytes == 8) {
     const int2 v = __ldg(reinterpret_cast<const int2*>(p));
@@ -97,12 +98,14 @@ struct MontgomeryTwiddles {
       load_run<T, C>(run.w, t + index);
     }
     template <int C>
-    __device__ __forceinline__ T mul(const Run<C>& run, int c, T value,
-                                     const Modulus<T>& m) const {
+    __device__ __forceinline__ T
+    mul(const Run<C>& run, int c, T value, const Modulus<T>& m) const {
       return m.mul(run.w[c], value);
     }
   };
-  __device__ __forceinline__ Row row(int r) const { return {data + r * row_stride}; }
+  __device__ __forceinline__ Row row(int r) const {
+    return {data + r * row_stride};
+  }
 };
 
 // [prime, N, 2] pairs of a standard root w < q and floor(w 2^32 / q).
@@ -119,10 +122,12 @@ struct Shoup32Twiddles {
       load_run<int32_t, 2 * C>(run.w, t + 2 * index);
     }
     template <int C>
-    __device__ __forceinline__ int32_t mul(const Run<C>& run, int c, int32_t value,
+    __device__ __forceinline__ int32_t mul(const Run<C>& run,
+                                           int c,
+                                           int32_t value,
                                            const Modulus<int32_t>& m) const {
-      const uint32_t q = static_cast<uint32_t>(m.lo) |
-                         (static_cast<uint32_t>(m.hi) << 16);
+      const uint32_t q =
+          static_cast<uint32_t>(m.lo) | (static_cast<uint32_t>(m.hi) << 16);
       const uint32_t x = static_cast<uint32_t>(value);
       // q < 2^30, w < q and x < 2q: the remainder lies in [0, 2q).
       return static_cast<int32_t>(
@@ -130,7 +135,9 @@ struct Shoup32Twiddles {
           __umulhi(x, static_cast<uint32_t>(run.w[2 * c + 1])) * q);
     }
   };
-  __device__ __forceinline__ Row row(int r) const { return {data + r * row_stride}; }
+  __device__ __forceinline__ Row row(int r) const {
+    return {data + r * row_stride};
+  }
 };
 
 struct PassOperand {
@@ -149,7 +156,7 @@ struct StoreValues {};
 // representative of the standard residue.
 enum class InverseOutput { Montgomery, StandardLazy, Standard, Centered };
 
-template <typename T, InverseOutput OUT>
+template <typename T, InverseOutput Output>
 struct StoreInverse {
   T* data;
   int64_t batch_stride, row_stride;
@@ -158,26 +165,33 @@ struct StoreInverse {
     T n_inverse;
     __device__ __forceinline__ T convert(T v, const Modulus<T>& m) const {
       v = m.mul(v, n_inverse);
-      if constexpr (OUT != InverseOutput::Montgomery) {
+      if constexpr (Output != InverseOutput::Montgomery) {
         v = montgomery_reduce(v, m.lo, m.hi, m.neg_lo, m.neg_hi);
-        if constexpr (OUT != InverseOutput::StandardLazy) {
+        if constexpr (Output != InverseOutput::StandardLazy) {
           v = reduce_lazy_residue(v, m.twice);
-          if constexpr (OUT == InverseOutput::Centered) v = center_residue(v, m.twice);
+          if constexpr (Output == InverseOutput::Centered)
+            v = center_residue(v, m.twice);
         }
       }
       return v;
     }
     template <int E>
-    __device__ __forceinline__ void store_run(int c, T (&x)[E], const Modulus<T>& m) const {
+    __device__ __forceinline__ void store_run(int c,
+                                              T (&x)[E],
+                                              const Modulus<T>& m) const {
 #pragma unroll
       for (int e = 0; e < E; ++e) x[e] = convert(x[e], m);
       compact::store_run<T, E>(p + c, x);
     }
-    __device__ __forceinline__ void store(int c, T v, const Modulus<T>& m) const {
+    __device__ __forceinline__ void store(int c,
+                                          T v,
+                                          const Modulus<T>& m) const {
       p[c] = convert(v, m);
     }
   };
-  __device__ __forceinline__ Bound bind(int batch, int row, const T* params,
+  __device__ __forceinline__ Bound bind(int batch,
+                                        int row,
+                                        const T* params,
                                         int64_t param_stride) const {
     return {data + batch * batch_stride + row * row_stride,
             params[RNS_PARAM_N_INV_MONTGOMERY * param_stride + row]};
@@ -197,11 +211,15 @@ struct StoreAddScaled {
     T* p;
     const T* a;
     T multiplier;
-    __device__ __forceinline__ void store(int c, T v, const Modulus<T>& m) const {
+    __device__ __forceinline__ void store(int c,
+                                          T v,
+                                          const Modulus<T>& m) const {
       p[c] = add_lazy_residues(v, m.mul(a[c], multiplier), m.twice);
     }
     template <int E>
-    __device__ __forceinline__ void store_run(int c, T (&x)[E], const Modulus<T>& m) const {
+    __device__ __forceinline__ void store_run(int c,
+                                              T (&x)[E],
+                                              const Modulus<T>& m) const {
       T addends[E];
       load_run<T, E>(addends, a + c);
 #pragma unroll
@@ -210,7 +228,10 @@ struct StoreAddScaled {
       compact::store_run<T, E>(p + c, x);
     }
   };
-  __device__ __forceinline__ Bound bind(int batch, int row, const T*, int64_t) const {
+  __device__ __forceinline__ Bound bind(int batch,
+                                        int row,
+                                        const T*,
+                                        int64_t) const {
     return {data + batch * batch_stride + row * row_stride,
             addend + batch * addend_batch_stride + row * addend_row_stride,
             multiplier[row * multiplier_stride]};
@@ -234,12 +255,16 @@ struct AccumulateKeyProducts {
     const T* k1;
     T* a0;
     T* a1;
-    __device__ __forceinline__ void store(int c, T v, const Modulus<T>& m) const {
+    __device__ __forceinline__ void store(int c,
+                                          T v,
+                                          const Modulus<T>& m) const {
       a0[c] = add_lazy_residues(a0[c], m.mul(v, k0[c]), m.twice);
       a1[c] = add_lazy_residues(a1[c], m.mul(v, k1[c]), m.twice);
     }
     template <int E>
-    __device__ __forceinline__ void store_run(int c, T (&x)[E], const Modulus<T>& m) const {
+    __device__ __forceinline__ void store_run(int c,
+                                              T (&x)[E],
+                                              const Modulus<T>& m) const {
       T key0[E], key1[E], sum0[E], sum1[E];
       load_run<T, E>(key0, k0 + c);
       load_run<T, E>(key1, k1 + c);
@@ -254,13 +279,18 @@ struct AccumulateKeyProducts {
       compact::store_run<T, E>(a1 + c, sum1);
     }
   };
-  __device__ __forceinline__ Bound bind(int batch, int row, const T*, int64_t) const {
+  __device__ __forceinline__ Bound bind(int batch,
+                                        int row,
+                                        const T*,
+                                        int64_t) const {
     const int key_row = row < key_q_rows ? key_row_start + row
                                          : key_p_row_start + (row - key_q_rows);
     const T* k = key + key_row * key_row_stride;
-    return {k, k + key_component_stride,
-            accumulator0 + batch * layout0.batch_stride + row * layout0.row_stride,
-            accumulator1 + batch * layout1.batch_stride + row * layout1.row_stride};
+    return {
+        k,
+        k + key_component_stride,
+        accumulator0 + batch * layout0.batch_stride + row * layout0.row_stride,
+        accumulator1 + batch * layout1.batch_stride + row * layout1.row_stride};
   }
 };
 
@@ -270,8 +300,10 @@ __device__ __forceinline__ int padded(int i) { return i + (i >> 5); }
 // Pairs that differ only below BIT share a twiddle; the C distinct twiddles
 // are consecutive table entries starting at `index`.
 template <typename T, bool INVERSE, int K, int BIT, typename Row>
-__device__ __forceinline__ void window_stage_at(T (&x)[1 << K], const Row& tw, int index,
-                                             const Modulus<T>& m) {
+__device__ __forceinline__ void window_stage_at(T (&x)[1 << K],
+                                                const Row& tw,
+                                                int index,
+                                                const Modulus<T>& m) {
   constexpr int E = 1 << K;
   constexpr int C = E >> (BIT + 1);
   typename Row::template Run<C> run;
@@ -287,20 +319,23 @@ __device__ __forceinline__ void window_stage_at(T (&x)[1 << K], const Row& tw, i
       x[high] = sub_lazy_residues(u, v, m.twice);
     } else {
       const T v = x[high];
-      x[high] = tw.template mul<C>(run, e >> (BIT + 1),
-                                   sub_lazy_residues(u, v, m.twice), m);
+      x[high] = tw.template mul<C>(
+          run, e >> (BIT + 1), sub_lazy_residues(u, v, m.twice), m);
       x[e] = add_lazy_residues(u, v, m.twice);
     }
   }
 }
 
 template <typename T, bool INVERSE, int K, typename Row>
-__device__ __forceinline__ void window_stage(T (&x)[1 << K], const Row& tw, int bit,
-                                             int index, const Modulus<T>& m) {
+__device__ __forceinline__ void window_stage(
+    T (&x)[1 << K], const Row& tw, int bit, int index, const Modulus<T>& m) {
   static_assert(K == 3, "stage dispatch covers three register bits");
-  if (bit == 0) window_stage_at<T, INVERSE, K, 0>(x, tw, index, m);
-  else if (bit == 1) window_stage_at<T, INVERSE, K, 1>(x, tw, index, m);
-  else window_stage_at<T, INVERSE, K, 2>(x, tw, index, m);
+  if (bit == 0)
+    window_stage_at<T, INVERSE, K, 0>(x, tw, index, m);
+  else if (bit == 1)
+    window_stage_at<T, INVERSE, K, 1>(x, tw, index, m);
+  else
+    window_stage_at<T, INVERSE, K, 2>(x, tw, index, m);
 }
 
 // One pass of M stages over tiles of 2^M coefficients. A tile is indexed by
@@ -309,13 +344,25 @@ __device__ __forceinline__ void window_stage(T (&x)[1 << K], const Row& tw, int 
 // first_stage + l; inverse local stage l acts on r bit l. LOAD applies to the
 // values read from `source`; `output` receives the values of a final pass,
 // and other passes store to `destination`.
-template <typename T, typename Twiddles, bool INVERSE, int M, bool COLUMN,
-          Load LOAD, typename Output>
-__global__ void __launch_bounds__(kPassThreads) compact_ntt_pass_kernel(
-    const T* __restrict__ source, PassOperand source_layout, T* destination,
-    PassOperand destination_layout, Output output, const Twiddles twiddles,
-    const T* __restrict__ params, int64_t param_stride, int log_n, int first_stage,
-    int log_columns) {
+template <typename T,
+          typename Twiddles,
+          bool INVERSE,
+          int M,
+          bool COLUMN,
+          Load LOAD,
+          typename Output>
+__global__ void __launch_bounds__(kPassThreads)
+    compact_ntt_pass_kernel(const T* __restrict__ source,
+                            PassOperand source_layout,
+                            T* destination,
+                            PassOperand destination_layout,
+                            Output output,
+                            const Twiddles twiddles,
+                            const T* __restrict__ params,
+                            int64_t param_stride,
+                            int log_n,
+                            int first_stage,
+                            int log_columns) {
   constexpr int K = kRoundBits;
   constexpr int E = kRoundSize;
   constexpr int ROUNDS = (M + K - 1) / K;
@@ -343,7 +390,8 @@ __global__ void __launch_bounds__(kPassThreads) compact_ntt_pass_kernel(
   auto shared_index = [&](int r) {
     return padded(COLUMN ? (r << log_columns) + lane : (lane << M) + r);
   };
-  const T* in = source + batch * source_layout.batch_stride + row * source_layout.row_stride;
+  const T* in = source + batch * source_layout.batch_stride +
+                row * source_layout.row_stride;
   T* out = destination + batch * destination_layout.batch_stride +
            row * destination_layout.row_stride;
   T x[E];
@@ -373,7 +421,8 @@ __global__ void __launch_bounds__(kPassThreads) compact_ntt_pass_kernel(
       }
     } else {
 #pragma unroll
-      for (int e = 0; e < E; ++e) x[e] = shared[shared_index(base | (e << low))];
+      for (int e = 0; e < E; ++e)
+        x[e] = shared[shared_index(base | (e << low))];
     }
     const int first = global_index(base);
 #pragma unroll
@@ -392,7 +441,8 @@ __global__ void __launch_bounds__(kPassThreads) compact_ntt_pass_kernel(
           store_run<T, E>(out + global_index(base), x);
         } else {
 #pragma unroll
-          for (int e = 0; e < E; ++e) out[global_index(base | (e << low))] = x[e];
+          for (int e = 0; e < E; ++e)
+            out[global_index(base | (e << low))] = x[e];
         }
       } else {
         const auto bound = output.bind(batch, row, params, param_stride);
@@ -400,13 +450,15 @@ __global__ void __launch_bounds__(kPassThreads) compact_ntt_pass_kernel(
           bound.template store_run<E>(global_index(base), x, m);
         } else {
 #pragma unroll
-          for (int e = 0; e < E; ++e) bound.store(global_index(base | (e << low)), x[e], m);
+          for (int e = 0; e < E; ++e)
+            bound.store(global_index(base | (e << low)), x[e], m);
         }
       }
     } else {
       __syncthreads();
 #pragma unroll
-      for (int e = 0; e < E; ++e) shared[shared_index(base | (e << low))] = x[e];
+      for (int e = 0; e < E; ++e)
+        shared[shared_index(base | (e << low))] = x[e];
       __syncthreads();
     }
   }
@@ -424,12 +476,25 @@ inline PassGeometry pass_geometry(int64_t n) {
   return {log_n, log_n / 2, log_n - log_n / 2};
 }
 
-template <typename T, typename Twiddles, bool INVERSE, int M, bool COLUMN, Load LOAD,
+template <typename T,
+          typename Twiddles,
+          bool INVERSE,
+          int M,
+          bool COLUMN,
+          Load LOAD,
           typename Output>
-void launch_pass_m(const T* source, PassOperand source_layout, T* destination,
-                   PassOperand destination_layout, const Output& output,
-                   const Twiddles& twiddles, const T* params, int64_t param_stride,
-                   int log_n, int first_stage, int rows, int batches,
+void launch_pass_m(const T* source,
+                   PassOperand source_layout,
+                   T* destination,
+                   PassOperand destination_layout,
+                   const Output& output,
+                   const Twiddles& twiddles,
+                   const T* params,
+                   int64_t param_stride,
+                   int log_n,
+                   int first_stage,
+                   int rows,
+                   int batches,
                    cudaStream_t stream) {
   constexpr int K = kRoundBits;
   const int lanes_per_block = kPassThreads >> (M - K);
@@ -438,27 +503,60 @@ void launch_pass_m(const T* source, PassOperand source_layout, T* destination,
   int log_columns = 0;
   while ((1 << log_columns) < lanes) ++log_columns;
   const int tile = (1 << M) << log_columns;
-  const size_t shared_bytes = static_cast<size_t>(tile + tile / 32 + 1) * sizeof(T);
+  const size_t shared_bytes =
+      static_cast<size_t>(tile + tile / 32 + 1) * sizeof(T);
   // Batches of one row run adjacently and share its twiddles in L2.
   const dim3 grid(groups >> log_columns, batches, rows);
   compact_ntt_pass_kernel<T, Twiddles, INVERSE, M, COLUMN, LOAD, Output>
-      <<<grid, lanes << (M - K), shared_bytes, stream>>>(
-          source, source_layout, destination, destination_layout, output, twiddles,
-          params, param_stride, log_n, first_stage, log_columns);
+      <<<grid, lanes << (M - K), shared_bytes, stream>>>(source,
+                                                         source_layout,
+                                                         destination,
+                                                         destination_layout,
+                                                         output,
+                                                         twiddles,
+                                                         params,
+                                                         param_stride,
+                                                         log_n,
+                                                         first_stage,
+                                                         log_columns);
 }
 
-template <typename T, typename Twiddles, bool INVERSE, bool COLUMN, Load LOAD,
+template <typename T,
+          typename Twiddles,
+          bool INVERSE,
+          bool COLUMN,
+          Load LOAD,
           typename Output>
-void launch_pass(int stages, const T* source, PassOperand source_layout, T* destination,
-                 PassOperand destination_layout, const Output& output,
-                 const Twiddles& twiddles, const T* params, int64_t param_stride,
-                 int log_n, int first_stage, int rows, int batches,
+void launch_pass(int stages,
+                 const T* source,
+                 PassOperand source_layout,
+                 T* destination,
+                 PassOperand destination_layout,
+                 const Output& output,
+                 const Twiddles& twiddles,
+                 const T* params,
+                 int64_t param_stride,
+                 int log_n,
+                 int first_stage,
+                 int rows,
+                 int batches,
                  cudaStream_t stream) {
-#define FHELIUM_COMPACT_PASS(M)                                                    \
-  case M:                                                                         \
-    launch_pass_m<T, Twiddles, INVERSE, M, COLUMN, LOAD, Output>(                 \
-        source, source_layout, destination, destination_layout, output, twiddles, \
-        params, param_stride, log_n, first_stage, rows, batches, stream);         \
+#define FHELIUM_COMPACT_PASS(M)                                   \
+  case M:                                                         \
+    launch_pass_m<T, Twiddles, INVERSE, M, COLUMN, LOAD, Output>( \
+        source,                                                   \
+        source_layout,                                            \
+        destination,                                              \
+        destination_layout,                                       \
+        output,                                                   \
+        twiddles,                                                 \
+        params,                                                   \
+        param_stride,                                             \
+        log_n,                                                    \
+        first_stage,                                              \
+        rows,                                                     \
+        batches,                                                  \
+        stream);                                                  \
     break;
   switch (stages) {
     FHELIUM_COMPACT_PASS(4)
@@ -490,8 +588,10 @@ Operand<T> operand(const torch::Tensor& tensor) {
                   tensor.stride(1) * sizeof(T) % 16 == 0 &&
                   tensor.stride(0) * sizeof(T) % 16 == 0,
               "Compact NTT operands require 16-byte aligned rows");
-  return {tensor.data_ptr<T>(), {tensor.stride(0), tensor.stride(1)},
-          static_cast<int>(tensor.size(1)), static_cast<int>(tensor.size(0)),
+  return {tensor.data_ptr<T>(),
+          {tensor.stride(0), tensor.stride(1)},
+          static_cast<int>(tensor.size(1)),
+          static_cast<int>(tensor.size(0)),
           static_cast<int>(tensor.size(2))};
 }
 
@@ -501,7 +601,8 @@ template <typename T, typename Function>
 void with_twiddles(const torch::Tensor& table, Function&& function) {
   TORCH_CHECK(reinterpret_cast<uintptr_t>(table.data_ptr()) % 16 == 0 &&
                   table.stride(0) * table.element_size() % 16 == 0 &&
-                  table.stride(-1) == 1 && (table.dim() == 2 || table.stride(1) == 2),
+                  table.stride(-1) == 1 &&
+                  (table.dim() == 2 || table.stride(1) == 2),
               "Compact twiddle rows must be contiguous and 16-byte aligned");
   if constexpr (std::is_same_v<T, int32_t>) {
     if (table.dim() == 3) {
@@ -515,30 +616,55 @@ void with_twiddles(const torch::Tensor& table, Function&& function) {
 // Forward transform of `source` into `destination` (which may alias it),
 // with the final values delivered to `output`.
 template <typename T, Load LOAD, typename Output>
-void forward(const Operand<T>& source, const Operand<T>& destination,
-             const Output& output, const torch::Tensor& twiddles,
-             const torch::Tensor& params, cudaStream_t stream) {
+void forward(const Operand<T>& source,
+             const Operand<T>& destination,
+             const Output& output,
+             const torch::Tensor& twiddles,
+             const torch::Tensor& params,
+             cudaStream_t stream) {
   TORCH_CHECK(params.stride(1) == 1, "RNS parameter rows must be contiguous");
   const auto g = pass_geometry(destination.n);
   const T* p = params.data_ptr<T>();
   const int64_t ps = params.stride(0);
   with_twiddles<T>(twiddles, [&](const auto& tw) {
     using Tw = std::decay_t<decltype(tw)>;
-    launch_pass<T, Tw, false, true, LOAD>(
-        g.column_bits, source.data, source.layout, destination.data,
-        destination.layout, StoreValues{}, tw, p, ps, g.log_n, 0,
-        destination.rows, destination.batches, stream);
-    launch_pass<T, Tw, false, false, Load::Plain>(
-        g.contiguous_bits, destination.data, destination.layout, destination.data,
-        destination.layout, output, tw, p, ps, g.log_n, g.column_bits,
-        destination.rows, destination.batches, stream);
+    launch_pass<T, Tw, false, true, LOAD>(g.column_bits,
+                                          source.data,
+                                          source.layout,
+                                          destination.data,
+                                          destination.layout,
+                                          StoreValues{},
+                                          tw,
+                                          p,
+                                          ps,
+                                          g.log_n,
+                                          0,
+                                          destination.rows,
+                                          destination.batches,
+                                          stream);
+    launch_pass<T, Tw, false, false, Load::Plain>(g.contiguous_bits,
+                                                  destination.data,
+                                                  destination.layout,
+                                                  destination.data,
+                                                  destination.layout,
+                                                  output,
+                                                  tw,
+                                                  p,
+                                                  ps,
+                                                  g.log_n,
+                                                  g.column_bits,
+                                                  destination.rows,
+                                                  destination.batches,
+                                                  stream);
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 template <typename T, typename Output>
-void inverse(const Operand<T>& values, const Output& output,
-             const torch::Tensor& twiddles, const torch::Tensor& params,
+void inverse(const Operand<T>& values,
+             const Output& output,
+             const torch::Tensor& twiddles,
+             const torch::Tensor& params,
              cudaStream_t stream) {
   TORCH_CHECK(params.stride(1) == 1, "RNS parameter rows must be contiguous");
   const auto g = pass_geometry(values.n);
@@ -546,12 +672,34 @@ void inverse(const Operand<T>& values, const Output& output,
   const int64_t ps = params.stride(0);
   with_twiddles<T>(twiddles, [&](const auto& tw) {
     using Tw = std::decay_t<decltype(tw)>;
-    launch_pass<T, Tw, true, false, Load::Plain>(
-        g.contiguous_bits, values.data, values.layout, values.data, values.layout,
-        StoreValues{}, tw, p, ps, g.log_n, 0, values.rows, values.batches, stream);
-    launch_pass<T, Tw, true, true, Load::Plain>(
-        g.column_bits, values.data, values.layout, values.data, values.layout, output,
-        tw, p, ps, g.log_n, g.contiguous_bits, values.rows, values.batches, stream);
+    launch_pass<T, Tw, true, false, Load::Plain>(g.contiguous_bits,
+                                                 values.data,
+                                                 values.layout,
+                                                 values.data,
+                                                 values.layout,
+                                                 StoreValues{},
+                                                 tw,
+                                                 p,
+                                                 ps,
+                                                 g.log_n,
+                                                 0,
+                                                 values.rows,
+                                                 values.batches,
+                                                 stream);
+    launch_pass<T, Tw, true, true, Load::Plain>(g.column_bits,
+                                                values.data,
+                                                values.layout,
+                                                values.data,
+                                                values.layout,
+                                                output,
+                                                tw,
+                                                p,
+                                                ps,
+                                                g.log_n,
+                                                g.contiguous_bits,
+                                                values.rows,
+                                                values.batches,
+                                                stream);
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

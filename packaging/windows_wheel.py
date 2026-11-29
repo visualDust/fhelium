@@ -259,6 +259,7 @@ def build(args: argparse.Namespace) -> Path:
         f"packaging=={builder['packaging_version']}",
         f"jsonschema=={matrix.jsonschema_version}",
         f"scikit-build-core=={matrix.scikit_build_core_version}",
+        f"nanobind=={matrix.nanobind_version}",
     )
     run(
         str(python),
@@ -296,6 +297,22 @@ def build(args: argparse.Namespace) -> Path:
     )
     environment = vs_environment(builder, temporary_root=work)
     environment["PATH"] = str(python.parent) + os.pathsep + environment["PATH"]
+    # The first cell builds the pinned LLVM/MLIR; later cells reuse it.
+    mlir_prefix = absolute_path(args.mlir_prefix)
+    run(
+        str(python),
+        "-I",
+        str(source / "packaging" / "build_mlir.py"),
+        "--prefix",
+        str(mlir_prefix),
+        "--work-dir",
+        str(work_root / "mlir"),
+        cwd=source,
+        env=environment,
+    )
+    environment["FHELIUM_MLIR_DIR"] = str(
+        mlir_prefix / "lib" / "cmake" / "mlir"
+    )
     root = toolkit_root(configuration, args.cuda_toolkit_root)
     compiler_root = None if root is None else cuda_compiler_root(root)
     backends = "+".join(item.upper() for item in configuration.native_backends)
@@ -622,6 +639,19 @@ x = torch.tensor([[[1, 2]]], dtype=torch.int64)
 p = torch.zeros((8, 1), dtype=torch.int64)
 p[0, 0] = 34
 assert torch.equal(torch.ops.fhelium_rns_ops.add_standard(x, x, p), x + x)
+import linecache
+from fhelium import compile as fc
+from fhelium.eager import Engine
+engine = Engine(fhelium.Preset.slots8192_scale40_depth7, rng_seed=24, rng_nonce=7)
+secret = engine.create_secret_key()
+message = torch.linspace(-0.02, 0.03, engine.num_slots, dtype=torch.float64)
+ciphertext = engine.encrypt_message(message, engine.create_public_key(secret))
+source = "def product(x):\\n    ntt = engine.coefficient_domain_to_ntt_domain(x)\\n    return engine.ntt_domain_to_coefficient_domain(engine.multiply(ntt, ntt))\\n"
+linecache.cache["<fhelium-wheel-product>"] = (len(source), None, source.splitlines(True), "<fhelium-wheel-product>")
+namespace = {{"engine": engine}}
+exec(compile(source, "<fhelium-wheel-product>", "exec"), namespace)
+product = namespace["product"]
+assert torch.equal(fc.compile(product)(ciphertext).data, product(ciphertext).data)
 if {configuration.has_cuda!r}:
     x = x.cuda()
     p = p.cuda()
@@ -642,6 +672,7 @@ def args() -> argparse.Namespace:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--work-root", type=Path, required=True)
     parser.add_argument("--cuda-toolkit-root", type=Path)
+    parser.add_argument("--mlir-prefix", type=Path, required=True)
     parser.add_argument("--verify-install", action="store_true")
     return parser.parse_args()
 

@@ -9,7 +9,11 @@ import numpy as np
 import torch
 
 from fhelium.eager import Engine
-from fhelium.algorithms._arithmetic import Arithmetic
+from fhelium.algorithms._arithmetic import (
+    Arithmetic,
+    _cached_constant,
+    _store_constant,
+)
 from fhelium.values import (
     Ciphertext,
     CompressedPlaintext,
@@ -96,7 +100,7 @@ def _encode_diagonal(
     """
 
     cache_key = (device, stage, offset, giant, depth, scale)
-    plaintext = cache.get(cache_key) if prepare_materials else cache[cache_key]
+    plaintext = _cached_constant(cache, cache_key, prepare=prepare_materials)
     if plaintext is not None:
         return plaintext
     if compress and device.type == "cuda":
@@ -127,7 +131,7 @@ def _encode_diagonal(
             modulus_basis='Q',
         )
     if retain:
-        cache[cache_key] = plaintext
+        _store_constant(cache, cache_key, plaintext)
     return plaintext
 
 

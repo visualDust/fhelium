@@ -4,11 +4,23 @@ Contributions should preserve FHElium's mathematical semantics and value-state i
 
 ## Prepare the source tree
 
+Both workflows build the compiler extension against LLVM/MLIR 23.1.6. Build that installation once per machine and export its CMake package directory before the first environment build:
+
+```bash
+uv run --no-project --with cmake==4.4.2 --with ninja==1.13.0 --with nanobind==2.15.0 \
+  python packaging/build_mlir.py \
+  --prefix "$HOME/.local/opt/fhelium-mlir" \
+  --work-dir "$HOME/.cache/fhelium-mlir-build"
+export FHELIUM_MLIR_DIR="$HOME/.local/opt/fhelium-mlir/lib/cmake/mlir"
+```
+
+The script requires `cmake`, `ninja`, and `nanobind` in the running Python environment, which `uv run --with` provides without a project environment; `python packaging/build_mlir.py` runs it in an environment that already contains them. On Windows it runs in a Visual Studio 2022 Developer PowerShell for x64. [Installation](../tutorial/installation.md) describes its configuration. Editable builds install the `fhelium._mlir` package, including its type stubs, into the ignored `fhelium/_mlir/` directory of the checkout.
+
 Choose one environment workflow for a checkout. Use separate virtual environments when validating both workflows because the uv environment selects the locked Torch build while the pip environment preserves a Torch build chosen by the contributor.
 
 ### Locked uv environment
 
-The tracked lock defines the default developer environment:
+The tracked lock defines the default developer environment and requires uv 0.9.17 or newer:
 
 ```bash
 uv sync --locked

@@ -1141,6 +1141,13 @@ def cpp_sidebar_link() -> list[dict[str, object]]:
     return [{"text": "C++ (libfhelium)", "link": "/api/cpp/"}]
 
 
+def reference_sidebar_links() -> list[dict[str, object]]:
+    """Handwritten reference pages under ``docs/api``."""
+    return [
+        {"text": "Environment variables", "link": "/api/environment-variables"}
+    ]
+
+
 def generate(output: Path, sidebar_output: Path) -> None:
     modules = build_module_index()
     module_names = documented_modules(modules)
@@ -1159,7 +1166,11 @@ def generate(output: Path, sidebar_output: Path) -> None:
     python_sidebar = render_api_sidebar(module_names)
     sidebar = {
         "/api/cpp/": [*cpp_sidebar, *python_sidebar_link()],
-        "/api/": [*python_sidebar, *cpp_sidebar_link()],
+        "/api/": [
+            *python_sidebar,
+            *cpp_sidebar_link(),
+            *reference_sidebar_links(),
+        ],
     }
     sidebar_output.parent.mkdir(parents=True, exist_ok=True)
     sidebar_output.write_text(

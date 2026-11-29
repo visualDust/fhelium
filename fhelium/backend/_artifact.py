@@ -1,40 +1,17 @@
-"""Store linked Program executables as artifact entries and restore them from loaded artifacts.
+"""Artifact records of materials and the recorded computation that rebuilds tables at load time.
 
-An executable is stored as two entries of an artifact (:mod:`fhelium.native.artifact`): its planned Runner schedule, ``<name>``, and the same schedule planned with CUDA Graph segments, ``<name>.graphs``; called schedules become entries of their own. Kernels are stored as device images, link-time constants as Tensors, material buffers by symbol and state buffers by the symbol ``state.<requirement>.<field>`` of the resource requirement whose live value owns them. The executable record returned with the entries holds what restoring needs without the Program: resource requirements, NTT schedule symbols, the dispatch manifest and the input and output types as text. Restoring binds current material Tensors and the state Tensors of the resources the Backend workspace resolves, so it reproduces the executable that linking produces without decoding, linking or lowering the Program. Executables lowered per runtime input layout and schedules with Python calls are not stored.
+A material that an artifact entry reads is recorded by symbol, shape, dtype and device with its binding: ``caller`` (supplied by the loader's caller), ``built`` (an output of a recorded entry that runs once at load) or ``embedded`` (stored as a container Tensor).
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import is_dataclass
-from functools import cached_property
-from types import MappingProxyType
-from typing import Any, cast
+from typing import Any
 
 import torch
 from torch.overrides import TorchFunctionMode
 from torch.utils._pytree import tree_flatten, tree_map
-from xdsl.ir import Attribute
-
-from fhelium.compile.passes.backend._prepare_host import (
-    LoweredProgram,
-    static_input_layout,
-)
-
-from .execution import (
-    OperationBackend,
-    ProgramDispatchTable,
-    ProgramExecutable,
-)
-from .resources import ResourceRequirement
-from .runner import (
-    CalledSchedule,
-    LoadedArtifact,
-    Material,
-    Resources,
-    ScheduleFunction,
-    State,
-)
 
 
 class ArtifactIneligible(Exception):
@@ -62,34 +39,6 @@ def registry_identity(registry) -> tuple[object, ...] | None:
     return tuple(described)
 
 
-def _state_symbol(
-    requirements: tuple[ResourceRequirement, ...], binding: State
-) -> str:
-    resource = binding.resource
-    if not isinstance(resource, Resources):
-        raise ArtifactIneligible(
-            f"a state buffer reads {type(resource).__name__}.{binding.field}, which no resource requirement names"
-        )
-    return f"state.{requirements[resource.indices[0]].symbol}.{binding.field}"
-
-
-def _schedule_materials(
-    function: ScheduleFunction, found: dict[str, torch.Tensor]
-) -> None:
-    """Collect the material Tensors that ``function`` and its callees bind, by symbol."""
-    schedule = function.schedule
-    for _, binding in schedule.bindings:
-        if isinstance(binding, Material):
-            value = cast(torch.Tensor, function.materials[binding.symbol])
-            if found.setdefault(binding.symbol, value) is not value:
-                raise ArtifactIneligible(
-                    f"material {binding.symbol} names different Tensors in called schedules"
-                )
-    for item in schedule.objects:
-        if isinstance(item, CalledSchedule):
-            _schedule_materials(item.function, found)
-
-
 def material_record(
     symbol: str, tensor: torch.Tensor, binding: str = "caller"
 ) -> dict[str, object]:
@@ -98,240 +47,9 @@ def material_record(
         "symbol": symbol,
         "shape": list(tensor.shape),
         "dtype": str(tensor.dtype),
-        "device": tensor.device.type,
+        "device": str(tensor.device),
         "binding": binding,
     }
-
-
-def export_executable(
-    writer: Any,
-    executable: ProgramExecutable,
-    name: str,
-    *,
-    symbols: Callable[[str, torch.Tensor], str] | None = None,
-) -> dict[str, Any]:
-    """Store ``executable`` as entries ``name`` and ``name.graphs`` of ``writer`` and return its executable record.
-
-    ``symbols`` names the artifact material of each material symbol and Tensor the executable binds; by default a material keeps its symbol. The record lists the bound material Tensors under ``materials`` (artifact symbol to Tensor), the executable's symbols under ``symbols`` (executable symbol to artifact symbol) and the state buffers under ``states`` (symbol to requirement position and field); the caller turns them into manifest material records.
-    """
-    from fhelium.ir._structure import _AttributeText
-    from fhelium.native.artifact import ExportError
-
-    if executable._static is None:
-        raise ArtifactIneligible("the executable is lowered per input layout")
-    function = executable._lowered[executable._static].function
-    requirements = executable._requirements
-    states: dict[str, tuple[int, str]] = {}
-    bound_materials: dict[str, torch.Tensor] = {}
-    _schedule_materials(function, bound_materials)
-    names = {
-        symbol: symbol if symbols is None else symbols(symbol, tensor)
-        for symbol, tensor in bound_materials.items()
-    }
-
-    def binding(bound: object) -> str | None:
-        if isinstance(bound, State):
-            symbol = _state_symbol(requirements, bound)
-            states[symbol] = (
-                cast(Resources, bound.resource).indices[0],
-                bound.field,
-            )
-            return symbol
-        if isinstance(bound, Material):
-            return names[bound.symbol]
-        return None
-
-    graphed = ScheduleFunction(
-        function.schedule,
-        function.materials,
-        function.resources,
-        graphs=True,
-        shared=True,
-    )
-    try:
-        writer.entry(name, function, binding=binding)
-        writer.entry(f"{name}.graphs", graphed, binding=binding)
-    except ExportError as error:
-        raise ArtifactIneligible(str(error)) from None
-    text = _AttributeText()
-    return {
-        "entry": name,
-        "requirements": [[r.symbol, r.kind] for r in requirements],
-        "schedules": [list(pair) for pair in executable._schedule_symbols],
-        "manifest": _plain(dict(executable.manifest)),
-        "inputs": [text(t).decode() for t in executable.input_types],
-        "outputs": [text(t).decode() for t in executable.output_types],
-        "materials": {names[s]: t for s, t in bound_materials.items()},
-        "symbols": names,
-        "states": {symbol: list(item) for symbol, item in states.items()},
-    }
-
-
-def _plain(value: object) -> object:
-    if isinstance(value, Mapping):
-        return {str(key): _plain(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_plain(item) for item in value]
-    return value
-
-
-def _parse_types(texts: list[str]) -> tuple[Attribute, ...]:
-    if not texts:
-        return ()
-    from xdsl.dialects.builtin import ArrayAttr
-    from xdsl.parser import Parser
-
-    from fhelium.ir import create_dialect_context
-
-    parsed = Parser(
-        create_dialect_context(), "[" + ", ".join(texts) + "]", "<artifact>"
-    ).parse_attribute()
-    assert isinstance(parsed, ArrayAttr)
-    return tuple(parsed.data)
-
-
-def link_resources(
-    backend: OperationBackend, requirements
-) -> tuple[object, ...]:
-    """Resolve requirements against the Backend workspace as linking does."""
-    workspace = backend.workspace
-    bindings = workspace.named_resources
-    bound = frozenset(bindings.symbols)
-    missing = tuple(r for r in requirements if r.symbol not in bound)
-    if missing and workspace.materializer is not None:
-        bindings = bindings.overlay(workspace.materializer.materialize(missing))
-    return bindings.resolve_all(tuple(requirements))
-
-
-def load_device(record: Mapping[str, Any]) -> torch.device:
-    """Return the device an executable record runs on: that of its first CUDA input, else CPU."""
-    for layout in map(static_input_layout, _parse_types(record["inputs"])):
-        device = getattr(layout, "device", None)
-        if device is not None and device.type == "cuda":
-            return device
-    return torch.device("cpu")
-
-
-def restore_executable(
-    loaded: LoadedArtifact,
-    record: Mapping[str, Any],
-    backend: OperationBackend,
-    materials: Mapping[str, torch.Tensor],
-    *,
-    relink: Callable[[], ProgramExecutable] | None = None,
-    graphs: bool | str = False,
-) -> ProgramExecutable:
-    """Restore the executable of ``record`` from ``loaded``, binding current materials and the Backend's resources.
-
-    ``materials`` supplies Tensors by the executable's material symbols; symbols it omits read the artifact's bound, built or embedded materials. ``relink`` links the Program on request when the restored executable's ``program`` or ``dispatch_table`` is inspected. ``graphs`` calls the entry planned with CUDA Graph segments: True replays every segment and ``"auto"`` measures each segment's replay against direct execution.
-    """
-    from fhelium.native.wrapper import ntt_ops
-
-    requirements = tuple(
-        ResourceRequirement(symbol, kind)
-        for symbol, kind in record["requirements"]
-    )
-    resources = link_resources(backend, requirements)
-    names = record.get("symbols", {})
-    materials = {names.get(s, s): t for s, t in materials.items()}
-
-    def material(symbol: str) -> torch.Tensor:
-        name = names.get(symbol, symbol)
-        return (
-            materials[name]
-            if name in materials
-            else loaded.artifact.material(name)
-        )
-
-    for even, odd in record["schedules"]:
-        ntt_ops.validate_indexed_schedule(
-            material(even), material(odd), 2 * material(even).size(1)
-        )
-    states = {}
-    for symbol, (index, field) in record["states"].items():
-        resource = resources[index]
-        states[symbol] = getattr(getattr(resource, "value", resource), field)
-    loaded.bind({**materials, **states})
-    function = loaded.function(record["entry"])
-    call = (
-        function.graphed(None, adaptive=graphs == "auto")
-        if graphs
-        else function
-    )
-    inputs = _parse_types(record["inputs"])
-    layouts = tuple(static_input_layout(t) for t in inputs)
-    executable = object.__new__(RestoredProgramExecutable)
-    executable.__dict__.update(
-        {
-            "resources": resources,
-            "_requirements": requirements,
-            "resource_indices": MappingProxyType({}),
-            "bound_resources": MappingProxyType({}),
-            "bound_materials": MappingProxyType({}),
-            "_call": call,
-            "_lowered": {layouts: LoweredProgram(None, function, ())},
-            "_static": layouts,
-            "_schedule_symbols": tuple(
-                tuple(pair) for pair in record["schedules"]
-            ),
-            "_callee": None,
-            "_manifest": MappingProxyType(record["manifest"]),
-            "input_types": inputs,
-            "_output_texts": record["outputs"],
-            "_relink": relink,
-        }
-    )
-    return executable
-
-
-class RestoredProgramExecutable(ProgramExecutable):
-    """A ProgramExecutable restored from an artifact.
-
-    Execution and material rebinding use the artifact's entries. The linked Program and its dispatch table are produced on first access by linking the cached Program again.
-    """
-
-    _relink: Callable[[], ProgramExecutable] | None
-    _manifest: Mapping[str, object]
-    _output_texts: list[str]
-
-    __hash__ = object.__hash__
-
-    def __eq__(self, other: object) -> bool:
-        return True if self is other else NotImplemented
-
-    def linked(self) -> ProgramExecutable:
-        """Return the executable that linking the cached Program produces."""
-        if self._relink is None:
-            raise RuntimeError("This restored executable has no Program source")
-        return self._relink()
-
-    @cached_property
-    def program(self):
-        return self.linked().program
-
-    @cached_property
-    def dispatch_table(self) -> ProgramDispatchTable:  # type: ignore[override]
-        return self.linked().dispatch_table
-
-    @cached_property
-    def output_types(self):
-        return _parse_types(self._output_texts)
-
-    @property
-    def manifest(self):
-        return self._manifest
-
-
-__all__ = [
-    "ArtifactIneligible",
-    "RestoredProgramExecutable",
-    "export_executable",
-    "link_resources",
-    "load_device",
-    "material_record",
-    "registry_identity",
-    "restore_executable",
-]
 
 
 class _BuilderRecorder(TorchFunctionMode):

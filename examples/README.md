@@ -7,7 +7,7 @@ python examples/01_eager_basics.py
 python examples/01_eager_basics.py --device cuda:0 --preset slots8192-scale40-depth7
 ```
 
-Scripts with configurable workloads expose `--help`. Eager scripts accept `--preset` and `--device`. Examples 16–19 require CUDA, and the bootstrap example 09 requires CUDA and a substantially larger working set. Example 15 writes its files to a temporary directory, or to `--output-dir`, and prints the matching `cpp/load_artifact` command.
+Scripts with configurable workloads expose `--help`. Eager scripts accept `--preset` and `--device`. Examples 16–19 require CUDA, and the bootstrap example 09 requires CUDA and a substantially larger working set. Example 15 writes its files to a temporary directory, or to `--output-dir`, and prints the matching `cpp/load_artifact --tensors` command.
 
 ## Distributed examples
 
@@ -20,7 +20,11 @@ torchrun --standalone --nproc-per-node=2 examples/21_distributed_partial_results
 torchrun --standalone --nproc-per-node=2 examples/22_distributed_rns_shards.py
 ```
 
-Example 23 transforms collective IR without launching distributed execution.
+Example 23 compiles a rank-local partial sum with a ciphertext all-reduce and runs with world size one or under `torchrun` with one process per GPU:
+
+```bash
+torchrun --standalone --nproc-per-node=2 examples/23_distributed_collective_ir.py
+```
 
 ## C++ examples
 
@@ -33,12 +37,12 @@ cmake --build build/cpp-example
 build/cpp-example/ckks_matrix_vector
 ```
 
-| Program | Demonstrates |
+| Executable | Demonstrates |
 | --- | --- |
 | `ckks_matrix_vector` | An encrypted 8 × 8 matrix-vector product in C++: key generation, encoding and encryption, hybrid key-switching rotations, a weighted sum of encoded diagonals, rescale, and decryption, on CPU and on the first CUDA device when available |
 | `runner_schedule` | An exec schedule built with the FHElium Runner: a host loop with a parity branch over `fhelium_rns_ops` operators |
 | `dispatcher_operators` | Operator calls through `c10::Dispatcher` |
-| `load_artifact [--seed SEED] ARTIFACT OUTPUT INPUT KEY...` | Loads a file written by `fhelium.compile.export`, binds the evaluation keys from value files, runs the first recorded signature on the input value file, and writes the result as a value file; with `--seed`, plaintexts encoded while loading round as in `fhelium.compile.load` with `Engine(rng_seed=SEED)` |
+| `load_artifact [--seed SEED] [--tensors FILE] ARTIFACT OUTPUT INPUT KEY...` | Loads a file written by `fhelium.compile.export`, binds the evaluation keys from value files, seeds the rounding stream from `SEED` or the operating system, runs the signature's per-call preparation entry on the Tensors of `FILE` (a container written by `fhelium.native.artifact.save_container`, in name order), runs the first recorded signature on the input value file, and writes the result as a value file |
 
 See [Call the native library from C++](../docs/how-to/call-native-library-from-cpp.md) and [Deploy a compiled callable](../docs/how-to/deploy-compiled-callable.md).
 

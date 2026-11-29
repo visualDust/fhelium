@@ -346,6 +346,11 @@ function(add_fhelium_torch_library name src_dir runner_dir artifact_dir library)
   endif()
   target_compile_definitions(${name} PRIVATE ${FHELIUM_BACKEND_DEFINITIONS}
                                              FHELIUM_BUILDING_TORCH_LIBRARY)
+  if(WIN32)
+    # The c10d headers include windows.h, whose min and max macros would replace
+    # std::min and std::max.
+    target_compile_definitions(${name} PRIVATE NOMINMAX)
+  endif()
   if(NOT MSVC)
     target_compile_definitions(
       ${name} PRIVATE _GLIBCXX_USE_CXX11_ABI=${FHELIUM_TORCH_CXX11_ABI})

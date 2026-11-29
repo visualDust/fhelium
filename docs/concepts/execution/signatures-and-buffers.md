@@ -30,9 +30,9 @@ Validation completes for the entire tree before any leaf is copied. A mismatch t
 
 ## Buffer compatibility and callable specialization
 
-A buffer signature describes the value tree that fits one fixed allocation. A callable specialization describes the input conditions under which a transformed Program and its prepared implementations can be reused. These conditions can include device placement and static scalar arguments as well as Tensor metadata. A CPU source may be copied into an existing CUDA buffer when its buffer signature matches; a compiled callable receiving that CPU value directly may require a different specialization.
+A buffer signature describes the value tree that fits one fixed allocation. A callable specialization describes the call conditions under which a compiled schedule can be reused. These conditions can include device placement and static scalar arguments as well as Tensor metadata. A CPU source may be copied into an existing CUDA buffer when its buffer signature matches; a compiled callable receiving that CPU value directly may require a different specialization.
 
-Both mechanisms keep numerical contents separate from structural compatibility. Replacing input data can reuse a buffer or a specialization when the corresponding conditions remain satisfied. A compiled call reads its arguments where they lie, so a value in a reusable buffer is read in place. [The Compile lifecycle](../open-compiler-stack.md) describes how specialization prepares and retains executable calls.
+Both mechanisms keep numerical contents separate from structural compatibility. Replacing input data can reuse a buffer or a specialization when the corresponding conditions remain satisfied. A compiled call reads its arguments where they lie, so a value in a reusable buffer is read in place. [Compile pipeline](../compile-pipeline.md) describes how specializations are prepared and retained.
 
 ## `ReusableValueBuffer`
 

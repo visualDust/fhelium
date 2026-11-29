@@ -24,15 +24,27 @@ CONFIGURATIONS = {
 BATCHES = (1, 2, 4, 8, 16)
 MATRIX_SIZES = (16, 32, 64)
 OPERATIONS = (
-    "rotate", "rotate_many", "rotate_many_independent",
-    "relinearize", "rescale_ct2", "multiply_plaintext",
-    "multiply_ciphertexts", "square", "add", "sum_plaintext_products",
-    "multiply_coefficient", "advance_depth",
+    "rotate",
+    "rotate_many",
+    "rotate_many_independent",
+    "relinearize",
+    "rescale_ct2",
+    "multiply_plaintext",
+    "multiply_ciphertexts",
+    "square",
+    "add",
+    "sum_plaintext_products",
+    "multiply_coefficient",
+    "advance_depth",
 )
 MATRIX_WORKLOADS = ("matrix_ptct", "matrix_ctct")
 NTT_PLANS = ("radix2_indexed", "radix2_compact")
 PRIMITIVE_WORKLOADS = (
-    "ntt_forward", "ntt_inverse", "key_switch", "rns_add", "rns_multiply",
+    "ntt_forward",
+    "ntt_inverse",
+    "key_switch",
+    "rns_add",
+    "rns_multiply",
 )
 WARMUPS = 5
 SAMPLES = 20
@@ -75,35 +87,62 @@ def cells() -> tuple[SuiteCell, ...]:
         for op in OPERATIONS:
             for depth in entry_depths(config):
                 for batch in BATCHES:
-                    inventory.append(SuiteCell(
-                        name, op, depth, batch, None,
-                        "shared" if op == "rotate_many" else "direct",
-                    ))
+                    inventory.append(
+                        SuiteCell(
+                            name,
+                            op,
+                            depth,
+                            batch,
+                            None,
+                            "shared" if op == "rotate_many" else "direct",
+                        )
+                    )
         for workload in MATRIX_WORKLOADS:
             for size in MATRIX_SIZES:
                 for depth in entry_depths(config):
                     for batch in BATCHES:
                         for plan in ("independent", "shared"):
-                            inventory.append(SuiteCell(
-                                name, workload, depth, batch, size, plan,
-                            ))
+                            inventory.append(
+                                SuiteCell(
+                                    name,
+                                    workload,
+                                    depth,
+                                    batch,
+                                    size,
+                                    plan,
+                                )
+                            )
         for plan, evaluator in METHODS.items():
             required = evaluator.required_depths(POLYNOMIAL)
             for depth in entry_depths(config):
                 if depth + required > config.max_depth:
                     continue
                 for batch in BATCHES:
-                    inventory.append(SuiteCell(
-                        name, "polynomial", depth, batch, None, plan,
-                    ))
+                    inventory.append(
+                        SuiteCell(
+                            name,
+                            "polynomial",
+                            depth,
+                            batch,
+                            None,
+                            plan,
+                        )
+                    )
         for workload in PRIMITIVE_WORKLOADS:
             plans = NTT_PLANS if workload.startswith("ntt_") else ("direct",)
             for plan in plans:
                 for depth in entry_depths(config):
                     for batch in BATCHES:
-                        inventory.append(SuiteCell(
-                            name, workload, depth, batch, None, plan,
-                        ))
+                        inventory.append(
+                            SuiteCell(
+                                name,
+                                workload,
+                                depth,
+                                batch,
+                                None,
+                                plan,
+                            )
+                        )
     return tuple(inventory)
 
 

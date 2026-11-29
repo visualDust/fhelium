@@ -183,8 +183,9 @@ class CosineDoubleAngle:
             )
         else:
             polynomial = self.approximator.approximate(
-                lambda value: amplitude
-                * np.cos(frequency * value + phase_shift),
+                lambda value: (
+                    amplitude * np.cos(frequency * value + phase_shift)
+                ),
                 domain=(-1.0, 1.0),
                 name='periodic_cosine_seed',
             )
@@ -242,8 +243,9 @@ class CosineDoubleAngle:
         )
         if depths is None:
             return None
-        recurrence_start = polynomial_start + self.polynomial_plan.required_depths(
-            self.polynomial
+        recurrence_start = (
+            polynomial_start
+            + self.polynomial_plan.required_depths(self.polynomial)
         )
         return tuple(
             sorted(

@@ -5,7 +5,7 @@ from __future__ import annotations
 from fhelium.config import CkksConfig
 from dataclasses import dataclass, field
 from collections.abc import Mapping
-from math import prod
+from fractions import Fraction
 from typing import TYPE_CHECKING, cast
 import torch
 from fhelium.backend.rns.context import RnsContext
@@ -230,7 +230,7 @@ class KeySwitchTables:
     ) -> tuple[dict[str, torch.Tensor], dict[str, object]]:
         """Expose the selected digit-lift tables and active key digit ranges.
 
-        Returned data can populate ordinary Program Tensor placeholders. No
+        Returned data can populate ordinary Tensor materials of a compiled function. No
         execution resource object is needed to consume these table views.
         """
         if basis_conversion not in {"exact", "crt", "normalized_crt"}:
@@ -327,59 +327,21 @@ class KeySwitchTables:
 
 @dataclass(frozen=True)
 class RotationSumTables:
-    """Tensor operands for a shared QP key-product sum and its quotient.
+    r"""Tensor operands for a shared QP key-product sum and its quotient.
 
-    ``divisor`` is P, or P times the complete leading Q depth group. The
-    quotient row order is surviving Q, dropped Q, P. Its pairwise inverses
-    and optional nearest-rounding offset are prepared before execution.
+    Without rescaling, the ``sum_`` tables divide the QP sum by P. With
+    rescaling, the ``joint_`` tables divide it by $PD$ and restore the primes
+    $R$ that the next depth adds, so that the output basis is the next depth's
+    basis and the actual scale is divided by ``rescale_divisor`` $=D/R$.
     """
 
     tensors: Mapping[str, torch.Tensor]
     attributes: Mapping[str, object]
-    p_montgomery: torch.Tensor
-    quotient_row_order: torch.Tensor | None
-    quotient_parameters: torch.Tensor
-    quotient_inverses: torch.Tensor
-    quotient_half: torch.Tensor | None
-    remaining_q_count: int
-    dropped_q_count: int
-    divisor: int
-    rescale_divisor: int
+    rescale_divisor: Fraction
 
     def tensor_operands(self) -> dict[str, torch.Tensor]:
         """Return numerical operands without retaining a preparation owner."""
-        values = dict(self.tensors)
-        values.update(
-            {
-                "sum_p_montgomery": self.p_montgomery,
-                "sum_quotient_parameters": self.quotient_parameters,
-                "sum_quotient_inverses": self.quotient_inverses,
-            }
-        )
-        if self.quotient_row_order is not None:
-            values["sum_quotient_order"] = self.quotient_row_order
-        if self.quotient_half is not None:
-            values["sum_quotient_half"] = self.quotient_half
-        return values
-
-    @classmethod
-    def from_operands(cls, values, attributes):
-        """Bind supplied numerical operands; never construct missing tables."""
-        return cls(
-            tensors={
-                k: v for k, v in values.items() if not k.startswith("sum_")
-            },
-            attributes=attributes,
-            p_montgomery=values["sum_p_montgomery"],
-            quotient_row_order=values.get("sum_quotient_order"),
-            quotient_parameters=values["sum_quotient_parameters"],
-            quotient_inverses=values["sum_quotient_inverses"],
-            quotient_half=values.get("sum_quotient_half"),
-            remaining_q_count=int(attributes["sum_remaining_q_count"]),
-            dropped_q_count=int(attributes["sum_dropped_q_count"]),
-            divisor=int(attributes["sum_divisor"]),
-            rescale_divisor=int(attributes["sum_rescale_divisor"]),
-        )
+        return dict(self.tensors)
 
 
 def prepare_rotation_sum_tables(
@@ -392,60 +354,58 @@ def prepare_rotation_sum_tables(
     key_prime_ids: tuple[int, ...] | None = None,
     digit_prime_ids: tuple[tuple[int, ...], ...] | None = None,
 ) -> RotationSumTables:
-    """Prepare ordinary numerical data; key material remains caller supplied."""
+    """Prepare ordinary numerical data; key material remains caller supplied.
+
+    The rescaling quotient is the joint ModDown and rescale of a
+    relinearization with rescale, with ``rounding`` for both divisions.
+    """
+    if rounding not in {"floor", "nearest"}:
+        raise ValueError(
+            "Rotation-sum quotient rounding must be floor or nearest"
+        )
     rns = tables.rns_context
     config = rns.config
-    tensors, facts = tables.tensor_operands(
+    base, facts = tables.tensor_operands(
         depth,
         moddown_rounding=rounding,
         basis_conversion=basis_conversion,
         key_prime_ids=key_prime_ids,
         digit_prime_ids=digit_prime_ids,
     )
-    q_ids = cast(tuple[int, ...], facts["q_prime_ids"])
-    p_ids = cast(tuple[int, ...], facts["p_prime_ids"])
-    next_ids = tuple(rns.rns_layout.prime_ids(depth + 1)) if rescale else q_ids
-    dropped = tuple(i for i in q_ids if i not in next_ids)
-    drop = len(dropped)
-    if rescale and (
-        not drop or not next_ids or not set(next_ids) <= set(q_ids)
-    ):
-        raise ValueError(
-            "Rotation-sum rescale requires a transition that only drops Q rows"
+    tensors = dict(base)
+    if rescale:
+        joint, facts = tables.tensor_operands(
+            depth,
+            moddown_rounding=rounding,
+            basis_conversion=basis_conversion,
+            rescale=True,
+            rescale_rounding=rounding,
+            key_prime_ids=key_prime_ids,
+            digit_prime_ids=digit_prime_ids,
         )
-    if rounding not in {"floor", "nearest"}:
-        raise ValueError(
-            "Rotation-sum quotient rounding must be floor or nearest"
+        tensors.update(
+            (name, tensor)
+            for name, tensor in joint.items()
+            if name.startswith("joint_")
         )
-    p_moduli = [config.moduli[i] for i in p_ids]
-    m_product = prod(config.moduli[i] for i in dropped)
-    names, values = ckks_ops.rotation_sum_table_set(
-        rns.rns_parameter_tensor,
-        list(config.moduli),
-        config.logN,
-        list(q_ids),
-        list(p_ids),
-        list(next_ids) if rescale else [],
-        rounding,
-    )
-    sums = dict(zip(names, values, strict=True))
+    else:
+        names, values = ckks_ops.rotation_sum_table_set(
+            rns.rns_parameter_tensor,
+            list(config.moduli),
+            config.logN,
+            list(cast(tuple[int, ...], facts["q_prime_ids"])),
+            list(cast(tuple[int, ...], facts["p_prime_ids"])),
+            rounding,
+        )
+        tensors.update(zip(names, values, strict=True))
+        tensors["sum_quotient_parameters"] = base["qp_parameters"]
     return RotationSumTables(
-        tensors=dict(tensors),
+        tensors=tensors,
         attributes={
             **key_switch_runtime_attributes(facts),
             "moddown_rounding": rounding,
         },
-        p_montgomery=sums["sum_p_montgomery"],
-        quotient_row_order=sums.get("sum_quotient_order"),
-        quotient_parameters=(
-            tensors["qp_parameters"]
-            if "sum_quotient_order" not in sums
-            else sums["sum_quotient_parameters"]
-        ),
-        quotient_inverses=sums["sum_quotient_inverses"],
-        quotient_half=sums.get("sum_quotient_half"),
-        remaining_q_count=len(next_ids),
-        dropped_q_count=drop,
-        divisor=prod(p_moduli) * m_product,
-        rescale_divisor=m_product,
+        rescale_divisor=config.rescale_divisor(depth)
+        if rescale
+        else Fraction(1),
     )

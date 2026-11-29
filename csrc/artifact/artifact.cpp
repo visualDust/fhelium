@@ -3,6 +3,7 @@
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/zeros.h>
+#include <c10/core/impl/DeviceGuardImplInterface.h>
 #include <c10/util/Exception.h>
 
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <torch/csrc/distributed/c10d/GroupRegistry.hpp>
 #include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 
+#include "../runner/build.h"
 #include "../runner/kernel_loader.h"
 #include "container_detail.h"
 #include "fhelium/container.h"
@@ -127,212 +129,21 @@ void describe(std::ostringstream& out, const c10::IValue& value) {
 constexpr const char* kFormat = "fhelium-artifact";
 constexpr const char* kSchemaVersion = "1";
 
-c10::ScalarType torch_dtype(const std::string& name) {
-  static const std::map<std::string, c10::ScalarType> types = {
-      {"torch.bool", c10::ScalarType::Bool},
-      {"torch.uint8", c10::ScalarType::Byte},
-      {"torch.int8", c10::ScalarType::Char},
-      {"torch.int16", c10::ScalarType::Short},
-      {"torch.uint16", c10::ScalarType::UInt16},
-      {"torch.int32", c10::ScalarType::Int},
-      {"torch.uint32", c10::ScalarType::UInt32},
-      {"torch.int64", c10::ScalarType::Long},
-      {"torch.uint64", c10::ScalarType::UInt64},
-      {"torch.float16", c10::ScalarType::Half},
-      {"torch.bfloat16", c10::ScalarType::BFloat16},
-      {"torch.float32", c10::ScalarType::Float},
-      {"torch.float64", c10::ScalarType::Double},
-      {"torch.complex64", c10::ScalarType::ComplexFloat},
-      {"torch.complex128", c10::ScalarType::ComplexDouble},
-  };
-  const auto found = types.find(name);
-  TORCH_CHECK_VALUE(found != types.end(), "Unsupported artifact dtype ", name);
-  return found->second;
-}
-
-c10::MemoryFormat memory_format(const std::string& name) {
-  if (name == "contiguous_format") return c10::MemoryFormat::Contiguous;
-  if (name == "preserve_format") return c10::MemoryFormat::Preserve;
-  if (name == "channels_last") return c10::MemoryFormat::ChannelsLast;
-  TORCH_CHECK_VALUE(
-      name == "channels_last_3d", "Unsupported artifact memory format ", name);
-  return c10::MemoryFormat::ChannelsLast3d;
-}
-
-c10::Layout layout(const std::string& name) {
-  if (name == "strided") return c10::kStrided;
-  if (name == "sparse_coo") return c10::kSparse;
-  TORCH_CHECK_VALUE(name == "_mkldnn", "Unsupported artifact layout ", name);
-  return c10::kMkldnn;
-}
-
-// Optional device of a buffer or argument, with CUDA devices moved to the
-// artifact's device.
-c10::Device placed(const std::string& name, const c10::Device& device) {
-  c10::Device parsed(name);
-  if (parsed.type() == device.type() && !parsed.is_cpu()) return device;
-  return parsed;
-}
-
-// Device of a constant or material record: the host for "cpu", otherwise the
-// artifact's device.
-c10::Device record_device(const json& record, const c10::Device& device) {
-  return record.value("device", std::string()) == "cpu" ? c10::Device(c10::kCPU)
-                                                        : device;
-}
-
 // A copy of stored tensor `tensor` on `device` with its own storage; stored
 // tensors are views of the container's one host buffer.
 at::Tensor own(const at::Tensor& tensor, const c10::Device& device) {
   return device.is_cpu() ? tensor.clone() : tensor.to(device);
 }
 
-struct BufferSpec {
-  std::string storage;
-  std::optional<std::vector<int64_t>> sizes;
-  std::optional<std::vector<int64_t>> strides;
-  std::optional<c10::ScalarType> dtype;
-  std::optional<c10::Device> device;
-};
-
-struct Call {
-  std::string method;
-  std::vector<c10::IValue> arguments;
-};
-
 // One entry, decoded once per artifact.
 struct Entry {
-  std::string name;
-  std::vector<BufferSpec> buffers;
-  std::vector<Call> calls;
-  int64_t int_registers = 0;
-  int64_t float_registers = 0;
-  std::vector<int64_t> input_buffers;
-  std::vector<int64_t> read_in_place;
-  std::vector<int64_t> input_ints;
-  std::vector<int64_t> input_floats;
-  std::vector<int64_t> output_buffers;
+  exec::ScheduleCode code;
   // (buffer, material symbol) and (buffer, constant index)
   std::vector<std::pair<int64_t, std::string>> materials;
   std::vector<std::pair<int64_t, int64_t>> constants;
   // (symbol, size) by group id
   std::vector<std::pair<std::string, int64_t>> groups;
   bool graphs = false;
-};
-
-class Reader {
- public:
-  Reader(const at::Tensor& stream,
-         const std::vector<std::string>& strings,
-         const c10::Device& device,
-         const std::string& entry)
-      : data_(stream.const_data_ptr<int64_t>()),
-        end_(data_ + stream.numel()),
-        strings_(strings),
-        device_(device),
-        entry_(entry) {}
-
-  int64_t next() {
-    TORCH_CHECK_VALUE(data_ < end_, "Artifact entry ", entry_, " is truncated");
-    return *data_++;
-  }
-
-  const std::string& string() {
-    const auto index = next();
-    TORCH_CHECK_VALUE(
-        index >= 0 && index < static_cast<int64_t>(strings_.size()),
-        "Artifact entry ",
-        entry_,
-        " refers to string ",
-        index);
-    return strings_[index];
-  }
-
-  std::optional<std::vector<int64_t>> optional_integers() {
-    const auto count = next();
-    if (count < 0) return std::nullopt;
-    std::vector<int64_t> values(count);
-    for (auto& value : values) value = next();
-    return values;
-  }
-
-  c10::IValue value() {
-    switch (next()) {
-      case 0:
-        return c10::IValue();
-      case 1:
-        return next();
-      case 2: {
-        const auto bits = next();
-        double value;
-        std::memcpy(&value, &bits, sizeof value);
-        return value;
-      }
-      case 3:
-        return next() != 0;
-      case 4:
-        return string();
-      case 5:
-        return list();
-      case 6:
-        return torch_dtype(string());
-      case 7:
-        return placed(string(), device_);
-      case 8:
-        return c10::IValue(next());
-      case 9:
-        return string();
-      case 10:
-        return memory_format(string());
-      case 11:
-        return layout(string());
-      default:
-        TORCH_CHECK_VALUE(false, "Artifact entry ", entry_, " has a bad tag");
-    }
-  }
-
-  bool done() const { return data_ == end_; }
-
- private:
-  // A list of ints, floats, bools or strings becomes a typed list; any other
-  // list, such as operator or launch arguments of mixed kinds, a generic one.
-  c10::IValue list() {
-    const auto count = next();
-    std::vector<c10::IValue> items;
-    for (int64_t i = 0; i < count; ++i) items.push_back(value());
-    const auto all = [&](auto predicate) {
-      return std::all_of(items.begin(), items.end(), predicate);
-    };
-    if (all([](const c10::IValue& item) { return item.isInt(); })) {
-      c10::List<int64_t> result;
-      for (const auto& item : items) result.push_back(item.toInt());
-      return result;
-    }
-    if (all([](const c10::IValue& item) { return item.isDouble(); })) {
-      c10::List<double> result;
-      for (const auto& item : items) result.push_back(item.toDouble());
-      return result;
-    }
-    if (all([](const c10::IValue& item) { return item.isBool(); })) {
-      c10::List<bool> result;
-      for (const auto& item : items) result.push_back(item.toBool());
-      return result;
-    }
-    if (all([](const c10::IValue& item) { return item.isString(); })) {
-      c10::List<std::string> result;
-      for (const auto& item : items) result.push_back(item.toStringRef());
-      return result;
-    }
-    c10::impl::GenericList result(c10::AnyType::get());
-    for (auto& item : items) result.push_back(std::move(item));
-    return result;
-  }
-
-  const int64_t* data_;
-  const int64_t* end_;
-  const std::vector<std::string>& strings_;
-  c10::Device device_;
-  std::string entry_;
 };
 
 std::vector<int64_t> integers(const c10::IValue& value) {
@@ -347,7 +158,11 @@ struct Material {
 }  // namespace
 
 struct Artifact::State {
+  // The placed execution device and, by CUDA index, the device each artifact
+  // CUDA device is placed on; unlisted devices keep their index.
   c10::Device device = c10::Device(c10::kCPU);
+  std::map<c10::DeviceIndex, c10::DeviceIndex> placement;
+  DeviceMap devices;
   json manifest;
   std::map<std::string, at::Tensor> tensors;  // on the host
   std::vector<KernelRecord> kernels;
@@ -358,10 +173,25 @@ struct Artifact::State {
   std::map<std::string, c10::intrusive_ptr<c10d::ProcessGroup>> groups;
   // Runners built with groups, for release_groups.
   std::vector<c10::weak_intrusive_ptr<Runner>> grouped;
-  // Runners of the entries that build and prepare materials.
+  // Runners built with materials and their entries, which `bind` rebinds.
+  std::vector<std::pair<c10::weak_intrusive_ptr<Runner>, const Entry*>> bound;
+  // Runners of the entries that build materials.
   std::map<std::string, c10::intrusive_ptr<Runner>> preparers;
   bool prepared = false;
   std::map<std::string, std::string> digests;  // stored tensor digests
+
+  c10::Device place(const c10::Device& device) const {
+    if (!device.is_cuda() || !device.has_index()) return device;
+    const auto found = placement.find(device.index());
+    return found == placement.end()
+               ? device
+               : c10::Device(c10::DeviceType::CUDA, found->second);
+  }
+
+  // The placed device of a constant or material record.
+  c10::Device place(const json& record) const {
+    return place(c10::Device(record.at("device").get<std::string>()));
+  }
 
   const c10::intrusive_ptr<Runner>& preparer(const std::string& name) {
     auto found = preparers.find(name);
@@ -382,52 +212,27 @@ struct Artifact::State {
     if (found != entries.end()) return found->second;
     const auto& item = manifest.at("entries").at(name);
     Entry entry;
-    entry.name = name;
-    const auto strings = item.at("strings").get<std::vector<std::string>>();
-    Reader buffers(
-        tensor(item.at("buffers").get<std::string>()), strings, device, name);
-    const auto count = buffers.next();
-    for (int64_t i = 0; i < count; ++i) {
-      BufferSpec spec;
-      spec.storage = buffers.string();
-      spec.sizes = buffers.optional_integers();
-      spec.strides = buffers.optional_integers();
-      if (const auto dtype = buffers.next(); dtype >= 0)
-        spec.dtype = torch_dtype(strings.at(dtype));
-      if (const auto index = buffers.next(); index >= 0)
-        spec.device = placed(strings.at(index), device);
-      entry.buffers.push_back(std::move(spec));
-    }
-    Reader code(
-        tensor(item.at("code").get<std::string>()), strings, device, name);
-    const auto calls = code.next();
-    for (int64_t i = 0; i < calls; ++i) {
-      Call call;
-      call.method = code.string();
-      const auto arguments = code.next();
-      for (int64_t a = 0; a < arguments; ++a)
-        call.arguments.push_back(code.value());
-      entry.calls.push_back(std::move(call));
-    }
-    TORCH_CHECK_VALUE(code.done() && buffers.done(),
-                      "Artifact entry ",
-                      name,
-                      " has trailing code");
-    entry.int_registers = item.at("int_registers").get<int64_t>();
-    entry.float_registers = item.at("float_registers").get<int64_t>();
+    auto& code = entry.code;
+    code.name = name;
+    code.devices = placement;
+    exec::decode_schedule(code,
+                          tensor(item.at("buffers").get<std::string>()),
+                          tensor(item.at("code").get<std::string>()),
+                          item.at("strings").get<std::vector<std::string>>());
+    code.int_registers = item.at("int_registers").get<int64_t>();
+    code.float_registers = item.at("float_registers").get<int64_t>();
     for (const auto& input : item.at("inputs")) {
       const auto kind = input.at(0).get<std::string>();
       const auto id = input.at(1).get<int64_t>();
       if (kind == "buffer")
-        entry.input_buffers.push_back(id);
+        code.input_buffers.push_back(id);
       else if (kind == "int")
-        entry.input_ints.push_back(id);
+        code.input_ints.push_back(id);
       else
-        entry.input_floats.push_back(id);
+        code.input_floats.push_back(id);
     }
-    entry.read_in_place = item.value("read_in_place", std::vector<int64_t>{});
-    entry.output_buffers =
-        item.at("output_buffers").get<std::vector<int64_t>>();
+    code.read_in_place = item.value("read_in_place", std::vector<int64_t>{});
+    code.output_buffers = item.at("output_buffers").get<std::vector<int64_t>>();
     for (const auto& binding : item.at("bindings")) {
       const auto buffer = binding.at(0).get<int64_t>();
       const auto& source = binding.at(1);
@@ -469,18 +274,6 @@ struct Artifact::State {
       TORCH_CHECK_VALUE(
           false, "Artifact entry ", name, " needs unbound materials: ", list);
     }
-    auto runner = c10::make_intrusive<Runner>();
-    if (entry.graphs && graphs != "off") {
-      runner->graphs(graphs);
-      if (profile) runner->profile_segments(true);
-    }
-    if (arena.has_value()) runner->share_arena(*arena);
-    for (const auto& spec : entry.buffers)
-      runner->buffer(
-          spec.storage, spec.sizes, spec.strides, spec.dtype, spec.device);
-    for (int64_t i = 0; i < entry.int_registers; ++i) runner->int_register();
-    for (int64_t i = 0; i < entry.float_registers; ++i)
-      runner->float_register();
     std::vector<std::string> unbound;
     for (const auto& [symbol, size] : entry.groups)
       if (groups.find(symbol) == groups.end()) unbound.push_back(symbol);
@@ -491,146 +284,33 @@ struct Artifact::State {
       TORCH_CHECK_VALUE(
           false, "Artifact entry ", name, " needs unbound groups: ", list);
     }
-    const auto index = device.is_cpu() ? int64_t{-1} : device.index();
-    std::map<int64_t, int64_t> kernel_ids;
-    size_t group_count = 0;
-    for (const auto& call : entry.calls) {
-      const auto& a = call.arguments;
-      const auto& m = call.method;
-      if (m == "call_op") {
-        runner->call_op(a.at(0).toStringRef(),
-                        integers(a.at(1)),
-                        a.at(2).toListRef().vec(),
-                        integers(a.at(3)));
-      } else if (m == "launch") {
-        const auto kernel = a.at(0).toInt();
-        auto id = kernel_ids.find(kernel);
-        if (id == kernel_ids.end())
-          id = kernel_ids.emplace(kernel, runner->kernel(kernels.at(kernel)))
-                   .first;
-        runner->launch(id->second,
-                       a.at(1).toInt() >= 0 ? index : a.at(1).toInt(),
-                       integers(a.at(2)),
-                       integers(a.at(3)),
-                       a.at(4).toListRef().vec());
-      } else if (m == "call") {
-        const auto callee = a.at(0).toStringRef();
-        auto found = callees.find(callee);
-        if (found == callees.end())
-          found =
-              callees.emplace(callee, build(callee, std::nullopt, "off", false))
-                  .first;
-        runner->call(found->second,
-                     integers(a.at(1)),
-                     integers(a.at(2)),
-                     integers(a.at(3)),
-                     integers(a.at(4)));
-      } else if (m == "view") {
-        runner->view(a.at(0).toInt(),
-                     a.at(1).toInt(),
-                     integers(a.at(2)),
-                     integers(a.at(3)),
-                     a.at(4).toInt());
-      } else if (m == "place") {
-        runner->place(a.at(0).toInt(), a.at(1).toInt());
-      } else if (m == "place_output") {
-        runner->place_output(a.at(0).toInt(), a.at(1).toInt());
-      } else if (m == "alloc") {
-        runner->alloc(a.at(0).toInt());
-      } else if (m == "copy") {
-        runner->copy(
-            a.at(0).toInt(), a.at(1).toInt(), a.size() > 2 && a.at(2).toBool());
-      } else if (m == "group") {
-        const auto& [symbol, size] = entry.groups.at(group_count++);
-        const auto id = runner->group(size);
-        runner->bind_group(id, groups.at(symbol));
-      } else if (m == "group_query") {
-        runner->group_query(
-            a.at(0).toStringRef(), a.at(1).toInt(), a.at(2).toInt());
-      } else if (m == "collective") {
-        runner->collective(a.at(0).toStringRef(),
-                           a.at(1).toInt(),
-                           integers(a.at(2)),
-                           integers(a.at(3)),
-                           integers(a.at(4)));
-      } else if (m == "stream") {
-        TORCH_CHECK_VALUE(!device.is_cpu(),
-                          "Artifact entry ",
-                          name,
-                          " uses streams; load it on a GPU device");
-        runner->stream(index, a.at(1).toStringRef());
-      } else if (m == "event") {
-        runner->event();
-      } else if (m == "use_stream") {
-        runner->use_stream(a.at(0).toInt());
-      } else if (m == "record") {
-        runner->record(a.at(0).toInt(), a.at(1).toInt());
-      } else if (m == "wait") {
-        runner->wait(a.at(0).toInt(), a.at(1).toInt());
-      } else if (m == "host_wait") {
-        runner->host_wait(a.at(0).toInt());
-      } else if (m == "record_stream") {
-        runner->record_stream(a.at(0).toInt(), a.at(1).toInt());
-      } else if (m == "task") {
-        runner->task();
-      } else if (m == "begin_task") {
-        runner->begin_task(a.at(0).toInt(), integers(a.at(1)));
-      } else if (m == "end_task") {
-        runner->end_task();
-      } else if (m == "join") {
-        runner->join(a.at(0).toInt());
-      } else if (m == "zero") {
-        runner->zero(a.at(0).toInt());
-      } else if (m == "assign") {
-        runner->assign(a.at(0).toInt(), a.at(1).toInt());
-      } else if (m == "release") {
-        runner->release(a.at(0).toInt());
-      } else if (m == "int_constant") {
-        runner->int_constant(a.at(0).toInt(), a.at(1).toInt());
-      } else if (m == "float_constant") {
-        runner->float_constant(a.at(0).toInt(), a.at(1).toDouble());
-      } else if (m == "int_binary") {
-        runner->int_binary(a.at(0).toStringRef(),
-                           a.at(1).toInt(),
-                           a.at(2).toInt(),
-                           a.at(3).toInt());
-      } else if (m == "select") {
-        runner->select(
-            a.at(0).toInt(), a.at(1).toInt(), a.at(2).toInt(), a.at(3).toInt());
-      } else if (m == "assign_register") {
-        runner->assign_register(a.at(0).toInt(), a.at(1).toInt());
-      } else if (m == "begin_for") {
-        runner->begin_for(
-            a.at(0).toInt(), a.at(1).toInt(), a.at(2).toInt(), a.at(3).toInt());
-      } else if (m == "end_for") {
-        runner->end_for();
-      } else if (m == "begin_if") {
-        runner->begin_if(a.at(0).toInt());
-      } else if (m == "begin_else") {
-        runner->begin_else();
-      } else if (m == "end_if") {
-        runner->end_if();
-      } else if (m == "begin_segment") {
-        runner->begin_segment(a.at(0).toInt() >= 0 ? index : -1);
-      } else if (m == "end_segment") {
-        runner->end_segment();
-      } else {
-        TORCH_CHECK_VALUE(false,
-                          "Artifact entry ",
-                          name,
-                          " calls unknown builder method ",
-                          m);
-      }
-    }
-    runner->inputs(entry.input_buffers, entry.input_ints, entry.input_floats);
-    if (!entry.read_in_place.empty())
-      runner->read_in_place(entry.read_in_place);
-    runner->outputs(entry.output_buffers);
+    exec::BuildOptions options;
+    options.kernel = [this](int64_t index) -> const KernelRecord& {
+      return kernels.at(index);
+    };
+    options.callee = [this](const std::string& callee) {
+      auto found = callees.find(callee);
+      if (found == callees.end())
+        found =
+            callees.emplace(callee, build(callee, std::nullopt, "off", false))
+                .first;
+      return found->second;
+    };
+    for (const auto& [symbol, size] : entry.groups)
+      options.groups.push_back({size, {}, groups.at(symbol)});
     for (const auto& [buffer, symbol] : entry.materials)
-      runner->bind(buffer, materials.at(symbol).value);
+      options.bindings.emplace_back(buffer, materials.at(symbol).value);
     for (const auto& [buffer, constant] : entry.constants)
-      runner->bind(buffer, constants.at(constant));
-    runner->finalize();
+      options.bindings.emplace_back(buffer, constants.at(constant));
+    options.arena = arena;
+    options.graphs = entry.graphs ? graphs : "off";
+    options.profile = profile;
+    auto runner = exec::build_runner(entry.code, options);
+    if (!entry.materials.empty()) {
+      std::erase_if(bound,
+                    [](const auto& item) { return item.first.expired(); });
+      bound.emplace_back(runner, &entry);
+    }
     if (!entry.groups.empty()) {
       std::erase_if(grouped, [](const auto& weak) { return weak.expired(); });
       grouped.emplace_back(runner);
@@ -650,7 +330,7 @@ struct Artifact::State {
                   static_cast<const char*>(value.data_ptr()), value.nbytes()));
       found = digests.emplace(name, text.str()).first;
     }
-    return found->second + " " + record.value("device", "") + " " + view.dump();
+    return found->second + " " + place(record).str() + " " + view.dump();
   }
 
   // Key of each output of built-material entry `name`: a digest of the
@@ -660,8 +340,8 @@ struct Artifact::State {
   // arguments, mutating operators or other instructions have no keys.
   std::optional<std::vector<std::string>> table_keys(const std::string& name) {
     const auto& entry = this->entry(name);
-    if (!entry.input_buffers.empty() || !entry.input_ints.empty() ||
-        !entry.input_floats.empty())
+    if (!entry.code.input_buffers.empty() || !entry.code.input_ints.empty() ||
+        !entry.code.input_floats.empty())
       return std::nullopt;
     std::map<int64_t, std::string> keys;
     for (const auto& [buffer, symbol] : entry.materials) {
@@ -683,7 +363,7 @@ struct Artifact::State {
       const auto found = keys.find(buffer);
       return found == keys.end() ? nullptr : &found->second;
     };
-    for (const auto& call : entry.calls) {
+    for (const auto& call : entry.code.calls) {
       const auto& a = call.arguments;
       if (call.method == "release") continue;
       std::ostringstream text;
@@ -744,7 +424,7 @@ struct Artifact::State {
         keys[results[i]] = digest + "#" + std::to_string(i);
     }
     std::vector<std::string> result;
-    for (const auto buffer : entry.output_buffers) {
+    for (const auto buffer : entry.code.output_buffers) {
       const auto* key = key_of(buffer);
       if (key == nullptr) return std::nullopt;
       result.push_back(*key);
@@ -761,10 +441,16 @@ struct Artifact::State {
 };
 
 Artifact::Artifact(const std::string& path, c10::Device device)
+    : Artifact(path, std::optional<c10::Device>(device), {}) {}
+
+Artifact::Artifact(const std::string& path, const DeviceMap& devices)
+    : Artifact(path, std::nullopt, devices) {}
+
+Artifact::Artifact(const std::string& path,
+                   std::optional<c10::Device> device,
+                   const DeviceMap& devices)
     : state_(std::make_unique<State>()) {
   auto& s = *state_;
-  if (device.is_cuda() && !device.has_index()) device.set_index(0);
-  s.device = device;
   auto container = io::load_container(path, c10::Device(c10::kCPU));
   const auto& metadata = container.metadata;
   const auto format = metadata.find("fhelium.format");
@@ -795,9 +481,54 @@ Artifact::Artifact(const std::string& path, c10::Device device)
   for (auto& [name, tensor] : container.tensors)
     s.tensors.emplace(name, std::move(tensor));
 
+  const auto& recorded = s.manifest.at("devices");
+  const c10::Device execution(recorded.at("execution").get<std::string>());
+  if (device && execution.is_cuda()) {
+    auto target = *device;
+    if (target.is_cuda() && !target.has_index()) target.set_index(0);
+    TORCH_CHECK_VALUE(target.is_cuda(),
+                      "The artifact executes on ",
+                      execution,
+                      "; place it on a CUDA device, not ",
+                      target);
+    s.placement[execution.index()] = target.index();
+  }
+  for (const auto& [source, target] : devices) {
+    TORCH_CHECK_VALUE(source.is_cuda() && source.has_index() &&
+                          target.is_cuda() && target.has_index(),
+                      "A device mapping maps CUDA devices with indices, not ",
+                      source,
+                      " to ",
+                      target);
+    s.placement[source.index()] = target.index();
+  }
+  const auto available =
+      c10::impl::hasDeviceGuardImpl(c10::DeviceType::CUDA)
+          ? c10::impl::getDeviceGuardImpl(c10::DeviceType::CUDA)->deviceCount()
+          : 0;
+  std::vector<c10::Device> used{execution};
+  for (const auto& name : recorded.at("other"))
+    used.emplace_back(name.get<std::string>());
+  for (const auto& source : used) {
+    const auto target = s.place(source);
+    TORCH_CHECK_VALUE(!target.is_cuda() || target.index() < available,
+                      "The artifact uses ",
+                      source,
+                      target == source ? std::string(",")
+                                       : ", placed on " + target.str() + ",",
+                      " which is not a device of this process (",
+                      static_cast<int>(available),
+                      " CUDA device(s)); map it to an available device, for "
+                      "example device={\"",
+                      source,
+                      "\": \"cuda:0\"}");
+    s.devices.emplace_back(source, target);
+  }
+  s.device = s.place(execution);
+
   const auto architecture =
-      device.is_cpu() ? std::string()
-                      : exec::detail::device_architecture(device.index());
+      s.device.is_cpu() ? std::string()
+                        : exec::detail::device_architecture(s.device.index());
   const auto kernels = s.manifest.value("kernels", json::array());
   for (const auto& item : kernels) {
     KernelRecord record;
@@ -838,7 +569,7 @@ Artifact::Artifact(const std::string& path, c10::Device device)
   std::map<std::pair<std::string, std::string>, at::Tensor> placed;
   const auto base = [&](const json& record) -> const at::Tensor& {
     const auto name = record.at("tensor").get<std::string>();
-    const auto target = record_device(record, device);
+    const auto target = s.place(record);
     auto& value = placed[{name, target.str()}];
     if (!value.defined()) value = own(s.tensor(name), target);
     return value;
@@ -872,6 +603,8 @@ Artifact::~Artifact() = default;
 
 std::string Artifact::manifest() const { return state_->manifest.dump(); }
 
+DeviceMap Artifact::devices() const { return state_->devices; }
+
 std::vector<std::string> Artifact::entries() const {
   std::vector<std::string> names;
   for (const auto& [name, item] : state_->manifest.at("entries").items())
@@ -884,7 +617,13 @@ std::vector<ArtifactSignature> Artifact::signatures() const {
   for (const auto& item : state_->manifest.value("signatures", json::array())) {
     ArtifactSignature signature{item.at("name").get<std::string>(),
                                 item.at("entry").get<std::string>(),
-                                {}};
+                                {},
+                                item.value("prepare", std::string()),
+                                0};
+    if (!signature.prepare.empty())
+      for (const auto& input :
+           state_->manifest.at("prepare").at(signature.prepare).at("inputs"))
+        signature.prepare_arguments += input.is_object();
     for (const auto& value : item.value("results", json::array()))
       signature.results.push_back(
           io::Value{value.at("value_type").get<std::string>(),
@@ -961,15 +700,16 @@ void Artifact::bind(const std::string& symbol, const at::Tensor& value) {
         ", not ",
         value.sizes());
   if (record.contains("dtype"))
-    TORCH_CHECK_VALUE(value.scalar_type() ==
-                          torch_dtype(record.at("dtype").get<std::string>()),
-                      "Material ",
-                      symbol,
-                      " has dtype ",
-                      record.at("dtype").get<std::string>(),
-                      ", not ",
-                      value.scalar_type());
-  const auto device = record_device(record, s.device);
+    TORCH_CHECK_VALUE(
+        value.scalar_type() ==
+            exec::dtype_named(record.at("dtype").get<std::string>()),
+        "Material ",
+        symbol,
+        " has dtype ",
+        record.at("dtype").get<std::string>(),
+        ", not ",
+        value.scalar_type());
+  const auto device = s.place(record);
   TORCH_CHECK_VALUE(value.device() == device,
                     "Material ",
                     symbol,
@@ -978,6 +718,13 @@ void Artifact::bind(const std::string& symbol, const at::Tensor& value) {
                     ", not ",
                     value.device());
   found->second.value = value;
+  // Runners already built read the new Tensor; Runner::bind keeps their
+  // captured graphs when the address and layout are unchanged.
+  std::erase_if(s.bound, [](const auto& item) { return item.first.expired(); });
+  for (const auto& [weak, entry] : s.bound)
+    if (auto runner = weak.lock())
+      for (const auto& [buffer, name] : entry->materials)
+        if (name == symbol) runner->bind(buffer, value);
 }
 
 at::Tensor Artifact::material(const std::string& symbol) const {
@@ -1031,7 +778,7 @@ void Artifact::seed_rounding(std::optional<int64_t> seed) {
   std::map<std::string, at::Tensor> streams;
   for (auto& [symbol, material] : s.materials) {
     if (material.record.value("kind", "") != "rounding_state") continue;
-    const auto device = record_device(material.record, s.device);
+    const auto device = s.place(material.record);
     auto& stream = streams[device.str()];
     if (!stream.defined()) {
       static const auto generate =
@@ -1079,34 +826,39 @@ void Artifact::prepare() {
       if (keys) table_cache().insert(keys->at(output), results.at(output));
     }
   }
-  const auto prepare = s.manifest.value("prepare", json::object());
-  for (const auto& [name, item] : prepare.items()) {
-    if (item.value("per_call", false)) continue;
-    std::vector<at::Tensor> inputs;
-    for (const auto& symbol : item.at("inputs"))
-      inputs.push_back(material(symbol.get<std::string>()));
-    const auto results =
-        s.preparer(item.at("entry").get<std::string>())->run(inputs, {}, {});
-    const auto outputs = item.at("outputs").get<std::vector<std::string>>();
-    for (size_t i = 0; i < outputs.size(); ++i)
-      s.set(outputs[i], results.at(i));
-  }
   s.prepared = true;
 }
 
 void Artifact::refresh(const std::string& name,
-                       const std::vector<at::Tensor>& inputs) {
+                       const std::vector<at::Tensor>& arguments) {
   auto& s = *state_;
   const auto& item = s.manifest.at("prepare").at(name);
+  std::vector<at::Tensor> inputs;
+  for (const auto& input : item.at("inputs")) {
+    if (input.is_string()) {
+      inputs.push_back(material(input.get<std::string>()));
+      continue;
+    }
+    const auto position = input.at("argument").get<size_t>();
+    TORCH_CHECK_VALUE(position < arguments.size(),
+                      "Preparation entry ",
+                      name,
+                      " reads ",
+                      position + 1,
+                      " caller Tensors, got ",
+                      arguments.size());
+    inputs.push_back(arguments[position]);
+  }
   const auto results =
       s.preparer(item.at("entry").get<std::string>())->run(inputs, {}, {});
   const auto outputs = item.at("outputs").get<std::vector<std::string>>();
   for (size_t i = 0; i < outputs.size(); ++i) {
-    auto& target = s.materials.at(outputs[i]).value;
+    const auto& target = s.materials.at(outputs[i]).value;
     if (target.defined())
       target.copy_(results.at(i));
     else
-      target = results.at(i);
+      // The Runner reuses its result storage; the material owns a copy.
+      bind(outputs[i], results.at(i).clone());
   }
 }
 

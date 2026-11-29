@@ -10,11 +10,11 @@ Use `ValueStore` (`fhelium.store`) when an application needs stable local names 
 | Retain a checked identity for one stored version | `StoredValueRef` |
 | Group names under one namespace | `ValueStore.collection(prefix)` |
 
-A value store persists registered FHElium values and Compilations under logical names. [Save and relink a Program](save-and-relink-program.md) covers Program files and their Tensor materials, and [Deploy a compiled callable](deploy-compiled-callable.md) covers compiled artifacts written by `fhelium.compile.export`.
+A value store persists registered FHElium values under logical names. [Deploy a compiled callable](deploy-compiled-callable.md) covers compiled artifacts written by `fhelium.compile.export`.
 
 ## Prerequisites
 
-Have a supported Tensor-backed FHElium value and a trusted local store directory. Use [Save and relink a Program](save-and-relink-program.md) for a single Program file with optional numerical materials; this guide manages named generations.
+Have a supported Tensor-backed FHElium value and a trusted local store directory. Use `fhelium.save_value` for a single value file; this guide manages named generations.
 
 ## 1. Create or open a supported local store
 

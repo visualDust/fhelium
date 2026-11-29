@@ -5,11 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-from xdsl.ir import Operation
 from fhelium.backend.implementation import OperationInvocation
 from fhelium.backend.resources import BoundResource, ResourceRequirement
 from fhelium.backend._native_operands import flat_digits, named_tables
-from fhelium.ir.dialects import rns
 from fhelium.native.wrapper import rns_ops
 from fhelium.backend.lowering import ExecBuilder
 
@@ -25,7 +23,7 @@ class NativeHybridModUpImplementation:
 
     name: str = "native-hybrid-modup"
     supports_in_place: bool = False
-    operation_types: tuple[type[Operation], ...] = (rns.HybridModUpDigitOp,)
+    operations: tuple[str, ...] = ("fhelium_rns.hybrid_modup_digit",)
 
     def resource_requirements(
         self, invocation: OperationInvocation

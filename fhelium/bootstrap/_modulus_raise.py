@@ -21,7 +21,9 @@ class Centered:
     def _select_keys(self, engine, plan, keys, device):
         return None
 
-    def _raise(self, engine, value: Ciphertext, *, plan, target_depth: int, keys):
+    def _raise(
+        self, engine, value: Ciphertext, *, plan, target_depth: int, keys
+    ):
         del plan, keys
         return engine.modulus_raise(value, target_depth)
 
@@ -47,7 +49,10 @@ class Encapsulated:
     moddown_rounding: Literal["nearest", "floor"] = "nearest"
 
     def __post_init__(self) -> None:
-        if type(self.intermediate_weight) is not int or self.intermediate_weight <= 0:
+        if (
+            type(self.intermediate_weight) is not int
+            or self.intermediate_weight <= 0
+        ):
             raise ValueError("intermediate_weight must be a positive integer")
 
     def _select_keys(self, engine, plan, keys, device):
@@ -55,7 +60,9 @@ class Encapsulated:
 
         return _select_keys(engine, plan, keys, device)
 
-    def _raise(self, engine, value: Ciphertext, *, plan, target_depth: int, keys):
+    def _raise(
+        self, engine, value: Ciphertext, *, plan, target_depth: int, keys
+    ):
         from fhelium.bootstrap._encapsulation import _encapsulated_raise
 
         return _encapsulated_raise(
