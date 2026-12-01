@@ -24,8 +24,7 @@ MLIR_CAPI_EXPORTED MlirAttribute fheliumChainGet(MlirContext context,
                                                  const int64_t* basisIds,
                                                  const double* scales,
                                                  const double* rescaleDivisors,
-                                                 int64_t ringDimension,
-                                                 int64_t galoisGenerator);
+                                                 int64_t ringDimension);
 
 MLIR_CAPI_EXPORTED MlirType fheliumCiphertextTypeGet(MlirAttribute chain,
                                                      int64_t depth,

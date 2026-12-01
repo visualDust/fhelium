@@ -4,9 +4,10 @@
 //!
 //! The ring is $\mathbb{Z}[X]/(X^N + 1)$ with $N = 2^{\mathtt{log\_n}}$ and
 //! $N/2$ complex slots. A rotation by `step` follows
-//! `torch.roll(slots, shifts=step)`. The slot generator $\gamma \in \{3, 5\}$
-//! orders the slots by the powers of $\gamma$ modulo $2N$. Index tables are
-//! computed on the host and returned as new CPU Tensors.
+//! `torch.roll(slots, shifts=step)`. Slot $i$ corresponds to the root
+//! $\zeta^{5^i}$ with $\zeta = e^{i\pi/N}$, so the slots follow the powers of
+//! the Galois generator 5 modulo $2N$. Index tables are computed on the host
+//! and returned as new CPU Tensors.
 
 #include <ATen/core/Tensor.h>
 #include <c10/core/Device.h>
@@ -21,12 +22,10 @@
 
 namespace fhelium::ckks {
 
-/// Returns the Galois element $g = \gamma^{e} \bmod 2N$ of the automorphism
-/// $X \mapsto X^g$ that rotates the slots by `step`, where $e$ is $-$`step`
-/// for $\gamma = 5$ and `step` for $\gamma = 3$, reduced modulo $N$.
-FHELIUM_API int64_t rotation_galois_element(int64_t log_n,
-                                            int64_t step,
-                                            int64_t generator);
+/// Returns the Galois element $g = 5^{e} \bmod 2N$ of the automorphism
+/// $X \mapsto X^g$ that rotates the slots by `step`, where $e = -$`step`
+/// reduced modulo $N$.
+FHELIUM_API int64_t rotation_galois_element(int64_t log_n, int64_t step);
 
 /// Returns the gather that applies $X \mapsto X^g$ to coefficient-domain
 /// residues: destination coefficient $j$ reads source coefficient
@@ -40,23 +39,16 @@ FHELIUM_API std::tuple<at::Tensor, at::Tensor> coefficient_galois_indices(
 /// Encoding scatters slot $i$ to FFT position `pre[i]` (shape `[N/2]`), and
 /// decoding gathers FFT position `post[k]` into slot position $k$ of the
 /// conjugate-extended vector (shape `[N]`).
-FHELIUM_API std::tuple<at::Tensor, at::Tensor> slot_permutations(
-    int64_t log_n, int64_t generator);
+FHELIUM_API std::tuple<at::Tensor, at::Tensor> slot_permutations(int64_t log_n);
 
 /// Returns the encoded length $U$ of a message that repeats with period
-/// `period` slots: $U = \max(2\,\mathtt{period}, 4)$ for $\gamma = 3$ and
-/// $\max(2\,\mathtt{period}, 2)$ for $\gamma = 5$. `period` is a power of
-/// two dividing $N/2$, and $U < N$.
-FHELIUM_API int64_t periodic_extent(int64_t period,
-                                    int64_t log_n,
-                                    int64_t generator);
+/// `period` slots: $U = 2\,\mathtt{period}$. `period` is a power of two
+/// dividing $N/2$, and $U < N$.
+FHELIUM_API int64_t periodic_extent(int64_t period, int64_t log_n);
 
 /// Returns the int64 slot scatter of shape `[U/2]` for a periodic message of
-/// encoded length $U$: position $i$ is $(\sigma^i \bmod 2U - 1)/2$ for
-/// $\sigma = 5$ when $\gamma = 5$ and $\sigma = 3^{-1} \bmod 2U$ when
-/// $\gamma = 3$.
-FHELIUM_API at::Tensor periodic_slot_positions(int64_t extent,
-                                               int64_t generator);
+/// encoded length $U$: position $i$ is $(5^i \bmod 2U - 1)/2$.
+FHELIUM_API at::Tensor periodic_slot_positions(int64_t extent);
 
 /// Returns the complex128 twist $e^{-i\pi k/N}$ (`inverse` false) or
 /// $e^{i\pi k/N}$ (`inverse` true) for $0 \le k < N$ on `device`.
@@ -122,7 +114,7 @@ encapsulation_table_set(const at::Tensor& parameters,
 /// twist `twister` and the inverse twist `skewer` of `slot_twist` of length
 /// $N$.
 FHELIUM_API std::tuple<std::vector<std::string>, std::vector<at::Tensor>>
-embedding_table_set(int64_t log_n, int64_t generator, c10::Device device);
+embedding_table_set(int64_t log_n, c10::Device device);
 
 /// Named tables of a periodic plaintext with period `period` slots over the
 /// basis rows of `parameters` (moduli `moduli`), on the parameters' device:
@@ -134,8 +126,7 @@ FHELIUM_API std::tuple<std::vector<std::string>, std::vector<at::Tensor>>
 periodic_table_set(const at::Tensor& parameters,
                    c10::IntArrayRef moduli,
                    int64_t log_n,
-                   int64_t period,
-                   int64_t generator);
+                   int64_t period);
 
 /// Named mixed-radix reconstruction tables of decryption over `prime_ids`.
 FHELIUM_API std::tuple<std::vector<std::string>, std::vector<at::Tensor>>

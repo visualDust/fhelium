@@ -125,11 +125,68 @@ class FakeTensorShapeRule:
     dtype_expression: str | None = None
 
 
+def _broadcast_rns_rule(
+    lhs: str, rhs: str, *, leading: int = 0
+) -> FakeTensorShapeRule:
+    """Result of a two-operand RNS operation whose batch shapes broadcast.
+
+    Batch axes follow ``leading`` axes of ``lhs`` (none of ``rhs``) and
+    precede the limb and coefficient axes, which ``lhs`` determines.
+    """
+
+    prefix = f"*{lhs}.shape[:{leading}], " if leading else ""
+    start = leading or ""
+    return FakeTensorShapeRule(
+        like_arg=lhs,
+        shape_expression=(
+            f"({prefix}*torch.broadcast_shapes({lhs}.shape[{start}:-2], "
+            f"{rhs}.shape[:-2]), *{lhs}.shape[-2:])"
+        ),
+    )
+
+
 FAKE_TENSOR_SHAPE_RULES = {
     "fhelium_ckks_ops::multiply_two_component_ntt_montgomery": FakeTensorShapeRule(
         like_arg="lhs_components",
-        shape_expression="(3, *lhs_components.shape[1:])",
+        shape_expression=(
+            "(3, *torch.broadcast_shapes(lhs_components.shape[1:-2], "
+            "rhs_components.shape[1:-2]), *lhs_components.shape[-2:])"
+        ),
     ),
+    **{
+        f"fhelium_rns_ops::{name}": _broadcast_rns_rule("lhs", "rhs")
+        for name in (
+            "montgomery_mul",
+            "add_lazy",
+            "add_lazy_with_twice_modulus",
+            "sub_lazy",
+            "add_standard",
+            "sub_standard",
+        )
+    },
+    **{
+        f"fhelium_rns_ops::montgomery_mul_{layout}_compressed": (
+            _broadcast_rns_rule("lhs", "compressed_rhs")
+        )
+        for layout in ("cyclic", "contiguous")
+    },
+    **{
+        f"fhelium_ckks_ops::add_{form}_plaintext_component": (
+            _broadcast_rns_rule("ciphertext_component", plaintext)
+        )
+        for form, plaintext in (
+            ("prepared", "prepared_plaintext"),
+            ("cyclic_compressed", "compressed_plaintext"),
+            ("contiguous_compressed", "compressed_plaintext"),
+            ("strided", "strided_plaintext"),
+        )
+    },
+    **{
+        f"fhelium_ckks_ops::{operation}_compressed_plaintext": (
+            _broadcast_rns_rule("ciphertext", "compressed", leading=1)
+        )
+        for operation in ("add", "multiply")
+    },
     "fhelium_rns_ops::sum_standard_batch": FakeTensorShapeRule(
         like_arg="source",
         shape_expression="(*source.shape[:dim], *source.shape[dim + 1:])",
@@ -160,6 +217,21 @@ FAKE_TENSOR_SHAPE_RULES = {
         shape_expression="(ciphertexts[0].size(0), group_count, *ciphertexts[0].shape[1:])",
         factory_expression="ciphertexts[0]",
     ),
+    "fhelium_rns_ops::montgomery_weighted_sums_stacked": FakeTensorShapeRule(
+        like_arg="ciphertexts",
+        shape_expression="(ciphertexts[0].size(0), plaintexts.size(0), *ciphertexts[0].shape[1:])",
+        factory_expression="ciphertexts[0]",
+    ),
+    "fhelium_rns_ops::montgomery_weighted_sums_table": FakeTensorShapeRule(
+        like_arg="ciphertexts",
+        shape_expression="(ciphertexts[0].size(0), group_count, *ciphertexts[0].shape[1:])",
+        factory_expression="ciphertexts[0]",
+    ),
+    "fhelium_rns_ops::weighted_sum_plaintext_table": FakeTensorShapeRule(
+        like_arg="members",
+        shape_expression="(len(items) * (2 if layout == 'strided_sparse' else 1),)",
+        factory_expression="torch.empty(0, dtype=torch.int64)",
+    ),
     "fhelium_random_ops::chacha20_keystream": FakeTensorShapeRule(
         like_arg="seed",
         shape_expression="(block_count, 16)",
@@ -172,7 +244,7 @@ FAKE_TENSOR_SHAPE_RULES = {
     "fhelium_random_ops::stochastic_round": FakeTensorShapeRule(
         like_arg="values",
         shape_expression="values.shape",
-        dtype_expression="torch.int64",
+        dtype_expression="torch.float64",
     ),
     "fhelium_random_ops::sample_discrete_gaussian": FakeTensorShapeRule(
         like_arg="seed",
@@ -261,7 +333,7 @@ FAKE_BODIES = {
         "return source.new_empty((source.size(0), *source.shape[1:-2], q_count - target_row_start, source.size(-1)))"
     ),
     "fhelium_ckks_ops::encode": (
-        "return message.new_empty((*message.shape[:-1], twister.size(-1)), dtype=torch.int64)"
+        "return message.new_empty((*message.shape[:-1], twister.size(-1)), dtype=torch.float64)"
     ),
     "fhelium_ckks_ops::decode": (
         "return coefficients.new_empty((*coefficients.shape[:-1], coefficients.size(-1) // 2), dtype=torch.float64 if is_real else torch.complex128)"

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import enum
 import inspect
 import logging
 import os
@@ -17,39 +19,140 @@ import torch
 
 from fhelium import knobs
 from fhelium.eager import Engine
-from fhelium.values import Ciphertext, EvaluationKeyRequirements
+from fhelium.values import (
+    Ciphertext,
+    CompressedPlaintext,
+    EvaluationKeyRequirements,
+    KeySwitchKey,
+    Plaintext,
+)
 
 from ._context import execution_context
 from ._errors import CaptureError
-from ._source import CacheIneligible, _callable_root, source_identity
+from ._source import (
+    CacheIneligible,
+    _callable_root,
+    argument_reads,
+    source_identity,
+)
 from ._specialization import (
     CallSignature,
     SpecializationMiss,
+    _scalar_key,
     describe_call,
     prepare_match,
 )
 from ._streams import PreparedStreams
 from ._timing import ExecutionTiming
 from .mlir import _cache
-from .mlir._capture import TracedValue, capture
+from .mlir._capture import TracedValue
 from .mlir._compile import (
+    Lowered,
     Options,
     Specialization,
+    lower,
     ready_categories,
     specialize,
 )
-from .mlir._pipeline import Pipeline, required_keys
+from .mlir._pipeline import Pipeline
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
 _CONTAINERS = (tuple, list, dict)
+# Argument values that are leaves even when their class is a dataclass.
+_MATERIALS = (
+    Ciphertext,
+    Plaintext,
+    CompressedPlaintext,
+    KeySwitchKey,
+    torch.Tensor,
+    Engine,
+    TracedValue,
+)
+# Field values that a specialization records as constants.
+_CONSTANTS = (
+    type(None),
+    bool,
+    int,
+    float,
+    complex,
+    str,
+    bytes,
+    enum.Enum,
+    torch.dtype,
+    torch.device,
+)
+# Registered argument classes: class to (flatten, unflatten).
+_REGISTERED: dict[type, tuple[Callable, Callable]] = {}
+# Field names of dataclass and registered argument classes, None for others.
+_FIELDS: dict[type, tuple[str, ...] | None] = {}
 
 
-def _flatten(value: object, leaves: list[object]) -> object:
-    """The structure of ``value`` with its leaves appended to ``leaves``; a leaf is its index."""
+def register_argument_type(
+    cls: type,
+    flatten: Callable[[Any], Mapping[str, object]],
+    unflatten: Callable[[dict[str, object]], Any],
+) -> None:
+    """Let compiled functions take arguments of class ``cls`` and decompose them into named fields.
+
+    ``flatten`` returns the fields of an instance by name, and ``unflatten`` builds an instance from fields for capture. Fields are treated as the fields of a dataclass argument (:class:`CompiledCallable`): CKKS values, keys and Tensors are leaves; tuples, lists, dictionaries, dataclasses and registered classes are decomposed; other values are constants. The field names are the attribute names under which the function reads them, and ``unflatten`` receives only the fields the function reads, or all of them when the function's reads are not known. Registration also replaces the default decomposition of a dataclass.
+    """
+    _REGISTERED[cls] = (flatten, unflatten)
+    _FIELDS.pop(cls, None)
+
+
+def _fields(kind: type) -> tuple[str, ...] | None:
+    try:
+        return _FIELDS[kind]
+    except KeyError:
+        pass
+    names = None
+    if kind in _REGISTERED:
+        names = ()
+    elif dataclasses.is_dataclass(kind) and not issubclass(kind, _MATERIALS):
+        names = tuple(field.name for field in dataclasses.fields(kind))
+    _FIELDS[kind] = names
+    return names
+
+
+class _Fields:
+    """Marks the structure of a dataclass or registered argument object."""
+
+
+class _Constant:
+    """A constant field value in an argument structure, compared by type and value with floats by their bits."""
+
+    __slots__ = ("value", "key")
+
+    def __init__(self, value: object) -> None:
+        self.value = value
+        self.key = (type(value), _scalar_key(value))
+
+    def __eq__(self, other: object) -> bool:
+        return type(other) is _Constant and self.key == other.key
+
+    def __hash__(self) -> int:
+        return hash(self.key)
+
+    def __repr__(self) -> str:
+        return repr(self.key)
+
+
+def _flatten(
+    value: object,
+    leaves: list[object],
+    reads: frozenset[tuple[str, ...]] | None = None,
+) -> object:
+    """The structure of ``value`` with its leaves appended to ``leaves``; a leaf is its index.
+
+    A nonempty tuple or list whose items are all Plaintexts or all CompressedPlaintexts is one leaf, so that matching a call reads it as one sequence (:func:`~._specialization.describe_argument`). A dataclass or registered object is decomposed into its fields; ``reads`` are the attribute paths the function reads from it (:func:`~._source.argument_reads`), and None reads every field.
+    """
     kind = type(value)
     if kind is tuple or kind is list:
+        if _plaintext_sequence(cast(Sequence, value)):
+            leaves.append(value)
+            return len(leaves) - 1
         return (
             kind,
             tuple(_flatten(item, leaves) for item in cast(Sequence, value)),
@@ -61,8 +164,67 @@ def _flatten(value: object, leaves: list[object]) -> object:
             tuple(mapping),
             tuple(_flatten(item, leaves) for item in mapping.values()),
         )
+    names = _fields(kind)
+    if names is not None:
+        return _flatten_fields(value, names, leaves, reads)
     leaves.append(value)
     return len(leaves) - 1
+
+
+def _flatten_fields(
+    value: object,
+    names: tuple[str, ...],
+    leaves: list[object],
+    reads: frozenset[tuple[str, ...]] | None,
+) -> object:
+    """The structure of an object's fields.
+
+    Only the fields that ``reads`` reach are recorded, so values of other fields neither enter the call signature nor reach the function. A read of the whole object or of an attribute that is not a field, such as a property, records every field.
+    """
+    kind = type(value)
+    registered = _REGISTERED.get(kind)
+    fields = (
+        dict(registered[0](value))
+        if registered is not None
+        else {name: getattr(value, name) for name in names}
+    )
+    if reads is not None and any(
+        not path or path[0] not in fields for path in reads
+    ):
+        reads = None
+    recorded: list[str] = []
+    items: list[object] = []
+    for name, item in fields.items():
+        inner = None
+        if reads is not None:
+            inner = frozenset(path[1:] for path in reads if path[0] == name)
+            if not inner:
+                continue
+        recorded.append(name)
+        if isinstance(item, _CONSTANTS) and not isinstance(item, _MATERIALS):
+            items.append(_Constant(item))
+        elif (
+            type(item) in _CONTAINERS
+            or isinstance(item, _MATERIALS)
+            or _fields(type(item)) is not None
+        ):
+            items.append(_flatten(item, leaves, inner))
+        else:
+            raise TypeError(
+                f"Field {name!r} of compiled argument {kind.__name__} has "
+                f"unsupported type {type(item).__name__}; fields are CKKS "
+                "values, keys, Tensors, Python scalars, enumerations, "
+                "dtypes, devices and tuples, lists, dictionaries, "
+                "dataclasses and registered classes of them"
+            )
+    return (_Fields, kind, tuple(recorded), tuple(items))
+
+
+def _plaintext_sequence(value: Sequence[object]) -> bool:
+    if not value:
+        return False
+    kinds = set(map(type, value))
+    return len(kinds) == 1 and kinds <= {Plaintext, CompressedPlaintext}
 
 
 def _unflatten(structure: object, leaves: Sequence[object]) -> object:
@@ -72,6 +234,23 @@ def _unflatten(structure: object, leaves: Sequence[object]) -> object:
     if kind is dict:
         keys, items = parts
         return {key: _unflatten(item, leaves) for key, item in zip(keys, items)}
+    if kind is _Fields:
+        cls, names, items = parts
+        fields = {
+            name: item.value
+            if type(item) is _Constant
+            else _unflatten(item, leaves)
+            for name, item in zip(names, items)
+        }
+        registered = _REGISTERED.get(cls)
+        if registered is not None:
+            return registered[1](fields)
+        # Set the recorded fields without running __init__ or
+        # __post_init__; frozen dataclasses are set through object.
+        instance = object.__new__(cls)
+        for name, item in fields.items():
+            object.__setattr__(instance, name, item)
+        return instance
     return kind(_unflatten(item, leaves) for item in parts[0])
 
 
@@ -232,7 +411,11 @@ class CompiledCallable(Generic[_P, _R]):
 
     A call flattens tuples, lists and dictionaries of its arguments and describes the leaves (:class:`~fhelium.compile.CallSignature`): the type, value state and payload layout of each CKKS value, key and Tensor, the value of each Python scalar, the argument structure and the Torch execution modes. Ciphertext leaves are the arguments of the compiled function; Plaintexts, keys and Tensors it reads, from the arguments or from the function's closure, globals, defaults and bound objects, are its materials; Python scalars are constants. A call matching a resident specialization runs its planned schedule. Before the run, its :class:`~fhelium.compile.mlir.MaterialGuard` locates the materials again: a replaced material of the bound layout is rebound, rerunning the preparation function when it reads the material, and a material of another layout prepares a new specialization. The preparation function also reruns when a Tensor it reads was modified in place, as Tensor version counters report. A call without a matching specialization prepares one when ``on_miss="compile"`` and raises :class:`~fhelium.compile.SpecializationMiss` when ``on_miss="error"``.
 
-    Called while its source is captured into another compiled function, which the traced arguments show, the callable runs its source function, so it is inlined into the caller. As a method decorator it compiles the bound method of each instance separately.
+    A dataclass argument, or an argument of a class registered with :func:`register_argument_type`, is decomposed into its fields: CKKS value, key and Tensor fields are leaves, tuples, lists, dictionaries and nested dataclasses are decomposed in turn, and other fields are constants that enter the signature by value. Only the fields that the source reads by attribute chains on the parameter, such as ``layer.weight`` or ``layer.norm.scale``, are recorded (:func:`~._source.argument_reads`), so fields it does not read, such as a layer index or name, do not distinguish specializations. Any other occurrence of the parameter or of a field anywhere in the source, including nested functions and comprehensions, such as passing it to a function, subscripting it, iterating over it or reading a property, records every field below it; this applies per parameter. When the source's definition is unavailable, every field of every argument is recorded. Capture rebuilds the object from the recorded fields without calling ``__init__`` or ``__post_init__``, setting fields of frozen dataclasses through ``object.__setattr__``; unrecorded fields are left unset. Dataclasses inside tuples, lists and dictionaries record every field.
+
+    A specialization refers to the materials it reads from the call arguments weakly, so releasing them in the caller frees their memory and the memory of the prepared materials derived from them; the next call binds the materials it passes and reruns preparation before execution. Materials read from the function's closure, defaults, globals and bound objects, keys selected from the Engine and materials that capture does not locate stay held by the specialization until they are rebound or :meth:`clear` releases it.
+
+    Called while another compiled function is captured, which the traced arguments show, the callable is a separate compilation unit: the call selects or prepares the specialization of the arguments' signature with the same signatures, guard and caches as a direct call, and the caller's program records one call of its linked function. Call sites of one signature share that specialization, whichever compiled function they belong to. The caller passes the Ciphertext arguments and the materials that vary between call sites, namely the plaintexts, keys and Tensors among the arguments and the prepared materials derived from them, and the specialization reads its other materials as bound when it was prepared. The caller holds the varying materials of its arguments weakly and owns the prepared materials it derives from them, as for its own preparation. The result states are those of the specialization; the caller's placement, fusion and hoisting do not cross the call. With ``inline=True`` the callable runs its source function instead, so its operations become part of the caller's program. A call whose non-Ciphertext arguments the caller computes during capture, such as an encoded plaintext or a Tensor result, or whose Ciphertext arguments have no assigned depth or scale, is also inlined. As a method decorator it compiles the bound method of each instance separately.
     """
 
     def __init__(
@@ -247,7 +430,7 @@ class CompiledCallable(Generic[_P, _R]):
         material_names: Mapping[str, object] | None = None,
         cache: bool | str | os.PathLike[str] = True,
         graph: Literal["auto"] | bool = "auto",
-        placement: Literal["managed", "all"] = "managed",
+        inline: bool = False,
     ) -> None:
         """Record the source function and the options of its specializations.
 
@@ -261,7 +444,7 @@ class CompiledCallable(Generic[_P, _R]):
             material_names: Material symbols for objects the function reads, by symbol. Exported artifacts declare the materials under these symbols.
             cache: Persist specializations across processes. ``True`` uses the ``mlir`` directory under :data:`fhelium.knobs.cache_dir` (``FHELIUM_CACHE_DIR``, ``~/.cache/fhelium`` when unset), and no persistence when that setting disables the cache, a path selects a directory and ``False`` disables persistence. Entries are found by the source and the call signature before capture when the source lies within the statically checked subset (:mod:`fhelium.compile._source`), and otherwise by the captured module; material Tensors stay in the process.
             graph: Run CUDA specializations through CUDA Graphs of their schedules' capture-safe segments. With ``"auto"`` each segment keeps its graph only when its replays are faster than its direct execution; ``True`` keeps every graph and ``False`` runs directly.
-            placement: Which operations the default pipeline's placement passes may move. ``"managed"`` places relinearization, rescaling and scale alignment for the results of Ciphertext operators and keeps explicit Engine operations as written; ``"all"`` also moves written rotations, relinearizations and rescales, which can change ciphertext residues. A ``pipeline`` replaces the default pipeline and this option.
+            inline: Inline the source into an enclosing compiled function that calls it during capture. ``False`` compiles such calls as calls of this callable's own specializations, which every caller shares; ``True`` lets the caller's passes optimize across the call at the cost of compiling the source again within each caller.
         """
         if on_miss not in ("compile", "error"):
             raise ValueError("on_miss must be 'compile' or 'error'")
@@ -278,11 +461,12 @@ class CompiledCallable(Generic[_P, _R]):
             material_names=material_names,
             cache=cache,
             graph=graph,
+            inline=inline,
         )
         self._source = source
+        self.inline = inline
         self.reference: Callable[_P, _R] = source
         self.engine = engine
-        self.placement: Literal["managed", "all"] = placement
         self.backend = backend
         self.pipeline = pipeline
         self.lowering = lowering
@@ -299,11 +483,16 @@ class CompiledCallable(Generic[_P, _R]):
         update_wrapper(self, cast(Any, source), updated=())
         self.__signature__ = inspect.signature(source)
         self._bind, self._invoke = _binding(self.__signature__)
+        # Attribute paths the source reads from each parameter, scanned on
+        # the first call with a dataclass or registered argument.
+        self._reads: tuple[frozenset[tuple[str, ...]] | None, ...] | None = None
         self._specializations: dict[CallSignature, Specialization] = {}
         self._matches: dict[
             CallSignature, Callable[[tuple[object, ...]], bool]
         ] = {}
         self._streams: dict[CallSignature, PreparedStreams] = {}
+        # Lowered programs of required_keys, consumed by the next compilation.
+        self._lowered: dict[CallSignature, Lowered] = {}
         self._last: tuple[CallSignature, Specialization] | None = None
         self._lock = threading.RLock()
         self._timing = ExecutionTiming()
@@ -363,10 +552,26 @@ class CompiledCallable(Generic[_P, _R]):
         self, args: tuple[object, ...], kwargs: Mapping[str, object]
     ) -> tuple[tuple[object, ...], object]:
         values = self._bind(*args, **kwargs)
-        if not any(type(value) in _CONTAINERS for value in values):
+        if not any(
+            type(value) in _CONTAINERS or _fields(type(value)) is not None
+            for value in values
+        ):
             return values, None
         leaves: list[object] = []
-        structure = _flatten(values, leaves)
+        reads = self._reads
+        if reads is None:
+            found = argument_reads(self._source)
+            reads = self._reads = tuple(
+                None if found is None else found.get(name, frozenset())
+                for name in self.__signature__.parameters
+            )
+        structure = (
+            tuple,
+            tuple(
+                _flatten(value, leaves, read)
+                for value, read in zip(values, reads)
+            ),
+        )
         return tuple(leaves), structure
 
     def _call_source(self, structure: object) -> Callable[..., object]:
@@ -384,8 +589,15 @@ class CompiledCallable(Generic[_P, _R]):
         if knobs.compile_disable:
             return self._source(*args, **kwargs)
         leaves, structure = self._leaves(args, kwargs)
-        if any(type(leaf) is TracedValue for leaf in leaves):
-            # Captured into an enclosing compiled function.
+        traced = next(
+            (leaf for leaf in leaves if type(leaf) is TracedValue), None
+        )
+        if traced is not None:
+            # Called while an enclosing compiled function is captured.
+            if not self.inline:
+                result = traced._trace.call(self, leaves, structure)
+                if result is not NotImplemented:
+                    return cast(_R, result)
             return self._source(*args, **kwargs)
         with self._lock:
             key = (execution_context(), structure)
@@ -423,6 +635,27 @@ class CompiledCallable(Generic[_P, _R]):
             return signature, specialization
         return None
 
+    def _nested(
+        self, leaves: tuple[object, ...], structure: object
+    ) -> Specialization:
+        """The specialization that a call from an enclosing compiled function with arguments of the signature of ``leaves`` runs, prepared without running it on a miss when ``on_miss="compile"``.
+
+        The Ciphertext leaves are samples of the traced arguments' states and layouts. The materials of a resident specialization stay bound as they are.
+        """
+        with self._lock:
+            key = (execution_context(), structure)
+            signature = self._signature(leaves, key)
+            found = self._specializations.get(signature)
+            if found is not None:
+                return found
+            if self.on_miss == "error":
+                raise SpecializationMiss(
+                    "No prepared specialization matches this call from a "
+                    "compiled function; call prepare with these input "
+                    "conditions first"
+                )
+            return self._specialize(leaves, structure, key, execute=False)[0]
+
     def _drop(self, signature: CallSignature) -> None:
         self._specializations.pop(signature, None)
         self._matches.pop(signature, None)
@@ -436,8 +669,11 @@ class CompiledCallable(Generic[_P, _R]):
         specialization: Specialization,
         leaves: Sequence[object],
     ) -> None:
+        # Arguments other than the Ciphertexts at the schedule positions are
+        # bound materials.
         self._streams[signature] = PreparedStreams.record(
-            leaves, specialization.materials.values()
+            [leaves[i] for i in specialization.positions],
+            specialization.materials.values(),
         )
 
     def _run(
@@ -511,6 +747,7 @@ class CompiledCallable(Generic[_P, _R]):
             options,
             source=source,
             execute=execute,
+            lowered=self._lowered.pop(signature, None),
         )
         specialization.timings["identity"] = identity_seconds
         log = _compile_log()
@@ -563,35 +800,32 @@ class CompiledCallable(Generic[_P, _R]):
             names=self._names,
             root=_callable_root(self._source),
             cache=cache,
-            placement=self.placement,
         )
 
     def required_keys(
         self, *args: _P.args, **kwargs: _P.kwargs
     ) -> EvaluationKeyRequirements:
-        """The evaluation keys that a call with these arguments uses.
+        """The evaluation keys that a call with these arguments uses and the depths at which it uses them.
 
-        The source is captured for the arguments' signature without running
-        it, and the requirement is read from the captured operations: the
-        relinearization key of products, the rotation steps of rotations,
-        rolls and sums normalized to $[-S/2, S/2)$ for $S$ slots, and the
-        conjugation key. Ciphertexts of the right state and layout suffice
-        as arguments; their contents are not read. The result can be passed
-        to :meth:`fhelium.eager.Engine.create_keys`.
+        The source is captured for the arguments' signature and the call's pass pipeline and lowering run as compilation runs them, without executing anything; the requirements are read from the key switches of the lowered program, including those of callee functions such as bootstrapping (:func:`fhelium.compile.mlir.required_keys`), so a custom pipeline changes them accordingly. Compiled callables that the source calls are captured inline for this purpose, so their keys are included without preparing their specializations. Each key the program selects from :attr:`fhelium.eager.Engine.keys` and does not find there is declared without data at the depth of the selecting operation, with the layout that :meth:`fhelium.eager.Engine.create_keys` generates for that depth. When the source calls no compiled callable, the lowered program is retained, and the next compilation of this signature reuses it when its program after placement is unchanged, which holds when the installed keys have the layouts that ``create_keys(requirements)`` generates. Ciphertexts of the right state and layout suffice as arguments; their contents are not read.
         """
         leaves, structure = self._leaves(args, kwargs)
-        captured = capture(
-            self._call_source(structure),
-            self._engine(leaves),
-            leaves,
-            names=self._names,
-        )
-        found = required_keys(captured)
-        return EvaluationKeyRequirements(
-            rotation_steps=frozenset(cast(list[int], found["rotation_steps"])),
-            requires_relinearization=bool(found["relinearization"]),
-            requires_conjugation=bool(found["conjugation"]),
-        )
+        with self._lock:
+            signature = self._signature(
+                leaves, (execution_context(), structure)
+            )
+            lowered = lower(
+                self._call_source(structure),
+                self._engine(leaves),
+                leaves,
+                self._compile_options(signature, None),
+                nested=False,
+            )
+            # A program with inlined compiled callables differs from the
+            # one that compilation captures with their calls.
+            if not lowered.captured.units:
+                self._lowered[signature] = lowered
+        return lowered.requirements
 
     def _compile(
         self, args: tuple[object, ...], kwargs: Mapping[str, object]
@@ -713,6 +947,7 @@ class CompiledCallable(Generic[_P, _R]):
         """
         with self._lock:
             self._specializations.clear()
+            self._lowered.clear()
             self._matches.clear()
             self._streams.clear()
             self._last = None

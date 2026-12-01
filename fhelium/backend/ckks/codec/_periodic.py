@@ -11,11 +11,9 @@ from fhelium.backend.lowering import ExecBuilder
 from fhelium.backend.resources import BoundResource
 
 
-def periodic_extent(period: int, ring_dimension: int, generator: int) -> int:
-    """Return the coefficient count in the embedded negacyclic subring."""
-    return ckks_ops.periodic_extent(
-        period, ring_dimension.bit_length() - 1, generator
-    )
+def periodic_extent(period: int, ring_dimension: int) -> int:
+    """Return the coefficient count $U=2r$ of a period-$r$ message in the embedded negacyclic subring."""
+    return ckks_ops.periodic_extent(period, ring_dimension.bit_length() - 1)
 
 
 def periodic_materials(
@@ -29,7 +27,6 @@ def periodic_materials(
         [config.moduli[i] for i in ids],
         config.logN,
         period,
-        config.galois_generator,
     )
     tables = dict(zip(names, tensors, strict=True))
     return (
@@ -48,7 +45,7 @@ class NativePrepareCompressedPlaintextImplementation:
     """Prepare the compact plaintext of a periodic message $a(X^{N/U})$.
 
     The libfhelium operation ``prepare_periodic_plaintext`` applies the
-    $U$-point inverse embedding in the slot order of the generator, rounds
+    $U$-point inverse embedding in the slot order of the generator 5, rounds
     coefficient $j$ with stream word $jN/U$, and evaluates the $U$-point
     indexed NTT whose roots are $\\psi_N^{N/U}$, so each bit-reversed entry
     represents $N/U$ contiguous entries of the full NTT. Coefficient output

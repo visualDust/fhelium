@@ -12,23 +12,6 @@ at::Tensor montgomery_mul(const at::Tensor& lhs,
   return rns_montgomery_mul_cuda(lhs, rhs, rns_params);
 }
 
-void montgomery_weighted_sum_out(at::TensorList ciphertexts,
-                                 at::TensorList plaintexts,
-                                 const at::Tensor& rns_params,
-                                 at::Tensor& out) {
-  rns_montgomery_weighted_sum_out_cuda(
-      ciphertexts, plaintexts, rns_params, out);
-}
-
-void montgomery_weighted_sums_out(at::TensorList ciphertexts,
-                                  at::TensorList plaintexts,
-                                  int64_t group_count,
-                                  const at::Tensor& rns_params,
-                                  at::Tensor& out) {
-  rns_montgomery_weighted_sums_cuda(
-      ciphertexts, plaintexts, group_count, rns_params, out);
-}
-
 void montgomery_mul_cyclic_compressed_out(const at::Tensor& lhs,
                                           const at::Tensor& compressed_rhs,
                                           const at::Tensor& rns_params,
@@ -147,7 +130,9 @@ void crt_basis_extend_out(const at::Tensor& source_residues,
                           const std::optional<at::Tensor>& source_normalizers,
                           const std::optional<at::Tensor>& source_reciprocals,
                           const std::optional<at::Tensor>& target_offsets,
-                          at::Tensor& output) {
+                          at::Tensor& output,
+                          int64_t skip_row_start,
+                          int64_t skip_row_count) {
   ::crt_basis_extend_out_cuda(source_residues,
                               source_parameters,
                               target_parameters,
@@ -156,7 +141,9 @@ void crt_basis_extend_out(const at::Tensor& source_residues,
                               source_normalizers,
                               source_reciprocals,
                               target_offsets,
-                              output);
+                              output,
+                              skip_row_start,
+                              skip_row_count);
 }
 
 at::Tensor crt_basis_extend(const at::Tensor& source_residues,

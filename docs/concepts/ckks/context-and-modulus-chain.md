@@ -1,6 +1,6 @@
 # Configuration and modulus chain
 
-`CkksConfig` fixes the mathematical CKKS parameter set of an execution context: the polynomial ring, the ordered Q prime list, the active Q basis and default scale of every depth, the special primes used for key switching, the Galois generator, the error distribution, and the security-budget selection. The Q and P moduli are stored as prime values. This page defines the ring, the modulus chain, the RNS representation of coefficients, the relation between depth, scale, and prime widths, and the residue format the Engine derives from the primes.
+`CkksConfig` fixes the mathematical CKKS parameter set of an execution context: the polynomial ring, the ordered Q prime list, the active Q basis and default scale of every depth, the special primes used for key switching, the error distribution, and the security-budget selection. The Q and P moduli are stored as prime values. This page defines the ring, the modulus chain, the RNS representation of coefficients, the relation between depth, scale, and prime widths, and the residue format the Engine derives from the primes.
 
 ## Ownership
 
@@ -197,12 +197,12 @@ Encoding and residue execution use two consecutive representations:
 
 ```text
 slots
-  -> signed int64 integer coefficients
+  -> integer coefficients stored as integer-valued float64
   -> residues modulo every active Q prime
   -> Engine-selected integral RNS Tensor
 ```
 
-`integer_coefficients_to_rns` reduces each signed `int64` coefficient modulo the active primes and writes the result in `engine.dtype`. Ciphertexts and live keys retain that dtype.
+`integer_coefficients_to_rns` reduces each integer coefficient modulo the active primes and writes the result in `engine.dtype`. Ciphertexts and live keys retain that dtype. Binary64 represents every integer below $2^{53}$ and, above it, integers $\mu 2^e$ with a 53-bit $\mu$, so encoding at a large scale keeps the 53 leading bits of each scaled coefficient. An encoded coefficient $x$ at depth $d$ satisfies $|x| < Q_d/2$, where $Q_d$ is the product of the Q primes of depth $d$; in this range its residues determine $x$. The bound depends on the modulus chain and not on the residue dtype, so a plaintext can be encoded at a scale such as $\Delta^2$ to match the scale of a product before rescale.
 
 When an Engine is constructed, it examines every configured Q and P prime and selects the narrowest supported residue Tensor and Montgomery radix: `torch.int32` with a 32-bit radix when every prime is below $2^{30}$, otherwise `torch.int64` with a 62-bit radix. Every built-in preset uses primes below $2^{30}$ and therefore runs with `torch.int32` residues. `rns_dtype=` requests a dtype and is checked against the lazy-reduction range of that format: $2^{30}$ for `torch.int32` and $2^{60}$ for `torch.int64`. The Engine uses one format for its lifetime. Device-local `RnsContext` resources own the dense RNS parameters, Montgomery radix, lazy-reduction bounds, and residue arithmetic in that format; `NttContext` composes that context and owns the NTT policy, transform tables, and transforms. None of these enter `CkksConfig`.
 
@@ -218,7 +218,6 @@ q_moduli
 q_bases
 scales
 p_moduli
-galois_generator
 sigma
 security_bits
 enforce_security_budget

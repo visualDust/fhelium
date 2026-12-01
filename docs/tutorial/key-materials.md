@@ -23,14 +23,15 @@ The product needs a relinearization key and the roll a rotation key for step 3. 
 ```python
 keys = client.create_keys(
     EvaluationKeyRequirements(
-        rotation_steps=frozenset({1, 2, 4}), requires_relinearization=True
+        rotations={step: frozenset({0}) for step in (1, 2, 4)},
+        relinearization=frozenset({0}),
     ),
     device=device,
 )
 keys.add(client.create_rotation_key(1, client.secret_key, source_depth=depth, device=device))
 ```
 
-`create_keys` generates the named keys at the depth-0 layout. The second rotation key for step 1 is generated for the Q basis of a later depth and stores fewer rows. A compiled function reports the requirements of a call with `compiled.required_keys(...)`.
+The requirements map each role to the depths at which it is used, here depth 0, and `create_keys` generates each key for a Q basis that contains the rows of all its use depths, here the depth-0 basis. The second rotation key for step 1 is generated for the Q basis of a later depth and stores fewer rows. A compiled function reports the requirements of a call, with the depths of its key switches, through `compiled.required_keys(...)`.
 
 ## 3. Evaluate without the secret key
 

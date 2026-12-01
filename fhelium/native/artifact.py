@@ -64,6 +64,23 @@ def load_container(
     return dict(tensors), dict(metadata)
 
 
+def encode_container(
+    tensors: Mapping[str, torch.Tensor], metadata: Mapping[str, str]
+) -> bytes:
+    """Return the bytes of the container file that :func:`save_container` writes for ``tensors`` and ``metadata``."""
+    encoded = _io().encode_container(dict(tensors), dict(metadata))
+    return encoded.numpy().tobytes()
+
+
+def decode_container(
+    data: bytes | bytearray | memoryview, device: torch.device | str = "cpu"
+) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+    """Return the tensors on ``device`` and the metadata of a container held in ``data``."""
+    buffer = torch.frombuffer(bytearray(data), dtype=torch.uint8)
+    tensors, metadata = _io().decode_container(buffer, torch.device(device))
+    return dict(tensors), dict(metadata)
+
+
 def read_container_header(
     path: str | os.PathLike[str],
 ) -> tuple[dict[str, str], dict[str, Any]]:
@@ -127,10 +144,17 @@ class ArtifactWriter:
     """Collect artifact entries with their kernels and constants.
 
     ``targets`` names further kernel architectures, such as ``"sm_90"``, whose cubins are compiled offline; every kernel also stores the cubin of the device it was compiled for and its PTX.
+
+    A called function that another module provides (a :class:`~fhelium.compile.mlir._nested.ExternalCallee`, the Runner of a separately compiled specialization) is written once as its own entry when ``externals`` is given: ``externals(callee)`` returns the input positions and material symbols of the constants that its Runner supplies on every run (``fixed_inputs``), and callers pass the other inputs. Without ``externals`` the calling entry names it ``extern:<declared name>``, and the loader binds that name to a Runner (``Artifact.bind_callee``).
     """
 
-    def __init__(self, targets: Iterable[str] = ()) -> None:
+    def __init__(
+        self,
+        targets: Iterable[str] = (),
+        externals: Callable[[Any], Iterable[tuple[int, str]]] | None = None,
+    ) -> None:
         self.targets = tuple(targets)
+        self.externals = externals
         self._entries: dict[str, dict[str, Any]] = {}
         self._kernels: list[dict[str, Any]] = []
         self._kernel_ids: dict[tuple[object, object], int] = {}
@@ -207,9 +231,13 @@ class ArtifactWriter:
                     self._kernel(schedule.objects[index], tuple(signature))
                 )
             elif event[0] == "call":
-                function = cast(
-                    CalledSchedule, schedule.objects[event[1]]
-                ).function
+                called = cast(CalledSchedule, schedule.objects[event[1]])
+                function = called.function
+                if hasattr(function, "fixed_tensors"):
+                    callees.append(
+                        self._external(called.name, function, binding)
+                    )
+                    continue
                 callee_name = self._callees.get(id(function))
                 if callee_name is None:
                     callee_name = f"{name}/call{len(callees)}"
@@ -289,6 +317,28 @@ class ArtifactWriter:
             ],
             "streams": streams,
         }
+
+    def _external(self, name: str, callee: Any, binding: Binding) -> str:
+        """The entry name of the separately compiled function ``callee`` that the declaration ``name`` calls, writing its entry once."""
+        if self.externals is None:
+            return f"extern:{name}"
+        callee_name = self._callees.get(id(callee))
+        if callee_name is not None:
+            return callee_name
+        callee_name = self._callees[id(callee)] = (
+            f"function{sum(1 for k in self._callees if type(k) is int)}"
+        )
+        self._keep.append(callee)
+        function = callee.function
+        loaded = getattr(function, "loaded", None)
+        if loaded is not None:
+            self.copy(callee_name, loaded.path, function.name, lambda s: s)
+        else:
+            self._entry(callee_name, function, binding)
+        self._entries[callee_name]["fixed_inputs"] = [
+            [position, symbol] for position, symbol in self.externals(callee)
+        ]
+        return callee_name
 
     def copy(
         self,

@@ -53,13 +53,53 @@ def stochastic_round_(
     fractional magnitude, quantized to $2^{-32}$, using stream word
     $i \cdot$ ``word_stride``. A compact array holding every
     ``word_stride``-th coefficient of a full array therefore uses the words of
-    the corresponding full-array coefficients. Returns int64 values.
+    the corresponding full-array coefficients. Values of magnitude at least
+    $2^{52}$ are integers in binary64 and are returned unchanged. Returns
+    integer-valued float64 values.
     """
     rounded = random_ops.stochastic_round(
         seed, values.to(torch.float64), word_stride
     )
     advance_(seed)
     return rounded
+
+
+def draw_seed(seed: torch.Tensor) -> torch.Tensor:
+    r"""Return a fresh uniform seed $(w_0,\ldots,w_3,\mathrm{id})$ and advance the stream of ``seed``.
+
+    The five int64 words are the first ten 32-bit words of the stream block at the current nonce, paired little-endian, as key generation draws the seed of a key-switching key.
+    """
+    words = (
+        random_ops.chacha20_keystream(seed, 0, 1)[0, :10]
+        .to(torch.int64)
+        .bitwise_and(0xFFFFFFFF)
+    )
+    advance_(seed)
+    return words[0::2].bitwise_or(words[1::2].bitwise_left_shift(32))
+
+
+def seed_rows(seed: torch.Tensor, count: int) -> torch.Tensor:
+    r"""Return the seed rows ``[count, 6]`` $(w_0,\ldots,w_3,\mathrm{id},d)$ of a uniform seed ``[5]`` for $d=0,\ldots,\mathtt{count}-1$."""
+    if seed.dtype != torch.int64 or tuple(seed.shape) != (5,):
+        raise ValueError("A uniform seed is an int64 Tensor of shape [5]")
+    index = torch.arange(count, dtype=torch.int64, device=seed.device)
+    return torch.cat((seed.expand(count, 5), index[:, None]), dim=1)
+
+
+def expand_seed_rows(
+    rows: torch.Tensor,
+    moduli: Sequence[int],
+    ring_dimension: int,
+    dtype: torch.dtype,
+    rounds: int = 12,
+) -> torch.Tensor:
+    """Return the uniform residues ``[row, limb, N]`` that seed ``rows`` generate modulo ``moduli``, as :class:`~fhelium.values.SeedSpec` specifies."""
+    return random_ops.expand_seeded_key(
+        rows,
+        torch.tensor(list(moduli), dtype=dtype, device=rows.device),
+        ring_dimension,
+        rounds,
+    )
 
 
 class RandomStream:
@@ -172,4 +212,11 @@ class RandomStream:
         return stochastic_round_(values, self.seed, word_stride=word_stride)
 
 
-__all__ = ["RandomStream", "advance_", "stochastic_round_"]
+__all__ = [
+    "RandomStream",
+    "advance_",
+    "draw_seed",
+    "expand_seed_rows",
+    "seed_rows",
+    "stochastic_round_",
+]

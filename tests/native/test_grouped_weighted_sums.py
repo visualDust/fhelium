@@ -54,6 +54,8 @@ def test_grouped_products_match_independent_groups(device, dtype):
                     rns_ops.montgomery_weighted_sum(
                         ciphertexts,
                         plaintexts[group * terms : (group + 1) * terms],
+                        [],
+                        [],
                         parameters,
                     )
                     for group in range(groups)
@@ -61,10 +63,190 @@ def test_grouped_products_match_independent_groups(device, dtype):
                 dim=1,
             )
             actual = rns_ops.montgomery_weighted_sums(
-                ciphertexts, plaintexts, groups, parameters
+                ciphertexts, plaintexts, [], [], groups, parameters
             )
             assert actual.shape == (2, groups, *batch_shape, rows, coefficients)
             assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    ("scale_bits", "p_bits"), [(25, 28), (25, 60), (50, 60)]
+)
+def test_compressed_weighted_sums_match_cpu_and_expanded_rows(
+    scale_bits, p_bits
+):
+    """CUDA and CPU agree bitwise and equal the sums of expanded plaintext rows."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    config = CkksConfig.catalog_suffix_chain(
+        logN=10,
+        scale_bits=scale_bits,
+        depth=1,
+        p_count=1,
+        p_bits=p_bits,
+        catalog_logN=14,
+        enforce_security_budget=False,
+    )
+    context = RnsContext(config, device="cpu")
+    terms, groups, rows, ring, unique = 70, 5, 2, 1024, 64
+    generator = torch.Generator().manual_seed(0)
+    parameters = context.rns_parameters_for_prime_ids((0, 1))
+    dtype = parameters.dtype
+    moduli = torch.tensor(config.q_moduli[:2], dtype=torch.int64).reshape(
+        rows, 1
+    )
+
+    def residues(*shape, bound):
+        return (torch.randint(0, 2**62, shape, generator=generator) % bound).to(
+            dtype
+        )
+
+    ciphertexts = [
+        residues(2, 3, rows, ring, bound=2 * moduli) for _ in range(terms)
+    ]
+    layouts = ["dense", "cyclic", "contiguous", "strided_sparse"]
+    layouts = [
+        layouts[(g + t) % 4] for g in range(groups) for t in range(terms)
+    ]
+    plaintexts, implicit, expanded = [], [], []
+    for layout in layouts:
+        extent = ring if layout == "dense" else unique
+        rows_ = residues(3, rows, extent, bound=moduli)
+        plaintexts.append(rows_)
+        if layout == "dense":
+            expanded.append(rows_)
+        elif layout == "cyclic":
+            expanded.append(rows_.repeat(1, 1, ring // unique))
+        elif layout == "contiguous":
+            expanded.append(rows_.repeat_interleave(ring // unique, dim=-1))
+        else:
+            fill = residues(3, rows, bound=moduli.reshape(rows))
+            implicit.append(fill)
+            sparse = fill.unsqueeze(-1).repeat(1, 1, ring).clone()
+            sparse[..., :: ring // unique] = rows_
+            expanded.append(sparse)
+    cpu = rns_ops.montgomery_weighted_sums(
+        ciphertexts, plaintexts, layouts, implicit, groups, parameters
+    )
+    reference = rns_ops.montgomery_weighted_sums(
+        ciphertexts, expanded, [], [], groups, parameters
+    )
+    assert torch.equal(cpu, reference)
+    cuda = rns_ops.montgomery_weighted_sums(
+        [c.cuda() for c in ciphertexts],
+        [p.cuda() for p in plaintexts],
+        layouts,
+        [i.cuda() for i in implicit],
+        groups,
+        parameters.cuda(),
+    )
+    assert torch.equal(cuda.cpu(), cpu)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+@pytest.mark.parametrize("layout", ["dense", "cyclic", "strided_sparse"])
+def test_stacked_and_table_plaintexts_equal_plaintext_lists(device, layout):
+    """One stacked plaintext and an item-address table give the bitwise sums of the plaintext list."""
+    if device.startswith("cuda") and not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    config = CkksConfig.catalog_suffix_chain(
+        logN=10,
+        scale_bits=40,
+        depth=1,
+        p_count=1,
+        p_bits=60,
+        catalog_logN=14,
+        enforce_security_budget=False,
+    )
+    parameters = RnsContext(config, device=device).rns_parameters_for_prime_ids(
+        (0, 1)
+    )
+    terms, groups, rows, ring = 5, 3, 2, 1024
+    extent = ring if layout == "dense" else 64
+    moduli = torch.tensor(config.q_moduli[:2], device=device).reshape(rows, 1)
+    generator = torch.Generator(device=device).manual_seed(0)
+
+    def residues(*shape):
+        values = torch.randint(
+            0, 2**62, shape, generator=generator, device=device
+        )
+        return values % (moduli if shape[-1] != rows else moduli.reshape(rows))
+
+    ciphertexts = [residues(2, 3, rows, ring) for _ in range(terms)]
+    stacked = residues(groups, terms, 3, rows, extent)
+    implicit = (
+        residues(groups, terms, 3, rows) if layout == "strided_sparse" else None
+    )
+    items = list(stacked.flatten(0, 1).unbind(0))
+    fills = [] if implicit is None else list(implicit.flatten(0, 1).unbind(0))
+    expected = rns_ops.montgomery_weighted_sums(
+        ciphertexts, items, [layout] * len(items), fills, groups, parameters
+    )
+    assert torch.equal(
+        rns_ops.montgomery_weighted_sums_stacked(
+            ciphertexts, stacked, layout, implicit, parameters
+        ),
+        expected,
+    )
+    # Members are whole plaintexts and batch items of a stacked value.
+    members = [items[0], *[stacked.flatten(0, 1)] * (len(items) - 1)]
+    indices = [-1, *range(1, len(items))]
+    implicit_members = (
+        []
+        if implicit is None
+        else [fills[0], *[implicit.flatten(0, 1)] * (len(items) - 1)]
+    )
+    table = rns_ops.weighted_sum_plaintext_table(
+        members,
+        indices,
+        layout,
+        implicit_members,
+        groups,
+    ).to(device)
+    assert torch.equal(
+        rns_ops.montgomery_weighted_sums_table(
+            ciphertexts, table, layout, extent, 3, groups, parameters
+        ),
+        expected,
+    )
+    if not device.startswith("cuda") or torch.version.hip is not None:
+        return
+    from fhelium.backend.implementation import OperationInvocation
+    from fhelium.backend.lowering import LoweredCall
+    from fhelium.backend.triton._weighted_sum import (
+        TritonWeightedSumImplementation,
+    )
+
+    sparse = implicit is not None
+    forms = {
+        None: [t for k, p in enumerate(items) for t in (p, *fills[k : k + 1])],
+        "stacked": [stacked, *([implicit] if sparse else [])],
+        "table": [table],
+    }
+    for form, plaintexts in forms.items():
+        # A term chunk smaller than the term count adds partial sums.
+        for chunk in (terms, 2):
+            attributes: dict[str, Any] = {
+                "term_count": terms,
+                "group_count": groups,
+                "plaintext_layouts": (layout,) * len(items),
+                "term_chunk_size": chunk,
+            }
+            if form is not None:
+                attributes |= {
+                    "plaintext_form": form,
+                    "plaintext_extent": extent,
+                    "plaintext_batch": 3,
+                }
+            operands = (*ciphertexts, *plaintexts, parameters)
+            invocation = OperationInvocation._from_eager(
+                "fhelium_rns.montgomery_weighted_sums",
+                len(operands),
+                1,
+                attributes,
+            )
+            call = LoweredCall(TritonWeightedSumImplementation(), invocation)
+            assert torch.equal(call(operands)[0], expected), (form, chunk)
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda:0"])
@@ -156,11 +338,10 @@ def test_represented_weighted_sums_preserve_mixed_layouts_and_strides(
         for row in rows
     ]
     expected = Ciphertext.stack_batch(expected_rows)
-    selected = engine.plaintext_product_implementation(
-        device, compressed=True, implementation="auto"
-    )
-    implementations = ["native-montgomery-weighted-sum", selected]
-    for implementation in dict.fromkeys(implementations):
+    implementations = ["native-montgomery-weighted-sum"]
+    if device.startswith("cuda") and torch.version.hip is None:
+        implementations.append("triton-montgomery-weighted-sum")
+    for implementation in implementations:
         actual = engine.sum_plaintext_product_groups(
             ciphertexts, rows, implementation=implementation, term_chunk_size=3
         )
@@ -213,16 +394,17 @@ def test_represented_weighted_sums_preserve_mixed_layouts_and_strides(
             else "dense"
             for p in plaintexts
         )
-        implicit_rows = [
-            p.implicit_data
-            for p in plaintexts
-            if isinstance(p, CompressedPlaintext)
-            and p.compression_layout == "strided_sparse"
-        ]
         operands = tuple(
             [c.data for c in ciphertexts]
-            + [p.data for p in plaintexts]
-            + implicit_rows
+            + [
+                tensor
+                for p, layout in zip(plaintexts, layouts, strict=True)
+                for tensor in (
+                    (p.data, p.implicit_data)
+                    if layout == "strided_sparse"
+                    else (p.data,)
+                )
+            ]
             + [rebound]
         )
         invocation = OperationInvocation._from_eager(
@@ -243,3 +425,69 @@ def test_represented_weighted_sums_preserve_mixed_layouts_and_strides(
         )
         rebound_result = LoweredCall(consumer, invocation)(operands)[0]
         assert torch.equal(rebound_result, expected.data)
+
+    if device.startswith("cuda"):
+        # Compile links the same native kernel with every layout as operands.
+        from fhelium import compile as fc
+
+        def grouped(c0, c1, c2, c3, *plaintexts):
+            return engine.sum_plaintext_product_groups(
+                [c0, c1, c2, c3], [plaintexts[:4], plaintexts[4:]]
+            )
+
+        compiled = fc.compile(grouped, cache=False)
+        actual = compiled(*ciphertexts, *(p for row in rows for p in row))
+        assert torch.equal(actual.data, expected.data)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_compiled_weighted_sums_read_distinct_term_strides(device):
+    from fhelium import compile as fc
+    from fhelium.eager import Engine
+
+    if device.startswith("cuda") and not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    engine = Engine(
+        CkksConfig.catalog_suffix_chain(
+            logN=14, scale_bits=40, depth=3, p_count=1
+        ),
+        rng_seed=23,
+    )
+    message = torch.linspace(
+        -0.1, 0.1, engine.num_slots, dtype=torch.float64, device=device
+    )
+    source = engine.encrypt_message(message, scale=2.0**40, device=device)
+    sources = (source, engine.mod_switch_to_depth(source, 1))
+    groups = tuple(
+        tuple(
+            engine.prepare_compressed_plaintext(
+                torch.full((4,), weight, dtype=torch.float64, device=device),
+                depth=2,
+                scale=2.0**20,
+                device=device,
+            )
+            for weight in row
+        )
+        for row in ((0.5, 0.25), (-0.5, 0.75))
+    )
+
+    def mix(left, right, plaintexts):
+        terms = tuple(
+            engine.mod_switch_to_depth(
+                engine.coefficient_domain_to_ntt_domain(source), 2
+            )
+            for source in (left, right)
+        )
+        return engine.sum_plaintext_product_groups(terms, plaintexts)
+
+    eager = mix(*sources, groups)
+    compiled = fc.compile(mix, graph=device.startswith("cuda"), cache=False)
+    for _ in range(4):
+        actual = compiled(*sources, groups)
+    assert torch.equal(actual.data, eager.data)
+    torch.testing.assert_close(
+        engine.decrypt_message(actual, is_real=True),
+        torch.stack((0.75 * message, 0.25 * message)),
+        atol=1e-6,
+        rtol=0,
+    )

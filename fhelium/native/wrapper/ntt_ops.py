@@ -110,13 +110,15 @@ def forward_ntt_montgomery_compact_keyswitch_accumulate_(
     accumulator1_qp: torch.Tensor,
     key_row_start: int,
     key_p_row_start: int = -1,
+    skip_row_start: int = 0,
+    skip_row_count: int = 0,
 ) -> None:
     """
     Typed wrapper for ``fhelium_ntt_ops::forward_ntt_montgomery_compact_keyswitch_accumulate_``.
 
     Torch schema::
 
-        fhelium_ntt_ops::forward_ntt_montgomery_compact_keyswitch_accumulate_(Tensor(a!) coefficient_digit_qp, Tensor forward_twiddles, Tensor rns_params, Tensor key_digit_qp, Tensor(b!) accumulator0_qp, Tensor(c!) accumulator1_qp, int key_row_start, int key_p_row_start=-1) -> ()
+        fhelium_ntt_ops::forward_ntt_montgomery_compact_keyswitch_accumulate_(Tensor(a!) coefficient_digit_qp, Tensor forward_twiddles, Tensor rns_params, Tensor key_digit_qp, Tensor(b!) accumulator0_qp, Tensor(c!) accumulator1_qp, int key_row_start, int key_p_row_start=-1, int skip_row_start=0, int skip_row_count=0) -> ()
 
     Args:
         coefficient_digit_qp: torch.Tensor (modified in-place).
@@ -127,6 +129,8 @@ def forward_ntt_montgomery_compact_keyswitch_accumulate_(
         accumulator1_qp: torch.Tensor (modified in-place).
         key_row_start: int.
         key_p_row_start: int.
+        skip_row_start: int.
+        skip_row_count: int.
 
     Returns: None.
     """
@@ -140,6 +144,8 @@ def forward_ntt_montgomery_compact_keyswitch_accumulate_(
         accumulator1_qp,
         key_row_start,
         key_p_row_start,
+        skip_row_start,
+        skip_row_count,
     )
 
 

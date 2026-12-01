@@ -21,7 +21,7 @@ If you use FHElium as software, please cite the repository, see also [`CITATION.
   author       = {Gong, Zhaoting and Liang, Jiaming and Ran, Ran and Wen, Wujie},
   year         = {2026},
   month        = jul,
-  note         = {Version 0.60.0},
+  note         = {Version 0.60.1},
   url          = {https://github.com/VisualDust/fhelium}
 }
 ```

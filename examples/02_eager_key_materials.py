@@ -53,12 +53,14 @@ def main() -> None:
         key_rows(client),
     )
 
-    # Provisioning: generate a fixed set ahead of time, including a second,
-    # smaller layout of the first rotation for ciphertexts at a later depth.
+    # Provisioning: generate a fixed set ahead of time for uses at depth 0,
+    # including a second, smaller layout of the first rotation for
+    # ciphertexts at a later depth.
     depth = client.max_depth // 2
     keys = client.create_keys(
         EvaluationKeyRequirements(
-            rotation_steps=frozenset(steps), requires_relinearization=True
+            rotations={step: frozenset({0}) for step in steps},
+            relinearization=frozenset({0}),
         ),
         device=device,
     )

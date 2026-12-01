@@ -49,6 +49,7 @@ The materials of each entry are recorded by binding:
 | `built` | NTT, RNS, and key-switching tables: the artifact stores the registered builder calls that produce them, and the loader runs those calls once on fresh Backend resources of its device |
 | `embedded` | Prepared plaintexts of weights that the function reads from its closure or bound objects, and other Tensors and plaintexts the function reads |
 | `prepare` | Prepared plaintexts computed from call arguments by the per-call preparation entry |
+| `table` | Address tables of the plaintexts of grouped weighted sums, which the loader writes from the bound plaintexts |
 
 When the preparation function reads a material located in the call arguments, such as the `weight` argument above, export writes it as the per-call preparation entry `call<i>.prepare`. Its inputs are the caller's Tensors and the embedded materials it reads, and its outputs are the `prepare` materials that `call<i>` reads. A preparation function that reads only materials of the function runs during export, and its results are embedded.
 

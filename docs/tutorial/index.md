@@ -70,12 +70,6 @@ Start with [installation](installation.md) and [security](../developer/security.
 | [22](https://github.com/VisualDust/fhelium/blob/main/examples/22_distributed_rns_shards.py) | [RNS-sharded execution](spmd-limb-parallel-pipeline.md) | Partition one ciphertext by prime rows and reconstruct its full basis |
 | [23](https://github.com/VisualDust/fhelium/blob/main/examples/23_distributed_collective_ir.py) | [Compiled ciphertext all-reduce](rank-local-collective-ir.md) | Compile rank-local rotations and a ciphertext all-reduce into one schedule |
 
-### Experimental
-
-| Example | Tutorial | Demonstrates |
-| --- | --- | --- |
-| [24](https://github.com/VisualDust/fhelium/blob/main/examples/24_experimental_multiparty.py) | [Experimental multiparty CKKS](multiparty-ckks.md) | Compose multiparty arithmetic with application-owned protocol state |
-
 ### C++
 
 | Example | Demonstrates |

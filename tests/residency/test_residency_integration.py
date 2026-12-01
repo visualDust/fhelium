@@ -225,7 +225,7 @@ def test_stored_value_source_reconstructs_exact_value_and_obeys_lifetimes(
         message=None,
         depth=2,
         scale=2.0**30,
-        data=torch.arange(16, dtype=torch.int64),
+        data=torch.arange(16, dtype=torch.float64),
         representation="integer_coefficients",
         polynomial_domain="coefficient",
     )

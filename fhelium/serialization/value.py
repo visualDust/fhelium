@@ -30,7 +30,7 @@ from fhelium.values.state import (
     ResidueRepresentation,
 )
 
-VALUE_SCHEMA_VERSION = 5
+VALUE_SCHEMA_VERSION = 6
 COMPRESSED_PLAINTEXT_FORMAT_VERSION = 1
 
 _KEY_TYPES: dict[str, type] = {
@@ -58,17 +58,32 @@ class ValueEnvelope:
     value_type: str
     metadata: dict[str, Any]
     tensors: dict[str, torch.Tensor]
+    parameter_digest: str | None = None
+    """:meth:`CkksConfig.parameter_digest <fhelium.config.CkksConfig.parameter_digest>` of the parameters the value belongs to, when recorded."""
 
     @classmethod
     def from_value(
-        cls, value: TensorResident, *, compact_keys: bool = True
+        cls,
+        value: TensorResident,
+        *,
+        compact: bool = True,
+        parameter_digest: str | None = None,
     ) -> Self:
         """Collect one live value's metadata and Tensor payloads.
 
-        With ``compact_keys``, a key with a seed contributes $k_0$ and its seed rows, the form in which files store it; otherwise its payload is the key's ``data`` in its current storage form, compact or expanded.
+        With ``compact``, a value whose uniform component is generated from a seed contributes its first component and its seed rows, the form in which files store it: a key-switching or public key with a seed, and a secret-key ciphertext whose $c_1$ is still the expansion of its seed. Otherwise the payload is the value's ``data`` in its current storage form.
         """
 
-        return cast(Self, _envelope_from_value(value, cls, compact_keys))
+        envelope = _envelope_from_value(value, cls, compact)
+        if parameter_digest is None:
+            return cast(Self, envelope)
+        return cls(
+            schema_version=envelope.schema_version,
+            value_type=envelope.value_type,
+            metadata=envelope.metadata,
+            tensors=envelope.tensors,
+            parameter_digest=parameter_digest,
+        )
 
     def to_value(self) -> TensorResident:
         """Reconstruct the concrete FHElium value type."""
@@ -86,7 +101,7 @@ class ValueEnvelope:
 def _envelope_from_value(
     value: TensorResident,
     envelope_type: type[ValueEnvelope],
-    compact_keys: bool = True,
+    compact: bool = True,
 ) -> ValueEnvelope:
     """Build the path-independent representation of one live value."""
 
@@ -140,6 +155,7 @@ def _envelope_from_value(
         )
 
     if isinstance(value, Ciphertext):
+        uniform_seed = value.uniform_seed if compact else None
         return envelope_type(
             schema_version=VALUE_SCHEMA_VERSION,
             value_type="Ciphertext",
@@ -150,8 +166,17 @@ def _envelope_from_value(
                 "polynomial_domain": value.polynomial_domain,
                 "modulus_basis": value.modulus_basis,
                 "residue_representation": value.residue_representation,
+                **(
+                    {}
+                    if uniform_seed is None
+                    else {"seed": _seed_metadata(uniform_seed[1])}
+                ),
             },
-            tensors={"data": value.data},
+            tensors=(
+                {"data": value.data}
+                if uniform_seed is None
+                else {"data": value.data[:1], "seed": uniform_seed[0]}
+            ),
         )
 
     key_type = type(value)
@@ -193,13 +218,24 @@ def _envelope_from_value(
                     and value.seed_spec is not None
                     else {}
                 ),
+                **(
+                    {"seed": _seed_metadata(value.seed_spec)}
+                    if isinstance(value, PublicKey)
+                    and value.seed_spec is not None
+                    and compact
+                    else {}
+                ),
             },
             tensors=(
                 {
-                    "data": value.data[:, :1] if compact_keys else value.data,
+                    "data": value.data[:, :1] if compact else value.data,
                     "seed": value.seed,
                 }
                 if isinstance(value, KeySwitchKey) and value.seed is not None
+                else {"data": value.data[:1], "seed": value.seed}
+                if isinstance(value, PublicKey)
+                and value.seed is not None
+                and compact
                 else {"data": key_value.data}
             ),
         )
@@ -308,6 +344,7 @@ def _value_from_envelope(envelope: ValueEnvelope) -> TensorResident:
         )
 
     if value_type == "Ciphertext":
+        seeded = "seed" in metadata
         _require_metadata_fields(
             metadata,
             value_type,
@@ -318,11 +355,26 @@ def _value_from_envelope(envelope: ValueEnvelope) -> TensorResident:
                 "polynomial_domain",
                 "modulus_basis",
                 "residue_representation",
+                *(("seed",) if seeded else ()),
             },
         )
-        _require_tensor_names(tensors, value_type, {"data"})
-        return Ciphertext(
-            data=_required_tensor(tensors, "data", value_type),
+        _require_tensor_names(
+            tensors, value_type, {"data", "seed"} if seeded else {"data"}
+        )
+        data = _required_tensor(tensors, "data", value_type)
+        seed_rows = tensors.get("seed")
+        spec = _seed_spec(metadata, value_type) if seeded else None
+        if seed_rows is not None and spec is not None:
+            data = torch.cat(
+                (
+                    data,
+                    expand_uniform(seed_rows, spec, data.shape[1:], data.dtype)[
+                        None
+                    ],
+                )
+            )
+        ciphertext = Ciphertext(
+            data=data,
             depth=_metadata_integer(metadata, "depth", value_type),
             scale=_metadata_scale(metadata, value_type),
             prime_ids=_metadata_prime_ids(metadata, value_type),
@@ -338,6 +390,9 @@ def _value_from_envelope(envelope: ValueEnvelope) -> TensorResident:
                 metadata, value_type
             ),
         )
+        if seed_rows is not None and spec is not None:
+            ciphertext._record_uniform_seed(seed_rows, spec)
+        return ciphertext
 
     if value_type == "CompressedPlaintext":
         _require_metadata_fields(
@@ -418,14 +473,16 @@ def _value_from_envelope(envelope: ValueEnvelope) -> TensorResident:
         required_key_metadata.add("rotation_step")
     if key_type is EncapsulationKey:
         required_key_metadata.add("direction")
-    if issubclass(key_type, KeySwitchKey) and "seed" in metadata:
+    seeded = (
+        issubclass(key_type, (KeySwitchKey, PublicKey)) and "seed" in metadata
+    )
+    if seeded:
         required_key_metadata.add("seed")
     _require_metadata_fields(
         metadata,
         value_type,
         required_key_metadata,
     )
-    seeded = issubclass(key_type, KeySwitchKey) and "seed" in metadata
     _require_tensor_names(
         tensors, value_type, {"data", "seed"} if seeded else {"data"}
     )
@@ -455,7 +512,36 @@ def _value_from_envelope(envelope: ValueEnvelope) -> TensorResident:
     if seeded:
         key_arguments["seed"] = _required_tensor(tensors, "seed", value_type)
         key_arguments["seed_spec"] = _seed_spec(metadata, value_type)
+        if key_type is PublicKey:
+            data = key_arguments["data"]
+            key_arguments["data"] = torch.cat(
+                (
+                    data,
+                    expand_uniform(
+                        key_arguments["seed"],
+                        key_arguments["seed_spec"],
+                        data.shape[1:],
+                        data.dtype,
+                    )[None],
+                )
+            )
     return key_type(**key_arguments)
+
+
+def expand_uniform(
+    seed_rows: torch.Tensor,
+    spec: SeedSpec,
+    shape: torch.Size,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Return the seed expansion of ``seed_rows`` with the moduli of ``spec`` as a ``[*batch, limb, N]`` uniform component of shape ``shape`` and residue dtype ``dtype``."""
+    from fhelium.native.wrapper import random_ops
+
+    moduli = torch.tensor(spec.moduli, dtype=dtype, device=seed_rows.device)
+    uniform = random_ops.expand_seeded_key(
+        seed_rows, moduli, shape[-1], spec.rounds
+    )
+    return uniform.reshape(shape)
 
 
 def _seed_metadata(spec: SeedSpec) -> dict[str, Any]:
@@ -595,6 +681,7 @@ def validate_value_description(
         return
 
     if value_type == "Ciphertext":
+        seeded = "seed" in typed_metadata
         fields = {
             "depth",
             "scale",
@@ -602,6 +689,7 @@ def validate_value_description(
             "polynomial_domain",
             "modulus_basis",
             "residue_representation",
+            *(("seed",) if seeded else ()),
         }
         _require_metadata_fields(typed_metadata, value_type, fields)
         if _metadata_integer(typed_metadata, "depth", value_type) < 0:
@@ -615,7 +703,15 @@ def validate_value_description(
             raise ValueError(
                 "Coefficient-domain Ciphertext requires standard residues"
             )
-        _require_tensor_names_by_name(tensor_names, value_type, {"data"})
+        if seeded:
+            if typed_metadata["polynomial_domain"] != "ntt":
+                raise ValueError(
+                    "A Ciphertext with a seed stores an NTT-domain $c_1$"
+                )
+            _seed_spec(typed_metadata, value_type)
+        _require_tensor_names_by_name(
+            tensor_names, value_type, {"data", "seed"} if seeded else {"data"}
+        )
         return
 
     if value_type == "CompressedPlaintext":
@@ -693,7 +789,11 @@ def validate_value_description(
         fields.add("rotation_step")
     if key_type is EncapsulationKey:
         fields.add("direction")
-    if issubclass(key_type, KeySwitchKey) and "seed" in typed_metadata:
+    seeded = (
+        issubclass(key_type, (KeySwitchKey, PublicKey))
+        and "seed" in typed_metadata
+    )
+    if seeded:
         fields.add("seed")
     _require_metadata_fields(typed_metadata, value_type, fields)
     if key_type is RotationKey:
@@ -703,7 +803,6 @@ def validate_value_description(
         value_type,
         require_increasing=not issubclass(key_type, KeySwitchKey),
     )
-    seeded = issubclass(key_type, KeySwitchKey) and "seed" in typed_metadata
     if seeded:
         _seed_spec(typed_metadata, value_type)
     _require_tensor_names_by_name(

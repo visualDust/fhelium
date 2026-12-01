@@ -80,7 +80,7 @@ keys = EvaluationKeySet(
 prepared = linear.prepare(engine, individual_sources[0], transform, keys=keys)
 ```
 
-`linear.apply(engine, value, prepared=prepared)` contains no batch-specific branch. Rotations, plaintext products, accumulation, and the final rescale broadcast over the leading batch dimensions, so one public matrix is applied to every encrypted vector, and `batch=1` uses the same evaluator.
+`linear.apply(engine, value, prepared=prepared)` contains no batch-specific branch. Rotations, plaintext products, accumulation, and the final rescale broadcast over the leading batch dimensions, so one public matrix is applied to every encrypted vector, and `batch=1` uses the same evaluator. Batched plaintexts follow the same rule: plaintext and ciphertext batch shapes broadcast as in `torch.broadcast_shapes`, so a plaintext batch `[16, 1]` applies one plaintext to each row of a `[16, 8]` ciphertext batch without copying it.
 
 ## Local batch and limb views
 

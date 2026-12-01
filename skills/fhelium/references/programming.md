@@ -80,7 +80,7 @@ y = polynomial.evaluate(engine, y, f, polynomial.plan(f), keys=fh.EvaluationKeyS
 ```python
 config = fh.CkksConfig.parse(fh.Preset.slots32768_scale40_depth29_boot13)
 engine = Engine(config, allow_automatic_key_generation=False)
-plan = bootstrap.plan(engine)                 # default profile "3/38"; intermediate_weight=... for encapsulated raise
+plan = bootstrap.plan(engine)                 # default profile "3/38", Encapsulated raise with intermediate_weight=48
 keys = bootstrap.create_evaluation_keys(engine, plan, sk)
 prepared = bootstrap.prepare(engine, plan, x, keys=keys)
 fresh = bootstrap.bootstrap(engine, x, prepared=prepared)   # or fc.compile(prepared)(x)

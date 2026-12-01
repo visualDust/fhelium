@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import time
 import weakref
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
@@ -43,6 +43,8 @@ from fhelium.values import Ciphertext, CompressedPlaintext, Plaintext
 
 from ._capture import CapturedFunction
 from ._ir import value_state
+from ._nested import NestedCall, sample as _nested_sample
+from ._provenance import kernel_provenance, source_entries
 
 backend_extension.register_passes()
 
@@ -210,6 +212,59 @@ def _payload(value: object) -> tuple[object, ...]:
     return (data, seed)
 
 
+def plaintext_group(op: Any) -> dict[str, object]:
+    """The description of the plaintext table that the ``fhelium_ckks.material`` ``op`` with ``members`` (``fhelium-group-plaintext-operands``) names.
+
+    ``members`` and ``items`` list the material and batch item (-1 for the whole material) of each row-major group and term item; ``layout`` and ``groups`` are the plaintext layout and group count of the weighted sum that reads it, which a table passed to a called function records as attributes of its own, and ``type`` is the material type.
+    """
+    attributes = _attributes(op)
+    result = op.results[0]
+    if "layout" not in attributes:
+        # Passed to a called function, the material records these itself.
+        reader = _attributes(next(iter(result.uses)).owner)
+        attributes["layout"] = cast(
+            tuple[str, ...], reader.get("plaintext_layouts", ("dense",))
+        )[0]
+        attributes["groups"] = reader.get("group_count", 1)
+    return {
+        "symbol": attributes["symbol"],
+        "members": list(cast(tuple[str, ...], attributes["members"])),
+        "items": list(cast(tuple[int, ...], attributes["items"])),
+        "layout": attributes["layout"],
+        "groups": int(cast(int, attributes["groups"])),
+        "type": str(result.type),
+    }
+
+
+def plaintext_table(
+    group: Mapping[str, object],
+    materials: Mapping[str, object],
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """The device table of item addresses of the plaintext ``group`` (:func:`plaintext_group`) for the bound ``materials``, written into ``out`` when given so that its address is kept.
+
+    The table holds addresses, so its member materials must stay allocated while it is read.
+    """
+    from fhelium.native.wrapper import rns_ops
+
+    members = cast(list[str], group["members"])
+    payloads = [_payload(materials[symbol]) for symbol in members]
+    layout = cast(str, group["layout"])
+    host = rns_ops.weighted_sum_plaintext_table(
+        [cast(torch.Tensor, p[0]) for p in payloads],
+        cast(list[int], group["items"]),
+        layout,
+        [cast(torch.Tensor, p[1]) for p in payloads]
+        if layout == "strided_sparse"
+        else [],
+        cast(int, group["groups"]),
+    )
+    if out is None:
+        return host.to(cast(torch.Tensor, payloads[0][0]).device)
+    out.copy_(host)
+    return out
+
+
 @dataclass
 class _Table:
     tensors: tuple[torch.Tensor, ...]
@@ -231,11 +286,11 @@ def _table(resources, description: Mapping[str, object]) -> _Table:
             (resources.rns_context.rns_parameters_for_prime_ids(ids),)
         )
     if kind == "integer_scalar":
-        ids = list(cast(Sequence[int], description["prime_ids"]))
+        ids = tuple(cast(Sequence[int], description["prime_ids"]))
         rows = resources.rns_context.integer_scalar_parameters(
-            int(cast(int, description["scalar"]))
+            int(cast(int, description["scalar"])), ids
         )
-        return _Table((rows[ids],))
+        return _Table((rows,))
     if kind == "ntt_operands":
         ids = tuple(cast(Sequence[int], description["prime_ids"]))
         context = resources.ntt_context
@@ -276,15 +331,13 @@ def _galois_table(resources, description: Mapping[str, object]) -> _Table:
 
     With ``domain: "ntt"`` the table is the evaluation gather ``(ntt_indices,)``; otherwise it is the coefficient gather ``(indices, signs)``.
     """
-    from fhelium.backend.ckks.rotation._galois import rotation_galois_element
+    from fhelium.utils.rotation import rotation_galois_element
 
     config = resources.rns_context.config
     element = (
         2 * config.N - 1
         if description.get("conjugate")
-        else rotation_galois_element(
-            config.N, cast(int, description["step"]), config.galois_generator
-        )
+        else rotation_galois_element(config.N, cast(int, description["step"]))
     )
     ntt, indices, signs = resources.galois_tables(element)
     return _Table(
@@ -294,13 +347,10 @@ def _galois_table(resources, description: Mapping[str, object]) -> _Table:
 
 def _galois_elements(resources, steps: Sequence[int]) -> list[int]:
     """Galois elements of rotation ``steps`` under the configuration's generator."""
-    from fhelium.backend.ckks.rotation._galois import rotation_galois_element
+    from fhelium.utils.rotation import rotation_galois_element
 
     config = resources.config
-    return [
-        rotation_galois_element(config.N, int(step), config.galois_generator)
-        for step in steps
-    ]
+    return [rotation_galois_element(config.N, int(step)) for step in steps]
 
 
 def _request_galois(
@@ -524,13 +574,16 @@ class LinkedFunction:
         slots: int,
         initial: dict[int, object],
         arguments: Sequence[int],
-        program: Sequence[tuple[Fragment, tuple[int, ...], tuple[int, ...]]],
+        program: Sequence[
+            tuple[Fragment | NestedCall, tuple[int, ...], tuple[int, ...]]
+        ],
         releases: Sequence[tuple[int, ...]],
         outputs: Sequence[tuple[int, Any]],
         structure: Any,
         fragments: Mapping[object, Fragment],
         statistics: LinkStatistics,
         sources: Mapping[int, tuple[str, object, int]],
+        entries: list[dict[str, Any]],
     ) -> None:
         self.config = config
         self.slots = slots
@@ -543,14 +596,20 @@ class LinkedFunction:
         self.fragments = fragments
         self.statistics = statistics
         self.sources = dict(sources)
+        self.entries = entries
         self.samples: tuple[torch.Tensor, ...] = ()
         # Layouts on the execution device of the materials on the meta device, by slot.
         self.declared: dict[int, torch.Tensor] = {}
         # The result layouts, as Tensors on the meta device.
         self.result_layouts: tuple[torch.Tensor, ...] = ()
-        self.constants: tuple[object, ...] = ()
+        self.constants: Sequence[object] = ()
         self.constant_sources: tuple[tuple[str, object, int], ...] = ()
         self._schedules: dict[object, Any] = {}
+
+    @cached_property
+    def kernel_provenance(self) -> dict[str, Any]:
+        """Source entries and direct kernel symbols, with every launch site."""
+        return kernel_provenance(self.entries, self.program)
 
     def run(self, payloads: Sequence[object]) -> list[torch.Tensor]:
         """Run the program on the argument payload Tensors and return the result Tensors."""
@@ -612,8 +671,21 @@ class LinkedFunction:
         for slot in initial:
             ids[slot] = len(ids)
         calls: list[int] = []
+        # Declared functions of the called specializations, which their own
+        # Runners execute.
+        callees: dict[str, int] = {}
+        declarations: list[str] = []
+        externals: dict[str, object] = {}
         for fragment, inputs, outputs in self.program:
-            calls.append(indices[id(fragment)])
+            if isinstance(fragment, NestedCall):
+                index = callees.get(fragment.symbol)
+                if index is None:
+                    index = callees[fragment.symbol] = len(callees)
+                    declarations.append(fragment.declaration())
+                    externals[fragment.symbol] = fragment.callee
+                calls.append(-(index + 1))
+            else:
+                calls.append(indices[id(fragment)])
             calls.append(len(inputs))
             calls.extend(ids[slot] for slot in inputs)
             calls.append(len(outputs))
@@ -628,7 +700,9 @@ class LinkedFunction:
             )
         ]
         with context, ir.Location.unknown(context):
-            module = ir.Module.parse("module {\n" + "\n".join(bodies) + "}")
+            module = ir.Module.parse(
+                "module {\n" + "\n".join((*bodies, *declarations)) + "}"
+            )
             instantiate(
                 module,
                 name,
@@ -636,6 +710,7 @@ class LinkedFunction:
                 [f"fragment_{index}" for index in range(len(bodies))],
                 np.asarray(calls, dtype=np.int64).tobytes(),
                 [ids[slot] for slot, _ in self.outputs],
+                callees=list(callees),
                 read_in_place=[False] * len(self.arguments)
                 + [True] * len(initial),
                 materials=[""] * len(self.arguments)
@@ -647,7 +722,9 @@ class LinkedFunction:
                     else list(constants)
                 ),
             )
-            functions = schedule_functions(module, table, names=[name])
+            functions = schedule_functions(
+                module, table, names=[name], externals=externals
+            )
         self.module = module
         self.constants = tuple(self.initial[s] for s in initial)
         self.constant_sources = tuple(self.sources[s] for s in initial)
@@ -714,7 +791,7 @@ def link(
     tensor_slots: dict[int, int] = {}
     # The device's rounding state, which encoding and real-scalar arithmetic advance, has its own recipe.
     rounding = resources.rng.seed
-    # Per constant slot, how a new process obtains its Tensor: ("table", description, index), ("material", symbol, index), or (kind, request, index) for the tables of a whole operation (:func:`operation_tables`).
+    # Per constant slot, how a new process obtains its Tensor: ("table", description, index), ("material", symbol, index), ("plaintexts", group, 0) for a plaintext table (:func:`plaintext_group`), or (kind, request, index) for the tables of a whole operation (:func:`operation_tables`).
     sources: dict[int, tuple[str, object, int]] = {}
     for root in roots:
         if root.name == "fhelium_rns.table":
@@ -735,6 +812,14 @@ def link(
                 else token
             )
             origin: tuple[str, object] = ("table", dict(description))
+        elif "members" in root.attributes:
+            group = plaintext_group(root)
+            tensors = (plaintext_table(group, materials),)
+            root_tokens[len(slot_of)] = root_facts[len(slot_of)] = (
+                "plaintexts",
+                group["layout"],
+            )
+            origin = ("plaintexts", group)
         else:
             symbol = ir.StringAttr(root.attributes["symbol"]).value
             tensors = _payload(materials[symbol])
@@ -823,13 +908,31 @@ def link(
     shared_fragments = _SHARED_FRAGMENTS.setdefault(
         registry, weakref.WeakValueDictionary()
     )
-    program: list[tuple[Fragment, tuple[int, ...], tuple[int, ...]]] = []
+    program: list[
+        tuple[Fragment | NestedCall, tuple[int, ...], tuple[int, ...]]
+    ] = []
     lower_time = 0.0
     count = len(calls)
     # An alias result shares its operand's slots.
     aliases = {
         index for index, op in enumerate(keys) if op.name == "fhelium_rns.alias"
     }
+    nested: dict[int, NestedCall] = {}
+    for index, op in enumerate(keys):
+        if op.name != "fhelium_ckks.call":
+            continue
+        call = nested[index] = captured.calls[
+            ir.StringAttr(op.attributes["callee"]).value
+        ]
+        types = tuple(
+            str(operand.type)
+            for operand in list(op.operands)[: call.ciphertexts]
+        )
+        if types != call.types:
+            raise ValueError(
+                f"the call of {call.name} passes Ciphertexts of types "
+                f"{types}, but the called specialization takes {call.types}"
+            )
     position = 0
     while position < count:
         key = calls[position]
@@ -843,6 +946,39 @@ def link(
             while len(slot_of) <= result_ids[0]:
                 slot_of.append(())
             slot_of[result_ids[0]] = slot_of[operand_ids[0]]
+            continue
+        if key in nested:
+            # A call of a separately compiled specialization reads the
+            # Ciphertext payloads and the varying constants of its call site.
+            call = nested[key]
+            ciphertexts = call.ciphertexts
+            inputs = [slot_of[i][0] for i in operand_ids[:ciphertexts]]
+            inputs.extend(
+                slot_of[operand_ids[ciphertexts + operand]][part]
+                for operand, part in call.operands
+            )
+            for index, (slot, item) in enumerate(
+                zip(inputs, call.arguments, strict=True)
+            ):
+                tensor = cast(torch.Tensor, values[slot])
+                if index < ciphertexts and (
+                    tuple(tensor.shape) != item[0] or tensor.dtype != item[2]
+                ):
+                    raise ValueError(
+                        f"argument {index} of the call of {call.name} has "
+                        f"shape {tuple(tensor.shape)}, but the called "
+                        f"specialization takes {item[0]}"
+                    )
+            outputs = tuple(range(next_slot, next_slot + result_count))
+            next_slot += result_count
+            for result_id, slot, item in zip(
+                result_ids, outputs, call.results, strict=True
+            ):
+                while len(slot_of) <= result_id:
+                    slot_of.append(())
+                slot_of[result_id] = (slot,)
+                values[slot] = _nested_sample(item)
+            program.append((call, tuple(inputs), outputs))
             continue
 
         # An operation runs on the device of its data operands and reads tables prepared for that device.
@@ -1048,6 +1184,7 @@ def link(
         fragments=fragments,
         statistics=statistics,
         sources=sources,
+        entries=source_entries(function),
     )
     linked.samples = tuple(cast(torch.Tensor, p) for p in payloads)
     linked.result_layouts = tuple(
@@ -1479,6 +1616,12 @@ def constant_tensors(
         if tensors is None:
             if kind == "material":
                 tensors = _payload(materials[cast(str, item)])
+            elif kind == "plaintexts":
+                tensors = (
+                    plaintext_table(
+                        cast(Mapping[str, object], item), materials
+                    ),
+                )
             elif kind == "table":
                 tensors = table_tensors(
                     resources, cast(Mapping[str, object], item)
@@ -1689,6 +1832,40 @@ def _prepare_rotate_many(op, materials, resources, registry) -> _Prepared:
     )
 
 
+_BROADCASTING = frozenset(
+    (
+        "fhelium_rns.add_standard",
+        "fhelium_rns.subtract_standard",
+        "fhelium_rns.tensor_product",
+        "fhelium_rns.add_plaintext",
+        "fhelium_rns.multiply_plaintext",
+        "fhelium_rns.add_compressed_plaintext",
+        "fhelium_rns.multiply_compressed_plaintext",
+    )
+)
+"""Operations whose Tensor operands broadcast right-aligned over every axis before the prime and coefficient axes."""
+
+
+def _batch_pads(op: ir.Operation) -> tuple[int, ...]:
+    """Size-one axes to insert after the component axis of each operand of a broadcasting operation.
+
+    The result batch shape broadcasts the operand batch shapes right-aligned. An operand with a component axis and a smaller batch rank receives size-one axes after its component axis, so that the Tensor broadcast over all leading axes aligns its batch axes with the result's.
+    """
+    rank = len(value_state(op.results[0].type).batch_shape)
+    pads = []
+    for operand in op.operands:
+        state = value_state(operand.type)
+        axis = state.kind == "ciphertext" and state.component_count > 1
+        pads.append(rank - len(state.batch_shape) if axis else 0)
+    return tuple(pads) if any(pads) else ()
+
+
+def _unsqueezed(value, pad: int):
+    for _ in range(pad):
+        value = value.unsqueeze(1)
+    return value
+
+
 def _generic_lowering(
     op: ir.Operation,
     table_attributes: Mapping[str, object],
@@ -1699,8 +1876,6 @@ def _generic_lowering(
     name = op.name
     attributes = _attributes(op)
     requested = cast("str | None", attributes.pop("implementation", None))
-    if requested == "auto":
-        requested = _automatic_implementation(op, registry)
     attributes.update(table_attributes)
     if name in {"fhelium_ckks.stack_batch", "fhelium_ckks.select_batch"}:
         # The batch axes of a ciphertext payload follow its component axis.
@@ -1724,8 +1899,16 @@ def _generic_lowering(
     )
     selected = registry.resolve(name, requested=requested)
     result_count = len(op.results)
+    pads = _batch_pads(op) if name in _BROADCASTING else ()
 
     def lower_operation(builder, values):
+        if pads:
+            # Only ciphertext operands, which precede any expanded plaintext
+            # payloads, receive axes.
+            values = (
+                *(_unsqueezed(v, pad) for v, pad in zip(values, pads)),
+                *values[len(pads) :],
+            )
         invocation = OperationInvocation(
             operation=name,
             operand_count=len(values),
@@ -1740,25 +1923,6 @@ def _generic_lowering(
         return selected.lower(invocation, values, (), builder)
 
     return lower_operation
-
-
-_GENERATED_WEIGHTED_SUM = "triton-montgomery-weighted-sum"
-
-
-def _automatic_implementation(op: ir.Operation, registry) -> str | None:
-    """The implementation that ``implementation = "auto"`` selects: as in Eager, the Triton weighted sum for compressed plaintext terms on CUDA, and otherwise the registry default."""
-    if (
-        op.name.startswith("fhelium_rns.montgomery_weighted_sum")
-        and torch.cuda.is_available()
-        and torch.version.hip is None
-        and _GENERATED_WEIGHTED_SUM in registry.available(op.name)
-        and any(
-            value_state(operand.type).kind == "compressed_plaintext"
-            for operand in op.operands
-        )
-    ):
-        return _GENERATED_WEIGHTED_SUM
-    return None
 
 
 def _distinct_slots(operand_ids, slot_of) -> list[int]:
@@ -1971,7 +2135,10 @@ def _prepare_fused(
         merged: dict[str, object] = {}
         for operand in inner.operands:
             merged.update(attributes_of.get(operand, {}))
-        if inner.name.startswith("fhelium_ntt."):
+        if (
+            inner.name.startswith("fhelium_ntt.")
+            and inner.name != "fhelium_ntt.automorphism"
+        ):
             backend = cast(str, merged["ntt_backend"])
             attributes["ntt_backend"] = backend
             attributes["ntt_table_layout"] = table_layout(

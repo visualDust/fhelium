@@ -93,7 +93,7 @@ def chain_attribute(context: ir.Context, config: CkksConfig) -> ir.Attribute:
 
     The attribute records the Q and P primes, the Q basis of every depth,
     default scales, the binary64 rescale ratios $\rho_d=D_d/R_d$ that Eager
-    divides actual scales by, the ring dimension and the Galois generator.
+    divides actual scales by, and the ring dimension.
     """
 
     offsets = [0]
@@ -114,7 +114,6 @@ def chain_attribute(context: ir.Context, config: CkksConfig) -> ir.Attribute:
         [float(scale) for scale in config.scales],
         [*divisors, 1.0],
         config.N,
-        config.galois_generator,
     )
 
 

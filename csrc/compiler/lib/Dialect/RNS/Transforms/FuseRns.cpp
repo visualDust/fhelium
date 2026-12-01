@@ -82,10 +82,11 @@ int64_t weight(Operation* op, bool includeNtt) {
           rns::AddCompressedPlaintextOp,
           rns::StandardToMontgomeryOp,
           rns::MontgomeryToStandardOp,
-          rns::MontgomeryWeightedSumOp,
           rns::AddMontgomeryLazyOp>(op))
     return 1;
   if (isa<rns::TensorProductOp>(op)) return 2;
+  // A generated NTT automorphism gathers its operand on the first read.
+  if (isa<ntt::AutomorphismOp>(op)) return 1;
   if (includeNtt && isAnchor(op)) return 1;
   return -1;
 }
@@ -154,6 +155,16 @@ struct Region {
   // Whether `op` can extend the region.
   bool accepts(Operation* op, int64_t opWeight) const {
     if (opWeight < 0) return false;
+    // The gather reads every evaluation of its operand, so the operand must
+    // be stored before the region runs.
+    // A component selection of a stored value reads that value.
+    if (isa<ntt::AutomorphismOp>(op)) {
+      Value operand = op->getOperand(0);
+      while (auto select = operand.getDefiningOp<rns::ExtractComponentOp>())
+        operand = select->getOperand(0);
+      if (Operation* owner = operand.getDefiningOp())
+        if (members.contains(owner)) return false;
+    }
     std::optional<std::pair<int64_t, ModulusBasis>> found = basis;
     auto agree = [&](Value value) {
       auto b = basisOf(value.getType());
@@ -161,8 +172,11 @@ struct Region {
       if (!found) found = b;
       return *found == *b;
     };
-    for (Value operand : op->getOperands())
-      if (!agree(operand)) return false;
+    // The Q rows a forward transform reuses are read at their own rows.
+    for (OpOperand& operand : op->getOpOperands())
+      if (!(operand.getOperandNumber() == 1 && op->hasAttr("reuse_start")) &&
+          !agree(operand.get()))
+        return false;
     for (Value result : op->getResults())
       if (!agree(result)) return false;
     int64_t a = anchors + isAnchor(op);

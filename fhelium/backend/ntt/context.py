@@ -21,7 +21,10 @@ class NttContext:
     The context composes an :class:`RnsContext` whose parameter tensor is
     passed unchanged to native NTT executors. Transform methods preserve prime
     rows and operand storage unless the method is the functional
-    :meth:`forward_to_montgomery` variant.
+    :meth:`forward_to_montgomery` variant. Each transform identifies the rows of
+    ``[*batch, limb, N]`` operands as a complete Q or QP depth basis by their
+    count, as consecutive rows from ``parameter_row_start``, or as arbitrary
+    catalog rows ``prime_ids``.
     """
 
     def __init__(
@@ -67,7 +70,15 @@ class NttContext:
         *,
         include_p: bool,
         parameter_row_start: int | None,
+        prime_ids: tuple[int, ...] | None = None,
     ) -> tuple[int, ...]:
+        if prime_ids is not None:
+            if a.size(-2) != len(prime_ids):
+                raise ValueError(
+                    "NTT operand row count does not match prime_ids: "
+                    f"rows={a.size(-2)}, prime_ids={prime_ids}"
+                )
+            return tuple(prime_ids)
         return self.rns_context.prime_ids_for(
             a,
             include_p=include_p,
@@ -156,6 +167,7 @@ class NttContext:
         *,
         include_p: bool = False,
         parameter_row_start: int | None = None,
+        prime_ids: tuple[int, ...] | None = None,
     ) -> None:
         r"""Apply the negacyclic forward NTT to Montgomery residues in place."""
 
@@ -163,6 +175,7 @@ class NttContext:
             a,
             include_p=include_p,
             parameter_row_start=parameter_row_start,
+            prime_ids=prime_ids,
         )
         self._transform(a, ids, "forward_montgomery_")
 
@@ -172,6 +185,7 @@ class NttContext:
         *,
         include_p: bool = False,
         parameter_row_start: int | None = None,
+        prime_ids: tuple[int, ...] | None = None,
     ) -> None:
         r"""Apply forward NTT and standard-to-Montgomery conversion in place."""
 
@@ -179,6 +193,7 @@ class NttContext:
             a,
             include_p=include_p,
             parameter_row_start=parameter_row_start,
+            prime_ids=prime_ids,
         )
         self._transform(a, ids, "forward_to_montgomery_")
 
@@ -188,6 +203,7 @@ class NttContext:
         *,
         include_p: bool = False,
         parameter_row_start: int | None = None,
+        prime_ids: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         r"""Return the non-aliasing forward NTT/Montgomery transition."""
 
@@ -195,6 +211,7 @@ class NttContext:
             a,
             include_p=include_p,
             parameter_row_start=parameter_row_start,
+            prime_ids=prime_ids,
         )
         return self._transform(a, ids, "forward_to_montgomery_", in_place=False)
 
@@ -204,6 +221,7 @@ class NttContext:
         *,
         include_p: bool = False,
         parameter_row_start: int | None = None,
+        prime_ids: tuple[int, ...] | None = None,
     ) -> None:
         r"""Apply normalized inverse NTT and keep Montgomery form."""
 
@@ -211,6 +229,7 @@ class NttContext:
             a,
             include_p=include_p,
             parameter_row_start=parameter_row_start,
+            prime_ids=prime_ids,
         )
         self._transform(a, ids, "inverse_montgomery_")
 
@@ -220,6 +239,7 @@ class NttContext:
         *,
         include_p: bool = False,
         parameter_row_start: int | None = None,
+        prime_ids: tuple[int, ...] | None = None,
     ) -> None:
         r"""Inverse NTT to coefficient/standard lazy residues in place."""
 
@@ -227,6 +247,7 @@ class NttContext:
             a,
             include_p=include_p,
             parameter_row_start=parameter_row_start,
+            prime_ids=prime_ids,
         )
         self._transform(a, ids, "inverse_to_standard_lazy_")
 
@@ -236,6 +257,7 @@ class NttContext:
         *,
         include_p: bool = False,
         parameter_row_start: int | None = None,
+        prime_ids: tuple[int, ...] | None = None,
     ) -> None:
         r"""Inverse NTT to coefficient/standard reduced residues in place."""
 
@@ -243,6 +265,7 @@ class NttContext:
             a,
             include_p=include_p,
             parameter_row_start=parameter_row_start,
+            prime_ids=prime_ids,
         )
         self._transform(a, ids, "inverse_to_standard_")
 
@@ -252,6 +275,7 @@ class NttContext:
         *,
         include_p: bool = False,
         parameter_row_start: int | None = None,
+        prime_ids: tuple[int, ...] | None = None,
     ) -> None:
         r"""Inverse NTT to centered coefficient/standard residues in place."""
 
@@ -259,6 +283,7 @@ class NttContext:
             a,
             include_p=include_p,
             parameter_row_start=parameter_row_start,
+            prime_ids=prime_ids,
         )
         self._transform(a, ids, "inverse_to_centered_")
 

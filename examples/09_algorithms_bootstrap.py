@@ -1,7 +1,7 @@
 r"""Refresh a full-slot CKKS ciphertext with :mod:`fhelium.bootstrap`.
 
 The default chain is the built-in preset ``slots32768-scale40-depth29-boot13``:
-$N=2^{16}$, int32 residues, Galois generator 5, and a 16-depth bootstrap segment
+$N=2^{16}$, int32 residues, and a 16-depth bootstrap segment
 followed by 13 application depths. ``bootstrap.plan(engine,
 intermediate_weight=48)`` selects the ``"3/38"`` profile and an encapsulated
 modulus raise through an intermediate secret of Hamming weight 48. A value at
@@ -86,7 +86,7 @@ def main() -> None:
         )
     else:
         config = fh.CkksConfig.catalog_suffix_chain(
-            logN=16, scale_bits=50, depth=27, p_count=4, galois_generator=5
+            logN=16, scale_bits=50, depth=27, p_count=4
         )
     engine = Engine(config, allow_automatic_key_generation=False)
     secret_key = engine.create_secret_key(device=device)

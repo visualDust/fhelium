@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import cached_property
 from math import prod
 from typing import cast
@@ -15,6 +15,9 @@ from fhelium.ir._operations import (
 )
 
 from ._layout import generated_structure, result_layout
+
+# Low 56 bits of a weighted-sum plaintext table word hold the item address.
+ADDRESS_MASK = (1 << 56) - 1
 
 
 @dataclass(frozen=True)
@@ -66,10 +69,18 @@ class ValueExpr:
 
 @dataclass(frozen=True)
 class Anchor:
+    """One NTT transform of a region.
+
+    ``reuse`` and ``reuse_rows`` $(s, c)$ give result rows $[s, s+c)$ of a
+    forward transform as the same rows of another NTT value.
+    """
+
     operation: RegionOperation
     source: ValueExpr
     result: ValueExpr
     table_indices: tuple[int, ...]
+    reuse: ValueExpr | None = None
+    reuse_rows: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -205,40 +216,7 @@ class ExpressionGraph:
     def seeded_key_count(self) -> int:
         return sum(entry[4] >= 0 for entry in self.key_inputs)
 
-    @cached_property
-    def stacked_inputs(self) -> tuple[int, ...]:
-        """Return the region inputs whose leading axis enumerates reduction terms."""
-        arguments = [id(arg) for arg in self.data_arguments]
-        stacked = []
-        for node in self.nodes:
-            structure = generated_structure(node)
-            reduction = structure.reduction if structure is not None else None
-            if reduction is None or reduction.stacked is None:
-                continue
-            value = node.operands[reduction.stacked]
-            if id(value) not in arguments:
-                raise ValueError(
-                    "A stacked reduction operand must be a fusion region input"
-                )
-            stacked.append(arguments.index(id(value)))
-        return tuple(stacked)
-
     def bind(self, layouts: tuple[InputLayout, ...]) -> BoundGraph:
-        # A stacked input binds as its first term row; iterations advance by
-        # the stride of the removed leading axis.
-        steps = {}
-        if self.stacked_inputs:
-            rows = list(layouts)
-            for number in self.stacked_inputs:
-                layout = rows[number]
-                axis = int(layout.component_axis)
-                steps[number] = layout.strides[axis]
-                rows[number] = replace(
-                    layout,
-                    shape=layout.shape[:axis] + layout.shape[axis + 1 :],
-                    strides=layout.strides[:axis] + layout.strides[axis + 1 :],
-                )
-            layouts = tuple(rows)
         values: dict[RegionValue, ValueExpr] = {}
         roots: dict[int, ValueExpr] = {}
         anchors: list[Anchor] = []
@@ -291,6 +269,29 @@ class ExpressionGraph:
                     (*first.view, index),
                 )
                 continue
+            if structure.layout == "permute":
+                # Result coefficient j reads coefficient pi(j) of a region
+                # input; the gather cannot follow values computed in the region.
+                (table,) = structure.operands("index")
+                (index_leaf,) = values[node.operands[table]].components
+                if structure.operands("parameters") or not all(
+                    c.op == "input" for c in first.components
+                ):
+                    raise ValueError(
+                        f"Selected Triton expression code generation cannot implement {operation.name}"
+                    )
+                result = ValueExpr(
+                    tuple(
+                        Expr("gather", (c,), (index_leaf.data[0],))
+                        for c in first.components
+                    ),
+                    first.shape,
+                    first.component_axis,
+                    ordinal,
+                )
+                values[node.results[0]] = result
+                roots[result.root] = result
+                continue
             if structure.layout == "transform":
                 result = ValueExpr(
                     tuple(
@@ -301,6 +302,8 @@ class ExpressionGraph:
                     first.component_axis,
                     ordinal,
                 )
+                reuse = structure.operands("reuse")
+                facts = cast(Mapping[str, int], node.attributes)
                 anchors.append(
                     Anchor(
                         operation,
@@ -310,6 +313,10 @@ class ExpressionGraph:
                             self.table_index(node.operands[i])
                             for i in structure.operands("parameters", "table")
                         ),
+                        values[node.operands[reuse[0]]] if reuse else None,
+                        (facts["reuse_start"], facts["reuse_count"])
+                        if reuse
+                        else None,
                     )
                 )
                 values[node.results[0]] = result
@@ -347,7 +354,7 @@ class ExpressionGraph:
                     )
                 next_key_input += 1
             result = structured_value(
-                structure, data, ordinal, operation.name, keys, steps
+                structure, data, ordinal, operation.name, keys
             )
             values[node.results[0]] = result
             roots[result.root] = result
@@ -365,107 +372,15 @@ def structured_value(
     root: int,
     operation: str,
     keys: Mapping[int, tuple[Expr, ...]] | None = None,
-    steps: Mapping[int, int] | None = None,
 ) -> ValueExpr:
-    """Bind a registered component body to the operands at its ``data``/``compact`` positions.
-
-    A declared reduction whose terms share one layout becomes a runtime loop: the first term initializes the accumulator and each later iteration reads its term operands through ``select`` expressions indexed by the loop variable. A stacked operand, bound at its first row, is read in iteration $j$ at row $j+1$ through the term stride in ``steps``.
-    """
+    """Bind a registered component body to the operands at its ``data``/``compact`` positions."""
     if not structure.accepted:
         raise ValueError(
             f"Selected Triton expression code generation cannot implement {operation}"
         )
-    reduction = structure.reduction
-    if reduction is not None and reduction.stacked is not None:
-        stacked = data[reduction.stacked]
-
-        def advance(expr: Expr) -> Expr:
-            if expr.op == "input":
-                number = expr.data[0]
-                return Expr(
-                    "indexed_input",
-                    data=(*expr.data, cast(Mapping, steps)[number], 1),
-                )
-            return replace(expr, args=tuple(advance(a) for a in expr.args))
-
-        initial = structured_value(
-            reduction.term,
-            {0: data[reduction.terms[0][0]], 1: stacked},
-            root,
-            operation,
-        )
-        if len(reduction.terms) == 1:
-            return initial
-        ciphertexts = [data[t[0]] for t in reduction.terms[1:]]
-        selected = {
-            0: replace(
-                ciphertexts[0],
-                components=tuple(
-                    Expr("select", tuple(v.components[c] for v in ciphertexts))
-                    for c in range(len(ciphertexts[0].components))
-                ),
-            ),
-            1: replace(
-                stacked,
-                components=tuple(advance(e) for e in stacked.components),
-            ),
-        }
-        term = structured_value(reduction.term, selected, root, operation)
-        return replace(
-            initial,
-            components=tuple(
-                Expr(
-                    "loop",
-                    (start, Expr("add", (Expr("carry", data=(c,)), body))),
-                    (len(reduction.terms) - 1, c),
-                )
-                for c, (start, body) in enumerate(
-                    zip(initial.components, term.components, strict=True)
-                )
-            ),
-        )
-    if reduction is not None and len(reduction.terms) > 1:
-        columns = tuple(zip(*reduction.terms, strict=True))
-        if all(
-            len({(data[i].shape, data[i].component_axis) for i in column}) == 1
-            for column in columns
-        ):
-            initial = structured_value(
-                reduction.term,
-                {k: data[i] for k, i in enumerate(reduction.terms[0])},
-                root,
-                operation,
-            )
-            selected = {
-                k: replace(
-                    data[column[1]],
-                    components=tuple(
-                        Expr(
-                            "select",
-                            tuple(data[i].components[c] for i in column[1:]),
-                        )
-                        for c in range(len(data[column[1]].components))
-                    ),
-                )
-                for k, column in enumerate(columns)
-            }
-            term = structured_value(reduction.term, selected, root, operation)
-            return replace(
-                initial,
-                components=tuple(
-                    Expr(
-                        "loop",
-                        (start, Expr("add", (Expr("carry", data=(c,)), body))),
-                        (len(reduction.terms) - 1, c),
-                    )
-                    for c, (start, body) in enumerate(
-                        zip(initial.components, term.components, strict=True)
-                    )
-                ),
-            )
     operands = list(data.values())
     first = operands[0]
-    result_layout(
+    shape, axis = result_layout(
         structure,
         [v.shape for v in operands],
         [v.component_axis for v in operands],
@@ -495,15 +410,7 @@ def structured_value(
     lowered = tuple(
         lower(item) for item in cast(ComponentBody, structure.body)(counts)
     )
-    if structure.layout == "pack":
-        shape, axis = (len(operands), *first.shape), True
-    elif structure.layout == "key_product":
-        shape, axis = (2, *first.shape), True
-    elif structure.layout == "component_product":
-        shape, axis = (3, *first.shape[1:]), True
-    else:
-        shape, axis = first.shape, first.component_axis
-    return ValueExpr(lowered, shape, axis, root)
+    return ValueExpr(lowered, cast(tuple[int, ...], shape), axis, root)
 
 
 class KernelArguments:
@@ -517,10 +424,20 @@ class KernelArguments:
     passes ``scalar_values`` in that order after the pointer arguments.
     Each input has its own stride argument group, so the source does not
     depend on whether two inputs happen to have equal strides.
+
+    ``batches`` maps each batch index variable of the kernel to the batch
+    shape it enumerates in row-major order. An input reads batch element
+    ``b`` at the right-aligned coordinates of ``b`` in that shape; its
+    size-one and missing axes repeat.
     """
 
-    def __init__(self, layouts: tuple[InputLayout, ...]):
+    def __init__(
+        self,
+        layouts: tuple[InputLayout, ...],
+        batches: Mapping[str, tuple[int, ...]],
+    ):
         self.layouts = layouts
+        self.batches = dict(batches)
         self.inputs: list[int] = []
         self._groups: dict[int, int] = {}
         self.scalars: list[tuple[str, int, str]] = []
@@ -592,6 +509,9 @@ class Emitter:
     # Elements 8k..8k+7 of the driver's ``index`` vector hold coefficients
     # 8m..8m+7 of one row, so seeded keys sample each segment once.
     segment_index: bool = False
+    loops: dict[tuple[object, ...], tuple[str, ...]] = field(
+        default_factory=dict
+    )
 
     def emit(
         self,
@@ -610,40 +530,9 @@ class Emitter:
         if key in self.cache:
             return self.cache[key]
         if expr.op == "loop":
-            count, component = expr.data
-            number = len(self.cache)
-            accumulator = f"{self.prefix}acc{number}"
-            iteration = f"{self.prefix}j{number}"
-            initial = self.emit(
-                expr.args[0], index, row, batch, overrides, mask
-            )
-            limit = self.arguments.scalar(
-                f"mac_count{len(self.arguments.scalars)}", count
-            )
-            child = Emitter(
-                self.layouts,
-                self.arguments,
-                prefix=f"{self.prefix}mac{number}_",
-                iteration=iteration,
-                segment_index=self.segment_index,
-            )
-            substitutions = dict(overrides or {})
-            substitutions[Expr("carry", data=(component,))] = accumulator
-            result = child.emit(
-                expr.args[1], index, row, batch, substitutions, mask
-            )
-            self.lines.extend(
-                (
-                    f"{accumulator} = {initial}",
-                    f"for {iteration} in tl.range(0, {limit}):",
-                )
-            )
-            self.lines.extend(
-                "    " + line
-                for line in (*child.lines, f"{accumulator} = {result}")
-            )
-            self.cache[key] = accumulator
-            return accumulator
+            result = self.joint_loop(expr, index, row, batch, overrides, mask)
+            self.cache[key] = result
+            return result
         if expr.op == "select":
             result = self.select(expr.args, index, row, batch, overrides, mask)
             self.cache[key] = result
@@ -652,6 +541,23 @@ class Emitter:
             raise ValueError(
                 "NTT anchor expression needs its stage-result override"
             )
+        if expr.op == "gather":
+            (number,) = expr.data
+            names = self.arguments
+            offset = (
+                f" + {names.offset(number)}"
+                if self.layouts[number].offset
+                else ""
+            )
+            source = f"{self.prefix}g{len(self.cache)}"
+            self.lines.append(
+                f"{source} = tl.load({names.pointer(number)} + ({index}) * {names.stride(number, 0)}{offset}, mask={mask}, other=0).to(tl.int64)"
+            )
+            result = self.emit(
+                expr.args[0], source, row, batch, overrides, mask
+            )
+            self.cache[key] = result
+            return result
         if expr.op == "compact":
             layout, unique, repeat = expr.data
             selected = (
@@ -694,32 +600,32 @@ class Emitter:
                 f"{names.pointer(seed)}, {first_row} + {physical}, "
                 f"{index}, q, {rounds}, RADIX)"
             )
+        elif expr.op == "table_input":
+            # data: (item layout, table input, residue bits, start). The
+            # item layout's leading batch axis enumerates groups with stride 0;
+            # word (start + j) * groups + g holds the item address.
+            number, table, bits, start = expr.data
+            names = self.arguments
+            shape = self.layouts[number].batch_shape
+            groups = names.scalar(f"table_groups{number}", shape[0])
+            iteration = names.batches[batch]
+            inner = prod(iteration[len(iteration) - len(shape) + 1 :])
+            group = f"((({batch}) // {inner}) % {groups})"
+            term = (
+                f"({self.iteration} + {start})"
+                if self.iteration is not None
+                else str(start)
+            )
+            word = f"tl.load({names.pointer(table)} + {term} * {groups} + {group}, mask={mask}, other=0)"
+            address = (
+                f"({word} & {ADDRESS_MASK}).to(tl.pointer_type(tl.int{bits}))"
+            )
+            offset = self._offset(number, 0, index, row, batch)
+            expression = f"tl.load({address} + {' + '.join(offset)}, mask={mask}, other=0).to(tl.int64)"
         elif expr.op in {"input", "indexed_input"}:
             number, component = expr.data[:2]
-            layout = self.layouts[number]
             names = self.arguments
-            shape = layout.batch_shape
-            rank = len(layout.strides)
-            first_batch = 1 if layout.component_axis else 0
-            offset = [
-                f"({index}) * {names.stride(number, rank - 1)}",
-                f"({row}) * {names.stride(number, rank - 2)}",
-            ]
-            if layout.row_split is not None:
-                split, gap = names.row_split(number)
-                offset[1] = (
-                    f"(({row}) + (({row}) >= {split}).to(tl.int64) * {gap})"
-                    f" * {names.stride(number, rank - 2)}"
-                )
-            if layout.component_axis:
-                offset.append(f"{component} * {names.stride(number, 0)}")
-            for axis, extent in enumerate(shape):
-                if extent > 1:
-                    offset.append(
-                        f"((({batch}) // {prod(shape[axis + 1 :])}) % {extent}) * {names.stride(number, first_batch + axis)}"
-                    )
-            if layout.offset:
-                offset.append(names.offset(number))
+            offset = self._offset(number, component, index, row, batch)
             if expr.op == "indexed_input":
                 step = names.scalar(
                     f"mac_stride{len(names.scalars)}", expr.data[2]
@@ -755,6 +661,94 @@ class Emitter:
         self.lines.append(f"{variable} = {expression}")
         self.cache[key] = variable
         return variable
+
+    def joint_loop(self, expr, index, row, batch, overrides, mask) -> str:
+        """Emit a loop that updates every component accumulator in one iteration.
+
+        ``expr.data`` is ``(count, component, width)``; ``expr.args`` holds the ``width`` initial values followed by the ``width`` iteration values, which read the accumulators as ``carry`` expressions. Components share the loop and the operand reads of its body.
+        """
+        count, component, width = expr.data
+        shared = (expr.args, count, index, row, batch, mask)
+        accumulators = self.loops.get(shared)
+        if accumulators is None:
+            number = len(self.cache)
+            initial = [
+                self.emit(expr.args[c], index, row, batch, overrides, mask)
+                for c in range(width)
+            ]
+            accumulators = tuple(
+                f"{self.prefix}acc{number}_{c}" for c in range(width)
+            )
+            iteration = f"{self.prefix}j{number}"
+            limit = self.arguments.scalar(
+                f"mac_count{len(self.arguments.scalars)}", count
+            )
+            child = Emitter(
+                self.layouts,
+                self.arguments,
+                prefix=f"{self.prefix}mac{number}_",
+                iteration=iteration,
+                segment_index=self.segment_index,
+            )
+            substitutions = dict(overrides or {})
+            substitutions.update(
+                (Expr("carry", data=(c,)), accumulators[c])
+                for c in range(width)
+            )
+            results = [
+                child.emit(
+                    expr.args[width + c], index, row, batch, substitutions, mask
+                )
+                for c in range(width)
+            ]
+            self.lines.extend(
+                f"{a} = {v}" for a, v in zip(accumulators, initial, strict=True)
+            )
+            self.lines.append(f"for {iteration} in tl.range(0, {limit}):")
+            self.lines.extend(
+                "    " + line
+                for line in (
+                    *child.lines,
+                    *(
+                        f"{a} = {v}"
+                        for a, v in zip(accumulators, results, strict=True)
+                    ),
+                )
+            )
+            self.loops[shared] = accumulators
+        return accumulators[component]
+
+    def _offset(self, number, component, index, row, batch) -> list[str]:
+        """Element offset terms of input ``number`` at one position."""
+        layout = self.layouts[number]
+        names = self.arguments
+        shape = layout.batch_shape
+        iteration = names.batches[batch]
+        rank = len(layout.strides)
+        # Batch axis k of the input is axis k + skip of the iteration shape.
+        skip = len(iteration) - len(shape)
+        offset = [
+            f"({index}) * {names.stride(number, rank - 1)}",
+            f"({row}) * {names.stride(number, rank - 2)}",
+        ]
+        if layout.row_split is not None:
+            split, gap = names.row_split(number)
+            offset[1] = (
+                f"(({row}) + (({row}) >= {split}).to(tl.int64) * {gap})"
+                f" * {names.stride(number, rank - 2)}"
+            )
+        if layout.component_axis:
+            offset.append(f"{component} * {names.stride(number, 0)}")
+        first_batch = 1 if layout.component_axis else 0
+        for axis, extent in enumerate(shape):
+            if extent > 1:
+                inner = prod(iteration[axis + skip + 1 :])
+                offset.append(
+                    f"((({batch}) // {inner}) % {extent}) * {names.stride(number, first_batch + axis)}"
+                )
+        if layout.offset:
+            offset.append(names.offset(number))
+        return offset
 
     def select(self, expressions, index, row, batch, overrides, mask):
         first = expressions[0]

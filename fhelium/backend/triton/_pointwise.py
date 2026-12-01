@@ -45,7 +45,10 @@ def compile_source(source: str) -> Any:
 
     from . import _arithmetic
 
-    filename = f"<fhelium-triton-{hashlib.sha256(source.encode()).hexdigest()}>"
+    digest = hashlib.sha256(source.encode()).hexdigest()
+    name = f"fhelium_fused_{digest[:12]}"
+    source = source.replace("def fused(", f"def {name}(", 1)
+    filename = f"<fhelium-triton-{digest}>"
     linecache.cache[filename] = (
         len(source),
         None,
@@ -69,7 +72,7 @@ def compile_source(source: str) -> Any:
         },
     }
     exec(compile(source, filename, "exec", dont_inherit=True), namespace)
-    function = namespace.pop("fused")
+    function = namespace.pop(name)
     alignment_independent, scalars = _parameter_policy(function)
     return triton.jit(
         do_not_specialize=scalars,
@@ -122,7 +125,12 @@ class PointwisePlan:
         *,
         dtype: torch.dtype = torch.int64,
         kernel_budget: KernelBudget = DEFAULT_POINTWISE_BUDGET,
+        interleave: int = 1,
     ) -> PointwisePlan:
+        r"""Generate the kernels of ``graph``.
+
+        With ``interleave`` $k>1$ and a launch length divisible by $256k$, program $p$ evaluates block $\lfloor p/k\rfloor$ of output part $p \bmod k$, where the parts are the $k$ equal consecutive ranges of the output; consecutive programs then read the operands that the parts share at the same positions.
+        """
         if graph.anchors:
             raise ValueError(
                 "NTT anchors require the transform execution implementation"
@@ -137,16 +145,40 @@ class PointwisePlan:
         length = max(
             (prod(v.batch_shape) * rows * n for v in materialized), default=0
         )
-        names = KernelArguments(graph.layouts)
+        # Outputs of one batch shape share a batch index variable. Each
+        # enumerates its own shape, from which operands read their
+        # broadcast elements.
+        shapes = dict.fromkeys(
+            tuple(v.batch_shape) for v in (*materialized, graph.outputs[0])
+        )
+        batch_names = {
+            shape: f"batch{k}" if k else "batch"
+            for k, shape in enumerate(shapes)
+        }
+        names = KernelArguments(
+            graph.layouts, {name: shape for shape, name in batch_names.items()}
+        )
         length_name = names.scalar("length", length)
         rows_name = names.scalar("rows", rows)
         plane = names.scalar("plane", rows * n)
+        program = "tl.program_id(0).to(tl.int64)"
+        if interleave > 1 and length % (256 * interleave) == 0:
+            parts = names.scalar("interleave", interleave)
+            part_blocks = names.scalar(
+                "part_blocks", length // interleave // 256
+            )
+            program = f"(({program} % {parts}) * {part_blocks} + {program} // {parts})"
         lines = [
-            "offset = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)",
+            f"offset = {program} * BLOCK + tl.arange(0, BLOCK)",
             f"mask = offset < {length_name}",
             f"index = offset % {n}",
             f"row = (offset // {n}) % {rows_name}",
             f"batch = offset // {plane}",
+            *(
+                f"{name} = batch"
+                for name in batch_names.values()
+                if name != "batch"
+            ),
             "q = tl.load(rns_parameters + row * PROW_STRIDE, mask=mask, other=2).to(tl.int64) // 2",
             "klo = tl.load(rns_parameters + 3 * PSTRIDE + row * PROW_STRIDE, mask=mask, other=0).to(tl.uint64)",
             "khi = tl.load(rns_parameters + 4 * PSTRIDE + row * PROW_STRIDE, mask=mask, other=0).to(tl.uint64)",
@@ -166,7 +198,11 @@ class PointwisePlan:
             )
             for component, expr in enumerate(value.components):
                 result = emitter.emit(
-                    expr, "index", "row", "batch", mask=output_mask
+                    expr,
+                    "index",
+                    "row",
+                    batch_names[tuple(value.batch_shape)],
+                    mask=output_mask,
                 )
                 component_offset = (
                     f" + {component} * {stride_name}" if component else ""
@@ -202,6 +238,7 @@ class PointwisePlan:
                     replace(graph, outputs=outputs),
                     dtype=dtype,
                     kernel_budget=kernel_budget,
+                    interleave=interleave,
                 )
                 for outputs in (materialized[:middle], materialized[middle:])
             )
@@ -646,8 +683,8 @@ class TritonFusionImplementation:
     limit compiler IR growth and leaves CUDA endpoint merging unbounded.
 
     ``max_ntt_anchors`` bounds the NTT transforms of one fusion region. An
-    output that combines the results of many transforms, such as a weighted sum
-    over rotated ciphertexts, is computed in the epilogue of its last transform
+    output that combines the results of many transforms, such as a sum of plaintext
+    products over rotated ciphertexts, is computed in the epilogue of its last transform
     and reads every earlier transform result there; above about eight results
     that epilogue's time per result grows with their number. Larger
     combinations continue in the next region from a stored partial result.

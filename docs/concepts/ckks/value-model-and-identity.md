@@ -99,7 +99,9 @@ All members of one value share depth, scale, polynomial domain, modulus basis, d
 
 Message batch axes represent independent local messages. Ciphertext components, RNS limbs, hybrid-decomposition digits, packed slots, distributed ranks, and placement metadata retain their own structural roles.
 
-`select_batch` and `unbind_batch` return storage-sharing views. `stack_batch` is a named allocating copy for compatible existing values. For ciphertext-ciphertext arithmetic, batch shapes must match exactly. A genuinely unbatched RNS plaintext may broadcast over a ciphertext batch; a batched RNS plaintext must have the ciphertext batch shape.
+`select_batch` and `unbind_batch` return storage-sharing views. `stack_batch` is a named allocating copy for compatible existing values.
+
+Two-operand arithmetic broadcasts batch shapes. For ciphertext addition, subtraction and multiplication, and for the addition or multiplication of a ciphertext and an ordinary or compressed plaintext, the two batch shapes combine as in `torch.broadcast_shapes`: they are right-aligned, an axis that is missing or has size one repeats the operand along that axis, and other axes have equal extents. The result has the broadcast batch shape. A batch `[16, 8]` thus combines with `[16, 1]`, `[8]` and `[]`, and `[16]` is incompatible with it. Component, limb and coefficient axes do not broadcast. Repeated operand members are read from their existing storage. An in-place operation writes into its left operand, which therefore already has the broadcast batch shape. Depth, scale and prime rows are properties of the whole value, so broadcasting determines only which members are combined and leaves the operand state requirements unchanged.
 
 ## Plaintext owns one representation
 
@@ -108,7 +110,7 @@ A `Plaintext` contains exactly one active representation:
 | Representation | Storage | State |
 | --- | --- | --- |
 | `"slots"` | Scalar or `[*batch, slot]` semantic message | No polynomial domain, modulus basis, residue representation, or prime IDs |
-| `"integer_coefficients"` | `[*batch, coefficient]` configured integral-dtype polynomial | Integer coefficient polynomial before RNS basis assignment |
+| `"integer_coefficients"` | `[*batch, coefficient]` integer-valued float64 polynomial | Integer coefficient polynomial before RNS basis assignment |
 | `"approximate_coefficients"` | `[*batch, coefficient]` float64 decrypt reconstruction | Decodable approximation produced after decrypt reconstruction |
 | `"rns"` | `[*batch, limb, coefficient_or_ntt_index]` | Polynomial domain, modulus basis, residue representation, and prime IDs |
 

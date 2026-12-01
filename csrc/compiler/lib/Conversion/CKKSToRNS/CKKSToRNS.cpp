@@ -4,6 +4,7 @@
 #include "fhelium-compiler/Conversion/CKKSToRNS/CKKSToRNS.h"
 
 #include "fhelium-compiler/Dialect/CKKS/IR/CKKSDialect.h"
+#include "fhelium-compiler/Dialect/CKKS/Utils/Utils.h"
 #include "fhelium-compiler/Dialect/NTT/IR/NTTDialect.h"
 #include "fhelium-compiler/Dialect/RNS/IR/RNSDialect.h"
 
@@ -128,6 +129,9 @@ class Lowering {
     int64_t lc = facts(lhs.getType()).components;
     int64_t rc = facts(rhs.getType()).components;
     if (lc == rc) return create<OpT>(op, result, {lhs, rhs, parameters});
+    // Component j of the result has the result's broadcast batch shape; a
+    // component present in one operand only keeps that operand's batch
+    // until it is repeated.
     auto polynomial = cast<CiphertextType>(result).withComponents(1);
     SmallVector<Value> components;
     for (int64_t j = 0; j < std::max(lc, rc); ++j) {
@@ -136,7 +140,7 @@ class Lowering {
         if (j < count)
           terms.push_back(create<rns::ExtractComponentOp>(
               op,
-              polynomial,
+              cast<CiphertextType>(value.getType()).withComponents(1),
               {value},
               {builder.getNamedAttr("component",
                                     builder.getI64IntegerAttr(j))}));
@@ -211,8 +215,9 @@ class Lowering {
          builder.getNamedAttr("input_domain", builder.getStringAttr(domain))});
   }
 
-  // Terms: the ciphertexts, then the plaintexts; one plaintext with more
-  // terms than itself enumerates them along its first batch axis.
+  // Terms: the ciphertexts, then the plaintexts. One plaintext for more than
+  // one product is stacked along its leading batch axis or, as a material
+  // with `members`, a table of separately stored items.
   FailureOr<Value> weightedSum(SumPlaintextProductsOp sum) {
     Operation* op = sum.getOperation();
     Type result = sum.getResult().getType();
@@ -227,9 +232,6 @@ class Lowering {
         layouts.push_back(builder.getStringAttr("dense"));
         continue;
       }
-      if (type.getLayout() == CompressionLayout::strided_sparse)
-        return op->emitError(
-            "strided_sparse plaintexts in a weighted sum have no RNS lowering");
       compressed = true;
       layouts.push_back(
           builder.getStringAttr(stringifyCompressionLayout(type.getLayout())));
@@ -245,9 +247,27 @@ class Lowering {
       groups = count.getInt();
       attributes.push_back(builder.getNamedAttr("group_count", count));
     }
-    if (static_cast<int64_t>(sum.getPlaintexts().size()) != terms * groups)
-      attributes.push_back(builder.getNamedAttr("plaintext_term_axis",
-                                                builder.getI64IntegerAttr(0)));
+    if (static_cast<int64_t>(sum.getPlaintexts().size()) != terms * groups) {
+      Value plaintext = sum.getPlaintexts()[0];
+      auto material = plaintext.getDefiningOp<MaterialOp>();
+      bool table = material && material->hasAttr("members");
+      attributes.push_back(builder.getNamedAttr(
+          "plaintext_form",
+          builder.getStringAttr(table ? "table" : "stacked")));
+      if (table) {
+        // The table holds addresses only; the item extent and batch size
+        // come from the type.
+        int64_t batch = 1;
+        for (int64_t extent : batchOf(plaintext.getType()).drop_front())
+          batch *= extent;
+        attributes.push_back(builder.getNamedAttr(
+            "plaintext_batch", builder.getI64IntegerAttr(batch)));
+        if (auto type = dyn_cast<CompressedPlaintextType>(plaintext.getType()))
+          attributes.push_back(builder.getNamedAttr(
+              "plaintext_extent",
+              builder.getI64IntegerAttr(type.getUniqueCount())));
+      }
+    }
     if (auto chunk = sum.getTermChunkSizeAttr())
       attributes.push_back(builder.getNamedAttr("term_chunk_size", chunk));
     if (auto implementation = sum.getImplementationAttr())
@@ -319,10 +339,15 @@ class Lowering {
   }
 
   // sum_j NTT(ModUp(digit_j(source))) * key_j over QP, in NTT/Montgomery.
+  // `reuse`, when present, is the NTT/Montgomery Q polynomial whose inverse
+  // transform is `source`. A lift reproduces the digit's own residues on its
+  // source rows, so the forward transform takes those rows from `reuse`
+  // and the CRT lift leaves them unwritten.
   Value keyProducts(Operation* op,
                     Value source,
                     Value keyValue,
-                    StringRef role) {
+                    StringRef role,
+                    Value reuse = Value()) {
     auto type = cast<CiphertextType>(source.getType());
     auto key = cast<KeyType>(keyValue.getType());
     ChainAttr chain = type.getChain();
@@ -344,6 +369,11 @@ class Lowering {
             return llvm::is_contained(active, id);
           }))
         continue;
+      auto [start, count] = digitRows(active, key.digitPrimeIds(digit));
+      bool reused = reuse && count > 0;
+      for (int64_t i = 0; reused && i < count; ++i)
+        reused =
+            llvm::is_contained(key.digitPrimeIds(digit), active[start + i]);
       Value up;
       if (exact) {
         up = create<rns::HybridModUpDigitOp>(
@@ -355,18 +385,31 @@ class Lowering {
       } else {
         // The digit's active rows, consecutive in the Q basis, extended by
         // the approximate CRT conversion.
-        auto [start, count] = digitRows(active, key.digitPrimeIds(digit));
+        SmallVector<NamedAttribute> fields{
+            builder.getNamedAttr("digit_index",
+                                 builder.getI64IntegerAttr(index)),
+            builder.getNamedAttr("start", builder.getI64IntegerAttr(start)),
+            builder.getNamedAttr("count", builder.getI64IntegerAttr(count))};
+        if (reused)
+          fields.push_back(builder.getNamedAttr("skip_source_rows",
+                                                builder.getBoolAttr(true)));
         up = create<rns::CrtModUpDigitOp>(
             op,
             lifted,
             {source, keySwitchTable(chain, depth, key, "digit_crt", op, index)},
-            {builder.getNamedAttr("digit_index",
-                                  builder.getI64IntegerAttr(index)),
-             builder.getNamedAttr("start", builder.getI64IntegerAttr(start)),
-             builder.getNamedAttr("count", builder.getI64IntegerAttr(count))});
+            fields);
       }
-      Value ntt = create<ntt::CoefficientMontgomeryToNttMontgomeryOp>(
-          op, transformed, {up, forward});
+      Value ntt =
+          reused ? create<ntt::CoefficientMontgomeryToNttMontgomeryOp>(
+                       op,
+                       transformed,
+                       {up, reuse, forward},
+                       {builder.getNamedAttr("reuse_start",
+                                             builder.getI64IntegerAttr(start)),
+                        builder.getNamedAttr("reuse_count",
+                                             builder.getI64IntegerAttr(count))})
+                 : create<ntt::CoefficientMontgomeryToNttMontgomeryOp>(
+                       op, transformed, {up, forward});
       Value product = create<rns::KeySwitchDigitProductOp>(
           op,
           pair,
@@ -587,12 +630,15 @@ class Lowering {
       NamedAttrList fields;
       fields.set("kind", builder.getStringAttr("galois"));
       fields.set("step", builder.getI64IntegerAttr(step));
-      Value c0, c1;
+      Value c0, c1, reuse;
       if (ntt) {
         fields.set("domain", builder.getStringAttr("ntt"));
-        Value rotated = create<ntt::AutomorphismOp>(
-            op, type, {source, table(chain, fields)});
+        Value galois = table(chain, fields);
+        Value rotated = create<ntt::AutomorphismOp>(op, type, {source, galois});
         c0 = extract(op, rotated, 0);
+        // The rotated second component alone, as the key products reuse it.
+        reuse = create<ntt::AutomorphismOp>(
+            op, type.withComponents(1), {extract(op, source, 1), galois});
         c1 = create<ntt::NttMontgomeryToCoefficientStandardOp>(
             op,
             polynomial(type,
@@ -609,7 +655,7 @@ class Lowering {
         c1 = extract(op, rotated, 1);
       }
       ordinary0 = add(ordinary0, c0);
-      Value product = keyProducts(op, c1, keyValue, "rotation");
+      Value product = keyProducts(op, c1, keyValue, "rotation", reuse);
       products =
           products
               ? create<rns::AddMontgomeryLazyOp>(
@@ -700,7 +746,7 @@ class Lowering {
             type, ModulusBasis::Q, Domain::coefficient, Residues::standard, 1),
         {d2, keySwitchTable(chain, depth, key, "q_inverse", op)});
     Value sum = keyProducts(
-        op, coefficient, relinearization.getKey(), "relinearization");
+        op, coefficient, relinearization.getKey(), "relinearization", d2);
     return create<rns::ModDownAddRescaleOp>(
         op,
         relinearization.getResult().getType(),
@@ -731,17 +777,18 @@ class Lowering {
     Value q = parametersOf(type);
     auto coefficientOne = polynomial(
         type, ModulusBasis::Q, Domain::coefficient, Residues::standard, 1);
+    Value nttD2 = extract(op, source, 2);
     if (relinearization.getOutputDomain() == "ntt") {
       Value d2 = create<ntt::NttMontgomeryToCoefficientStandardOp>(
           op,
           coefficientOne,
-          {extract(op, source, 2),
-           keySwitchTable(chain, depth, key, "q_inverse", op)});
+          {nttD2, keySwitchTable(chain, depth, key, "q_inverse", op)});
       Value correction = nttQuotient(
           op,
           type,
           key,
-          keyProducts(op, d2, relinearization.getKey(), "relinearization"),
+          keyProducts(
+              op, d2, relinearization.getKey(), "relinearization", nttD2),
           Value(),
           rounding);
       auto nttOne = polynomial(
@@ -764,7 +811,8 @@ class Lowering {
                                 keyProducts(op,
                                             extract(op, coefficient, 2),
                                             relinearization.getKey(),
-                                            "relinearization"),
+                                            "relinearization",
+                                            nttD2),
                                 rounding);
     Value r0 = create<rns::AddStandardOp>(
         op,
@@ -893,6 +941,16 @@ class Lowering {
     }
     if (auto sum = dyn_cast<SumPlaintextProductsOp>(op))
       return weightedSum(sum);
+    if (auto sum = dyn_cast<SumIntegerScalarProductsOp>(op)) {
+      SmallVector<Value> inputs(sum.getCiphertexts());
+      inputs.push_back(sum.getWeights());
+      inputs.push_back(parametersOf(result));
+      SmallVector<NamedAttribute> attributes;
+      if (auto bits = sum.getWeightBitsAttr())
+        attributes.push_back(builder.getNamedAttr("weight_bits", bits));
+      return create<rns::SumIntegerScalarProductsOp>(
+          op, result, inputs, attributes);
+    }
     if (auto re = dyn_cast<ReinterpretScaleOp>(op))
       return create<rns::AliasOp>(op, result, {re.getSource()});
     if (auto copy = dyn_cast<CopyOp>(op)) return copy.getSource();

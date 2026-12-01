@@ -143,6 +143,11 @@ struct Entry {
   std::vector<std::pair<int64_t, int64_t>> constants;
   // (symbol, size) by group id
   std::vector<std::pair<std::string, int64_t>> groups;
+  // (Tensor input position, material symbol) of the inputs that the material
+  // supplies on every run (Runner::fix_inputs).
+  std::vector<std::pair<int64_t, std::string>> fixed;
+  // A separately compiled function, whose Runner shares its caller's Arena.
+  bool function = false;
   bool graphs = false;
 };
 
@@ -170,6 +175,8 @@ struct Artifact::State {
   std::map<std::string, Material> materials;
   std::map<std::string, Entry> entries;
   std::map<std::string, c10::intrusive_ptr<Runner>> callees;
+  // Called entries that other artifacts hold, by name.
+  std::map<std::string, c10::intrusive_ptr<Runner>> external;
   std::map<std::string, c10::intrusive_ptr<c10d::ProcessGroup>> groups;
   // Runners built with groups, for release_groups.
   std::vector<c10::weak_intrusive_ptr<Runner>> grouped;
@@ -246,6 +253,10 @@ struct Artifact::State {
     for (const auto& group : item.value("groups", json::array()))
       entry.groups.emplace_back(group.at("symbol").get<std::string>(),
                                 group.at("size").get<int64_t>());
+    entry.function = item.contains("fixed_inputs");
+    for (const auto& input : item.value("fixed_inputs", json::array()))
+      entry.fixed.emplace_back(input.at(0).get<int64_t>(),
+                               input.at(1).get<std::string>());
     entry.graphs = item.value("graphs", false);
     return entries.emplace(name, std::move(entry)).first->second;
   }
@@ -257,7 +268,9 @@ struct Artifact::State {
       bool profile) {
     const auto& entry = this->entry(name);
     std::vector<std::string> missing;
-    for (const auto& [buffer, symbol] : entry.materials) {
+    std::vector<std::pair<int64_t, std::string>> read(entry.materials);
+    read.insert(read.end(), entry.fixed.begin(), entry.fixed.end());
+    for (const auto& [buffer, symbol] : read) {
       const auto found = materials.find(symbol);
       TORCH_CHECK_VALUE(found != materials.end(),
                         "Artifact entry ",
@@ -288,11 +301,23 @@ struct Artifact::State {
     options.kernel = [this](int64_t index) -> const KernelRecord& {
       return kernels.at(index);
     };
-    options.callee = [this](const std::string& callee) {
-      auto found = callees.find(callee);
+    options.callee = [this, &arena](const std::string& callee) {
+      if (const auto bound = external.find(callee); bound != external.end())
+        return bound->second;
+      // A function entry shares the caller's Arena, above the caller's
+      // buffers; other callees keep a private arena.
+      const bool shared = arena.has_value() && this->entry(callee).function;
+      const auto key =
+          shared ? callee + "@" +
+                       std::to_string(reinterpret_cast<uintptr_t>(arena->get()))
+                 : callee;
+      auto found = callees.find(key);
       if (found == callees.end())
         found =
-            callees.emplace(callee, build(callee, std::nullopt, "off", false))
+            callees
+                .emplace(
+                    key,
+                    build(callee, shared ? arena : std::nullopt, "off", false))
                 .first;
       return found->second;
     };
@@ -306,7 +331,16 @@ struct Artifact::State {
     options.graphs = entry.graphs ? graphs : "off";
     options.profile = profile;
     auto runner = exec::build_runner(entry.code, options);
-    if (!entry.materials.empty()) {
+    if (!entry.fixed.empty()) {
+      std::vector<int64_t> positions;
+      std::vector<at::Tensor> values;
+      for (const auto& [position, symbol] : entry.fixed) {
+        positions.push_back(position);
+        values.push_back(materials.at(symbol).value);
+      }
+      runner->fix_inputs(std::move(positions), std::move(values));
+    }
+    if (!entry.materials.empty() || !entry.fixed.empty()) {
       std::erase_if(bound,
                     [](const auto& item) { return item.first.expired(); });
       bound.emplace_back(runner, &entry);
@@ -437,6 +471,61 @@ struct Artifact::State {
     TORCH_CHECK_VALUE(
         found != materials.end(), "Artifact declares no material ", symbol);
     found->second.value = std::move(value);
+  }
+
+  // Writes the `table` material `symbol`, the addresses of the plaintext
+  // items of its members, once they are bound. A written table is rewritten
+  // at its address. Returns whether the table was written for the first time.
+  bool write_table(const std::string& symbol) {
+    auto& material = materials.at(symbol);
+    const auto& record = material.record;
+    const auto bound = [&](const char* field, std::vector<at::Tensor>& out) {
+      for (const auto& name : record.at(field)) {
+        const auto& value = materials.at(name.get<std::string>()).value;
+        if (!value.defined()) return false;
+        out.push_back(value);
+      }
+      return true;
+    };
+    std::vector<at::Tensor> members;
+    std::vector<at::Tensor> implicit;
+    if (!bound("members", members) || !bound("implicit", implicit))
+      return false;
+    static const auto build =
+        c10::Dispatcher::singleton()
+            .findSchemaOrThrow("fhelium_rns_ops::weighted_sum_plaintext_table",
+                               "")
+            .typed<at::Tensor(at::TensorList,
+                              c10::IntArrayRef,
+                              const std::string&,
+                              at::TensorList,
+                              int64_t)>();
+    const auto host = build.call(members,
+                                 record.at("items").get<std::vector<int64_t>>(),
+                                 record.at("layout").get<std::string>(),
+                                 implicit,
+                                 record.at("groups").get<int64_t>());
+    if (material.value.defined()) {
+      material.value.copy_(host);
+      return false;
+    }
+    material.value = host.to(place(record));
+    return true;
+  }
+
+  // The `table` materials that list `symbol` as a member.
+  std::vector<std::string> tables_of(const std::string& symbol) const {
+    std::vector<std::string> found;
+    for (const auto& [name, material] : materials) {
+      const auto& record = material.record;
+      if (record.value("binding", "") != "table") continue;
+      for (const char* field : {"members", "implicit"})
+        for (const auto& member : record.at(field))
+          if (member.get<std::string>() == symbol &&
+              (found.empty() || found.back() != name))
+            found.push_back(name);
+    }
+    return found;
   }
 };
 
@@ -597,6 +686,8 @@ Artifact::Artifact(const std::string& path,
       s.materials.emplace(record.at("symbol").get<std::string>(),
                           std::move(material));
     }
+  for (const auto& [symbol, material] : s.materials)
+    if (material.record.value("binding", "") == "table") s.write_table(symbol);
 }
 
 Artifact::~Artifact() = default;
@@ -721,10 +812,26 @@ void Artifact::bind(const std::string& symbol, const at::Tensor& value) {
   // Runners already built read the new Tensor; Runner::bind keeps their
   // captured graphs when the address and layout are unchanged.
   std::erase_if(s.bound, [](const auto& item) { return item.first.expired(); });
-  for (const auto& [weak, entry] : s.bound)
-    if (auto runner = weak.lock())
-      for (const auto& [buffer, name] : entry->materials)
-        if (name == symbol) runner->bind(buffer, value);
+  for (const auto& [weak, entry] : s.bound) {
+    auto runner = weak.lock();
+    if (!runner) continue;
+    for (const auto& [buffer, name] : entry->materials)
+      if (name == symbol) runner->bind(buffer, value);
+    if (std::any_of(entry->fixed.begin(),
+                    entry->fixed.end(),
+                    [&](const auto& item) { return item.second == symbol; })) {
+      std::vector<int64_t> positions;
+      std::vector<at::Tensor> values;
+      for (const auto& [position, name] : entry->fixed) {
+        positions.push_back(position);
+        values.push_back(s.materials.at(name).value);
+      }
+      runner->fix_inputs(std::move(positions), std::move(values));
+    }
+  }
+  // Plaintext tables listing the material hold its item addresses.
+  for (const auto& table : s.tables_of(symbol))
+    if (s.write_table(table)) bind(table, s.materials.at(table).value);
 }
 
 at::Tensor Artifact::material(const std::string& symbol) const {
@@ -880,6 +987,12 @@ void Artifact::release_groups() {
   state_->grouped.clear();
   state_->groups.clear();
   state_->callees.clear();
+}
+
+void Artifact::bind_callee(const std::string& callee,
+                           c10::intrusive_ptr<exec::Runner> runner) {
+  TORCH_CHECK_VALUE(runner, "Callee ", callee, " is bound to no Runner");
+  state_->external[callee] = std::move(runner);
 }
 
 c10::intrusive_ptr<exec::Runner> Artifact::runner(

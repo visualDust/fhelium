@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal
 
 from fhelium._mlir import ir, passmanager
 from fhelium._mlir.dialects import fhelium_ckks
+from fhelium.values import (
+    ConjugationKey,
+    EncapsulationKey,
+    EvaluationKeyRequirements,
+    KeySwitchKey,
+    RelinearizationKey,
+    RotationKey,
+)
+from fhelium.values.keys import key_coverage_error
 
 from ._capture import CapturedFunction
 
@@ -29,6 +38,8 @@ CHANGES_NUMERICS: dict[str, bool] = {
     "fhelium-lower-logical-to-ckks": False,
     "fhelium-sink-mod-switch": False,
     "fhelium-outline-preparation": False,
+    "fhelium-recover-structured-sums": True,
+    "fhelium-group-plaintext-operands": False,
     "fhelium-hoist-rotations": True,
     "fhelium-lower-ckks-to-rns": False,
     "fhelium-fuse-rns": False,
@@ -120,24 +131,82 @@ def default_pipeline(
     )
 
 
-def required_keys(captured: CapturedFunction) -> dict[str, object]:
-    """The evaluation keys the operations of ``captured``'s module use, from the IR alone.
+# Symbols of the key materials that placement introduces for Ciphertext
+# operators, before keys are bound to them.
+KEY_SYMBOL = re.compile(
+    r"(relinearization_key|conjugation_key|rotation_key_(-?\d+))"
+)
 
-    ``"relinearization"`` and ``"conjugation"`` are booleans, ``"rotation_steps"`` lists the rotation steps normalized to $[-S/2, S/2)$ for $S$ slots in ascending order, and ``"other_roles"`` the roles of other key operands, such as the switching keys of bootstrapping. Logical products and rotations count before they are lowered; a ``sum`` needs the steps $1, 2, \\ldots, S/2$. Callee functions of the module, such as bootstrapping algorithms, are included.
+
+def key_uses(captured: CapturedFunction) -> dict[str, frozenset[int]]:
+    """The depths at which the operations of ``captured``'s module use each key material, by material symbol.
+
+    A use is an operation with the material's ``!fhelium_ckks.key`` value as an operand; its depth is that of the operation's first ciphertext operand, the input of the key switch. Uses inside ``fhelium_rns.fused`` regions are those of the region's operations, and callee functions of the module, such as bootstrapping algorithms, are included.
+    """
+    found: dict[str, set[int]] = {}
+    for symbol, depth in fhelium_ckks.key_uses(captured.module.operation):
+        found.setdefault(symbol, set()).add(depth)
+    return {symbol: frozenset(depths) for symbol, depths in found.items()}
+
+
+def required_keys(
+    captured: CapturedFunction,
+    uses: Mapping[str, frozenset[int]] | None = None,
+) -> EvaluationKeyRequirements:
+    """The evaluation keys that the key materials of ``captured`` stand for, with the depths of their uses (:func:`key_uses`, or ``uses``).
+
+    Each material's role, and the step of a rotation key, is that of the key bound to its symbol in ``captured.materials``, which may be declared without data, or for a key material of a Ciphertext operator not yet bound, that of its symbol. Encapsulation keys of bootstrapping are reported under ``other`` as ``encapsulation:<direction>`` and other key-switching keys as ``key_switch``. Read after placement, which binds the keys of Ciphertext operators, and preferably after lowering, so the depths are those of the key switches that run.
     """
 
-    found = fhelium_ckks.required_keys(captured.module.operation)
-    return {
-        "relinearization": "relinearization" in found,
-        "conjugation": "conjugation" in found,
-        "rotation_steps": [
-            int(item.removeprefix("rotation:"))
-            for item in found
-            if item.startswith("rotation:")
-        ],
-        "other_roles": [
-            item.removeprefix("role:")
-            for item in found
-            if item.startswith("role:")
-        ],
-    }
+    rotations: dict[int, frozenset[int]] = {}
+    relinearization: frozenset[int] = frozenset()
+    conjugation: frozenset[int] = frozenset()
+    other: dict[str, frozenset[int]] = {}
+    for symbol, depths in (
+        key_uses(captured) if uses is None else uses
+    ).items():
+        key = captured.materials.get(symbol)
+        placed = None if key is not None else KEY_SYMBOL.fullmatch(symbol)
+        if isinstance(key, RotationKey) or (placed and placed.group(2)):
+            step = (
+                key.rotation_step
+                if isinstance(key, RotationKey)
+                else int(placed.group(2))  # type: ignore[union-attr]
+            )
+            rotations[step] = rotations.get(step, frozenset()) | depths
+        elif isinstance(key, RelinearizationKey) or (
+            placed and placed.group(1) == "relinearization_key"
+        ):
+            relinearization |= depths
+        elif isinstance(key, ConjugationKey) or placed:
+            conjugation |= depths
+        else:
+            role = (
+                f"encapsulation:{key.direction}"
+                if isinstance(key, EncapsulationKey)
+                else "key_switch"
+            )
+            other[role] = other.get(role, frozenset()) | depths
+    return EvaluationKeyRequirements(
+        rotations=rotations,
+        relinearization=relinearization,
+        conjugation=conjugation,
+        other=other,
+    )
+
+
+def check_key_coverage(
+    captured: CapturedFunction, uses: Mapping[str, frozenset[int]]
+) -> None:
+    """Raise :class:`ValueError` when a key material's layout does not cover the Q rows of a depth at which it is used (:meth:`fhelium.values.KeySwitchKey.covers`)."""
+
+    for symbol, depths in uses.items():
+        key = captured.materials.get(symbol)
+        if not isinstance(key, KeySwitchKey) or isinstance(
+            key, EncapsulationKey
+        ):
+            continue
+        for depth in sorted(depths):
+            rows = captured.config.q_bases[depth]
+            if not key.covers(rows):
+                raise ValueError(key_coverage_error(key, depth, rows))

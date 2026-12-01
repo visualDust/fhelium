@@ -230,7 +230,8 @@ at::Tensor lift_key_switch_digit(const at::Tensor& source,
                                  int64_t digit_index,
                                  const DigitSpan& span,
                                  const at::Tensor& out,
-                                 const at::Tensor& scratch) {
+                                 const at::Tensor& scratch,
+                                 bool skip_source_rows) {
   TORCH_CHECK_VALUE(digit_index >= 0 && digit_index < static_cast<int64_t>(
                                                           tables.digits.size()),
                     "Key-switch tables hold ",
@@ -278,7 +279,9 @@ at::Tensor lift_key_switch_digit(const at::Tensor& source,
                             source_normalizers,
                             source_reciprocals,
                             target_offsets,
-                            output);
+                            output,
+                            skip_source_rows ? span.start : 0,
+                            skip_source_rows ? span.stop - span.start : 0);
   return output;
 }
 

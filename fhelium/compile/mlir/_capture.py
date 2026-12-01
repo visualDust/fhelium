@@ -29,7 +29,7 @@ import math
 import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -62,6 +62,10 @@ from ._ir import (
     value_state,
 )
 
+if TYPE_CHECKING:
+    from ._svg_presentation import SvgPresentation, SvgTheme
+
+
 Path = tuple[tuple[str, object], ...]
 """Steps from the call arguments to a value: ``("index", i)``, ``("key", k)`` or ``("attr", name)``."""
 
@@ -86,6 +90,16 @@ class CapturedFunction:
     statistics: dict[str, float] = field(default_factory=dict)
     arguments: tuple[int, ...] = ()
     sources: dict[str, Path] = field(default_factory=dict)
+    calls: dict[str, Any] = field(default_factory=dict)
+    """The :class:`~._nested.NestedCall` of each ``fhelium_ckks.call`` callee."""
+    derived: list[Any] = field(default_factory=list)
+    """The :class:`~._nested.Derived` materials of the call sites."""
+    units: int = 0
+    """The calls of compiled callables captured inline although they are separate compilation units by default, which happens only with ``nested=False``."""
+    termwise: bool = True
+    """Whether the capture recorded an addition together with two plaintext products or two rotations, the term-wise sums that ``fhelium-recover-structured-sums`` recovers; lowering omits that pass otherwise."""
+    plaintext_sums: bool = True
+    """Whether the capture recorded a ``sum_plaintext_products`` with several plaintext operands, which ``fhelium-group-plaintext-operands`` gives as one operand; lowering omits that pass otherwise and when no term-wise sums are recovered."""
 
     @property
     def function(self) -> func.FuncOp:
@@ -128,6 +142,40 @@ class CapturedFunction:
 
     def to_text(self) -> str:
         return str(self.module)
+
+    def to_svg(
+        self,
+        path=None,
+        *,
+        function: str | None = None,
+        rank_direction: str = "TB",
+        presentation: SvgPresentation | None = None,
+        theme: SvgTheme | None = None,
+    ) -> str:
+        """Return the module's dataflow SVG and optionally write it to ``path``."""
+        from ._visualize import render_svg
+
+        return render_svg(
+            self,
+            path,
+            function=function,
+            rank_direction=rank_direction,
+            presentation=presentation,
+            theme=theme,
+        )
+
+    def to_eager_python(
+        self,
+        *,
+        entry_point: str = "generated_eager",
+        function: str | None = None,
+    ) -> str:
+        """Return editable Eager Python for the selected CKKS function."""
+        from ._eager_python import emit_eager_python
+
+        return emit_eager_python(
+            self, entry_point=entry_point, function=function
+        )
 
 
 class TracedValue:
@@ -555,8 +603,25 @@ class _Trace:
         device,
         sources: dict[int, Path],
         names: Mapping[int, str] | None = None,
+        parents: Sequence[Plaintext | CompressedPlaintext] = (),
+        nested: bool = True,
     ) -> None:
         self.context = context
+        # Record calls of compiled callables as calls of their specializations.
+        self.nested = nested
+        self.calls: dict[str, Any] = {}
+        self.derived: list[Any] = []
+        # id(specialization) -> (specialization, NestedCall, located sources, derived outputs and their sources)
+        self._called: dict[
+            int,
+            tuple[
+                Any,
+                Any,
+                dict[str, Path],
+                dict[str, frozenset[str]],
+                dict[str, Any],
+            ],
+        ] = {}
         self.engine = engine
         self.config = engine.config
         self.device = device
@@ -574,7 +639,13 @@ class _Trace:
             tuple[int, str], tuple[str, ir.Type, object]
         ] = {}
         self._counts: dict[str, int] = {}
+        self.units = 0
+        # Recorded additions, plaintext products and rotations.
+        self.termwise = [0, 0, 0]
+        self.plaintext_sums = False
         self._sources = sources
+        # Plaintexts supplied by the arguments and the batch items derived from them, whose views read their storage.
+        self._parents: list[Plaintext | CompressedPlaintext] = list(parents)
         # id(Tensor) -> (weakref, node, result index) of recorded results.
         self.produced: dict[int, tuple[weakref.ref, _Node, int]] = {}
         # id(Tensor) -> (weakref, copy) of fixed Tensors before their first recorded write.
@@ -667,8 +738,60 @@ class _Trace:
                 and self._producer(value) is not None
             ):
                 return self.tensor(value)
+            if (
+                isinstance(value, (Plaintext, CompressedPlaintext))
+                and id(value) not in self._sources
+            ):
+                derived = self._batch_item(value)
+                if derived is not None:
+                    return derived
             found = self._material(value)
         return found
+
+    def _batch_item(
+        self, value: Plaintext | CompressedPlaintext
+    ) -> ir.Value | None:
+        """Record ``value`` as ``select_batch`` of the argument plaintext whose batch item view it is, such as an item of ``unbind_batch``, or return None.
+
+        The item then follows the argument: a later call that passes another plaintext of the same layout reruns the preparation on it.
+        """
+
+        tensors = value._resident_tensors
+        for parent in self._parents:
+            if type(parent) is not type(value):
+                continue
+            owned = parent._resident_tensors
+            if len(owned) != len(tensors) or (
+                owned[0].untyped_storage().data_ptr()
+                != tensors[0].untyped_storage().data_ptr()
+            ):
+                continue
+            offset = tensors[0].storage_offset() - owned[0].storage_offset()
+            for dim in range(len(parent.batch_shape)):
+                stride = owned[0].stride(dim)
+                if stride <= 0 or offset % stride:
+                    continue
+                index = int(offset // stride)
+                if not 0 <= index < owned[0].shape[dim] or not all(
+                    _same_view(item.select(dim, index), tensor)
+                    for item, tensor in zip(owned, tensors, strict=True)
+                ):
+                    continue
+                selected = parent.select_batch(index, dim=dim)
+                if self._value_type(selected) != self._value_type(value):
+                    continue
+                result = ck.SelectBatchOp(
+                    self.operand(parent), index, dim=dim
+                ).result
+                self._material_values[id(value)] = result
+                self._parents.append(value)
+                return result
+        return None
+
+    def _value_type(self, value: Plaintext | CompressedPlaintext) -> ir.Type:
+        if isinstance(value, CompressedPlaintext):
+            return self.compressed_type(value)
+        return self.plaintext_type(value)
 
     def _fixed_operand(self, tensor: torch.Tensor) -> ir.Value:
         found = self._material_values.get(id(tensor))
@@ -787,6 +910,9 @@ class _Trace:
         self, op: type, *operands: object, **attributes: object
     ) -> TracedValue:
         values = [self.operand(operand) for operand in operands]
+        kind = _TERMWISE.get(op)
+        if kind is not None:
+            self.termwise[kind] += 1
         return TracedValue(
             self, op(*values, **attributes).result, _device_of(operands)
         )
@@ -831,6 +957,289 @@ class _Trace:
             ).result,
             value._device,
         )
+
+    def call(
+        self, function: Any, leaves: tuple[object, ...], structure: object
+    ) -> object:
+        """Record a call of the compiled callable ``function`` with the argument ``leaves`` as one ``fhelium_ckks.call`` of the specialization of their signature and return its traced results, or NotImplemented when the call is inlined.
+
+        The specialization is found or prepared for sample Ciphertexts of the traced arguments' states (:meth:`~fhelium.compile.CompiledCallable._nested`). The operands are the Ciphertext arguments followed by the materials that vary between call sites: the specialization's materials located in the arguments, bound to this call's objects, and its prepared materials derived from them, which this call site prepares from its objects (:class:`~._nested.Derived`).
+        """
+        from ._nested import (
+            Derived,
+            NestedCall,
+            dependencies,
+            external_callee,
+            layout,
+            suspended,
+        )
+        from ._prepare import _resolve
+
+        if not self.nested or self._scope is not None:
+            self.units += not self.nested
+            return NotImplemented
+        samples = list(leaves)
+        device = None
+        for index, leaf in enumerate(leaves):
+            if type(leaf) is not TracedValue:
+                if (
+                    isinstance(leaf, torch.Tensor)
+                    and self._producer(leaf) is not None
+                ):
+                    return NotImplemented
+                continue
+            state = leaf._read()
+            if (
+                state.kind != "ciphertext"
+                or state.depth < 0
+                or state.scale == 0
+            ):
+                return NotImplemented
+            device = device or leaf.device
+            prime_ids = leaf.prime_ids
+            samples[index] = Ciphertext._from_fields(
+                data=torch.empty(
+                    (
+                        state.component_count,
+                        *state.batch_shape,
+                        len(prime_ids),
+                        self.config.N,
+                    ),
+                    dtype=self.engine.dtype,
+                    device=leaf.device,
+                ),
+                depth=state.depth,
+                scale=state.scale,
+                prime_ids=prime_ids,
+                polynomial_domain=cast(Any, state.polynomial_domain),
+                modulus_basis=cast(Any, state.modulus_basis),
+                residue_representation=cast(Any, state.residue_representation),
+                engine=self.engine,
+            )
+        with suspended(self.engine):
+            specialization = function._nested(tuple(samples), structure)
+        found = self._called.get(id(specialization))
+        if found is None:
+            located = {
+                symbol: path
+                for symbol, (
+                    root,
+                    path,
+                ) in specialization.guard.locations.items()
+                if root == "arguments"
+            }
+            preparation = specialization.preparation
+            derived = {
+                output: sources & located.keys()
+                for output, sources in (
+                    {} if preparation is None else dependencies(preparation)
+                ).items()
+                if not sources.isdisjoint(located)
+            }
+            sited = located.keys() | derived.keys()
+            # Plaintext tables of varying members vary with them; the call
+            # site passes a table of its own materials.
+            groups = {
+                item["symbol"]: item
+                for kind, item, _ in specialization.recipes
+                if kind == "plaintexts"
+                and not sited.isdisjoint(cast(Any, item)["members"])
+            }
+            varying = tuple(
+                j
+                for j, (kind, item, _) in enumerate(specialization.recipes)
+                if (kind == "material" and item in sited)
+                or (
+                    kind == "plaintexts" and cast(Any, item)["symbol"] in groups
+                )
+            )
+            # Operand index of each varying material.
+            order: dict[str, int] = {}
+            operands = []
+            for j in varying:
+                kind, item, position = specialization.recipes[j]
+                name = (
+                    cast(Any, item)["symbol"] if kind == "plaintexts" else item
+                )
+                index = order.setdefault(cast(str, name), len(order))
+                operands.append((index, position))
+            symbols = list(order)
+            ordinal = len(self.calls)
+            name = getattr(function, "__qualname__", type(function).__name__)
+            results = getattr(specialization.compiled, "linked", None)
+            nested = NestedCall(
+                symbol=f"nested_{ordinal}",
+                name=f"{name}/{ordinal}",
+                specialization=specialization,
+                ciphertexts=len(specialization.positions),
+                varying=varying,
+                operands=tuple(operands),
+                arguments=(
+                    *(
+                        layout(cast(Ciphertext, samples[i]).data)
+                        for i in specialization.positions
+                    ),
+                    *(
+                        layout(cast(torch.Tensor, specialization.constants[j]))
+                        for j in varying
+                    ),
+                ),
+                results=tuple(
+                    (
+                        tuple(tensor.shape),
+                        tuple(tensor.stride()),
+                        tensor.dtype,
+                        cast(torch.device, device),
+                    )
+                    for tensor in results.result_layouts
+                )
+                if results is not None
+                else tuple(
+                    _contiguous(
+                        (
+                            state.component_count,
+                            *state.batch_shape,
+                            len(self.config.q_prime_ids(state.depth)),
+                            self.config.N,
+                        ),
+                        self.engine.dtype,
+                        cast(torch.device, device),
+                    )
+                    for _, state in specialization.results.outputs
+                ),
+                callee=external_callee(specialization, varying),
+                types=tuple(
+                    str(self.ciphertext_type(cast(Ciphertext, samples[i])))
+                    for i in specialization.positions
+                ),
+            )
+            self.calls[nested.symbol] = nested
+            found = self._called[id(specialization)] = (
+                specialization,
+                (nested, tuple(symbols)),
+                located,
+                derived,
+                groups,
+            )
+        specialization, (nested, symbols), located, derived, groups = found
+        objects = {
+            symbol: _resolve(leaves, path) for symbol, path in located.items()
+        }
+        if any(type(value) is TracedValue for value in objects.values()):
+            return NotImplemented
+        values: dict[str, ir.Value] = {}
+        if derived:
+            sources: dict[str, str] = {}
+            for symbol in set().union(*derived.values()):
+                value = self.operand(objects[symbol])
+                outer = self._symbols.get(id(objects[symbol]))
+                if (
+                    outer is None
+                    or ir.OpResult(value).owner.operation.name
+                    != "fhelium_ckks.material"
+                ):
+                    return NotImplemented
+                sources[symbol] = outer
+            with suspended(self.engine):
+                fresh = specialization.preparation.run(
+                    self.engine, {**specialization.materials, **objects}
+                )
+            outputs = {}
+            for symbol in derived:
+                values[symbol] = self._material(fresh[symbol])
+                outputs[symbol] = self._symbols[id(fresh[symbol])]
+            # The other inputs of the preparation are the specialization's
+            # held materials; the call site's sources are bound by the caller.
+            bound = specialization.materials
+            self.derived.append(
+                Derived(
+                    specialization.preparation,
+                    {
+                        symbol: bound[symbol]
+                        for symbol in specialization.preparation.inputs
+                        if symbol not in sources
+                    },
+                    sources,
+                    outputs,
+                )
+            )
+        for symbol in symbols:
+            if symbol not in values and symbol not in groups:
+                values[symbol] = self.operand(objects[symbol])
+        for symbol in symbols:
+            if symbol in groups:
+                table = self._plaintext_table(
+                    groups[symbol],
+                    lambda member: (
+                        values[member]
+                        if member in values
+                        else self.operand(
+                            objects[member]
+                            if member in objects
+                            else specialization.materials[member]
+                        )
+                    ),
+                )
+                if table is None:
+                    return NotImplemented
+                values[symbol] = table
+        operands = [
+            self.operand(leaves[i]) for i in specialization.positions
+        ] + [values[symbol] for symbol in symbols]
+        states = [state for _, state in specialization.results.outputs]
+        op = ir.Operation.create(
+            "fhelium_ckks.call",
+            results=[
+                ciphertext_type(
+                    self.chain,
+                    depth=state.depth,
+                    scale=state.scale,
+                    polynomial_domain=state.polynomial_domain,
+                    residue_representation=state.residue_representation,
+                    component_count=state.component_count,
+                    modulus_basis=state.modulus_basis,
+                    batch_shape=tuple(state.batch_shape),
+                )
+                for state in states
+            ],
+            operands=operands,
+            attributes={"callee": ir.StringAttr.get(nested.symbol)},
+        )
+        results = [TracedValue(self, value, device) for value in op.results]
+        return _rebuild(specialization.results.structure, results)
+
+    def _plaintext_table(
+        self, group: Mapping[str, Any], member: Callable[[str], ir.Value]
+    ) -> ir.Value | None:
+        """A material of the plaintext table ``group`` of a called specialization (:func:`._link.plaintext_group`) whose members are the call site's materials that ``member`` returns for the callee's member symbols, or None when one is not a material."""
+
+        members = []
+        for symbol in dict.fromkeys(group["members"]):
+            owner = ir.OpResult(member(symbol)).owner
+            if owner.name != "fhelium_ckks.material":
+                return None
+            members.append(symbol)
+        outer = {
+            symbol: ir.StringAttr(
+                ir.OpResult(member(symbol)).owner.attributes["symbol"]
+            )
+            for symbol in members
+        }
+        op = ck.MaterialOp(
+            ir.Type.parse(group["type"], self.context),
+            self._symbol("plaintexts"),
+        )
+        op.operation.attributes["members"] = ir.ArrayAttr.get(
+            [outer[symbol] for symbol in group["members"]]
+        )
+        op.operation.attributes["items"] = ir.DenseI64ArrayAttr.get(
+            list(group["items"])
+        )
+        op.operation.attributes["layout"] = ir.StringAttr.get(group["layout"])
+        op.operation.attributes["groups"] = ir.IntegerAttr.get(
+            ir.IntegerType.get_signless(64), group["groups"]
+        )
+        return op.result
 
     def _group(self, group: object) -> object:
         """The process-group material of ``group``; None binds the default group when the function runs."""
@@ -899,7 +1308,15 @@ def _unary(op: type) -> Callable[..., TracedValue]:
 
 def _binary(op: type) -> Callable[..., TracedValue]:
     def handler(trace, lhs, rhs, *, inplace=False):
-        return _result(lhs, trace.emit(op, lhs, rhs), inplace)
+        result = trace.emit(op, lhs, rhs)
+        # The result batch shape broadcasts both operands; an in-place lhs
+        # already has it.
+        if inplace and lhs.batch_shape != result.batch_shape:
+            raise ValueError(
+                f"In-place {op.OPERATION_NAME} requires lhs batch shape "
+                f"{tuple(result.batch_shape)}, got {tuple(lhs.batch_shape)}"
+            )
+        return _result(lhs, result, inplace)
 
     return handler
 
@@ -938,9 +1355,7 @@ def _prepare_compressed(
     value = _message(trace, message, device)
     shape = ir.RankedTensorType(value.type).shape
     period = shape[-1] if shape else 1
-    unique = periodic_extent(
-        period, trace.config.N, trace.config.galois_generator
-    )
+    unique = periodic_extent(period, trace.config.N)
     return TracedValue(
         trace,
         ck.PrepareCompressedOp(
@@ -1040,6 +1455,8 @@ def _rotate_many_with_keys(
     basis_conversion="exact",
 ):
     keys = list(keys)
+    if use_hoisting and value.polynomial_domain == "ntt":
+        value = trace.emit(ck.FromNttOp, value)
     source = trace.operand(value)
     op = ck.RotateManyOp(
         source,
@@ -1121,10 +1538,12 @@ def _sum_plaintext_products(
         attributes["implementation"] = implementation
     if term_chunk_size is not None:
         attributes["term_chunk_size"] = term_chunk_size
+    plaintexts = values(plaintexts)
+    trace.plaintext_sums |= len(plaintexts) > 1
     return TracedValue(
         trace,
         ck.SumPlaintextProductsOp(
-            values(ciphertexts), values(plaintexts), **attributes
+            values(ciphertexts), plaintexts, **attributes
         ).result,
         _device_of(tuple(ciphertexts)),
     )
@@ -1199,22 +1618,56 @@ def _sum_plaintext_product_groups(
             return [trace.operand(item) for item in items]
         return [trace.operand(items)]
 
+    def row_values(row):
+        # A batched row enumerates its terms along its first batch axis.
+        if not isinstance(row, (list, tuple)) and row.batch_shape:
+            return [
+                trace.emit(ck.SelectBatchOp, row, index=index, dim=0).value
+                for index in range(row.batch_shape[0])
+            ]
+        return values(row)
+
     ciphertexts = _ciphertext_terms(ciphertexts)
-    rows = [values(row) for row in plaintext_groups]
+    rows = [row_values(row) for row in plaintext_groups]
     attributes: dict[str, Any] = {"group_count": len(rows)}
     if implementation is not None:
         attributes["implementation"] = implementation
     if term_chunk_size is not None:
         attributes["term_chunk_size"] = term_chunk_size
     sources = tuple(ciphertexts)
+    plaintexts = [value for row in rows for value in row]
+    trace.plaintext_sums |= len(plaintexts) > 1
     return TracedValue(
         trace,
         ck.SumPlaintextProductsOp(
             values(ciphertexts),
-            [value for row in rows for value in row],
+            plaintexts,
             **attributes,
         ).result,
         _device_of(sources),
+    )
+
+
+def _sum_integer_scalar_products(
+    trace, ciphertexts, weights, *, weight_scale=1.0, weight_bits=None
+):
+    sources = (
+        list(ciphertexts)
+        if isinstance(ciphertexts, (list, tuple))
+        else [ciphertexts]
+    )
+    weights = torch.as_tensor(weights, dtype=torch.int64).to(sources[0].device)
+    attributes: dict[str, Any] = {"weight_scale": float(weight_scale)}
+    if weight_bits is not None:
+        attributes["weight_bits"] = int(weight_bits)
+    return TracedValue(
+        trace,
+        ck.SumIntegerScalarProductsOp(
+            [trace.operand(value) for value in sources],
+            trace.operand(weights),
+            **attributes,
+        ).result,
+        _device_of(tuple(sources)),
     )
 
 
@@ -1453,12 +1906,25 @@ def _reinterpret(
     )
 
 
+# Operations of term-wise sums: additions (0), plaintext products (1) and
+# rotations (2). Logical products count whatever their operands are.
+_TERMWISE: dict[type, int] = {
+    ck.AddOp: 0,
+    lg.AddOp: 0,
+    ck.MultiplyPlaintextOp: 1,
+    lg.MultiplyOp: 1,
+    ck.RotateOp: 2,
+    lg.RollOp: 2,
+}
+
+
 _HANDLERS: dict[str, Callable[..., object]] = {
     "reinterpret_at_scale": _reinterpret,
     "iter_rotations_with_keys": _iter_rotations_with_keys,
     "validate_ciphertext": _validate_ciphertext,
     "sum_rotations": _sum_rotations,
     "sum_plaintext_product_groups": _sum_plaintext_product_groups,
+    "sum_integer_scalar_products": _sum_integer_scalar_products,
     "multiply_by_monomial": _multiply_by_monomial,
     "rotate_by_step": _rotate_by_step,
     "rotate_many_by_steps": _rotate_many_by_steps,
@@ -1512,18 +1978,58 @@ _SOURCE_TYPES = (
 
 
 def _locate(
-    value: object, path: Path, found: dict[int, Path], depth: int = 0
+    value: object,
+    path: Path,
+    found: dict[int, Path],
+    plaintexts: list[Plaintext | CompressedPlaintext],
+    depth: int = 0,
 ) -> None:
-    """Record the paths of the material values reachable from the arguments."""
+    """Record the paths of the material values reachable from the arguments and collect the batched plaintexts among them."""
 
     if isinstance(value, _SOURCE_TYPES):
         found.setdefault(id(value), path)
+        if (
+            isinstance(value, (Plaintext, CompressedPlaintext))
+            and value.batch_shape
+        ):
+            plaintexts.append(value)
     elif depth < 4 and isinstance(value, (tuple, list)):
         for index, item in enumerate(value):
-            _locate(item, (*path, ("index", index)), found, depth + 1)
+            _locate(
+                item, (*path, ("index", index)), found, plaintexts, depth + 1
+            )
     elif depth < 4 and isinstance(value, dict):
         for key, item in value.items():
-            _locate(item, (*path, ("key", key)), found, depth + 1)
+            _locate(item, (*path, ("key", key)), found, plaintexts, depth + 1)
+
+
+def _same_view(expected: torch.Tensor, tensor: torch.Tensor) -> bool:
+    return bool(
+        expected.shape == tensor.shape
+        and expected.stride() == tensor.stride()
+        and expected.storage_offset() == tensor.storage_offset()
+        and expected.dtype == tensor.dtype
+    )
+
+
+def _contiguous(
+    shape: tuple[int, ...], dtype: torch.dtype, device: torch.device
+) -> tuple[tuple[int, ...], tuple[int, ...], torch.dtype, torch.device]:
+    strides = []
+    step = 1
+    for size in reversed(shape):
+        strides.append(step)
+        step *= size
+    return shape, tuple(reversed(strides)), dtype, device
+
+
+def _rebuild(structure: object, results: Sequence[TracedValue]) -> object:
+    """The output structure ``structure`` of result indices with ``results``."""
+    if isinstance(structure, int):
+        return results[structure]
+    return type(cast(Any, structure))(
+        _rebuild(item, results) for item in cast(Any, structure)
+    )
 
 
 def _flatten(value: object, results: list[TracedValue]) -> Any:
@@ -1545,6 +2051,7 @@ def capture(
     context: ir.Context | None = None,
     name: str = "entry",
     names: Mapping[int, str] | None = None,
+    nested: bool = True,
 ) -> CapturedFunction:
     """Call ``function(*arguments)`` once and record its Engine calls.
 
@@ -1552,7 +2059,9 @@ def capture(
     state; other arguments are passed unchanged, and the values that the
     function consumes from them become located materials. ``names`` maps
     ``id(material)`` to the symbol that material receives instead of a
-    generated one.
+    generated one. With ``nested``, calls of compiled callables that are not
+    inlined record calls of their specializations (:meth:`_Trace.call`);
+    otherwise those callables are inlined.
     """
 
     context = context or create_context()
@@ -1564,11 +2073,14 @@ def capture(
         None,
     )
     sources: dict[int, Path] = {}
+    plaintexts: list[Plaintext | CompressedPlaintext] = []
     for index, argument in enumerate(arguments):
         if index not in positions:
-            _locate(argument, (("index", index),), sources)
+            _locate(argument, (("index", index),), sources, plaintexts)
     with context, ir.Location.unknown(context):
-        trace = _Trace(context, engine, device, sources, names)
+        trace = _Trace(
+            context, engine, device, sources, names, plaintexts, nested
+        )
         module = trace.module = ir.Module.create()
         input_types = [
             trace.ciphertext_type(arguments[i])  # type: ignore[arg-type]
@@ -1609,4 +2121,10 @@ def capture(
         name=name,
         arguments=positions,
         sources=trace.located,
+        calls=trace.calls,
+        derived=trace.derived,
+        units=trace.units,
+        termwise=bool(trace.termwise[0])
+        and max(trace.termwise[1], trace.termwise[2]) >= 2,
+        plaintext_sums=trace.plaintext_sums,
     )

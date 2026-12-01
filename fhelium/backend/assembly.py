@@ -45,6 +45,7 @@ from .rns.moddown import NativeModDownImplementation
 from .rns.key_product import NativeKeySwitchDigitProductImplementation
 from .rns.automorphism import NativeCoefficientAutomorphismImplementation
 from .rns.rescale import NativeRescaleImplementation
+from .rns.scalar_products import IntegerScalarProductsImplementation
 from .ntt.operations import NativeNttImplementation
 from .ntt.automorphism import NativeNttAutomorphismImplementation
 from .rns.operations import (
@@ -135,6 +136,7 @@ def create_builtin_operation_registry(
             NativeScalarArithmeticImplementation(),
             NativeEncryptImplementation(),
             NativeDecryptImplementation(),
+            IntegerScalarProductsImplementation(),
         )
     )
 

@@ -257,19 +257,18 @@ at::Tensor stochastic_round(const at::Tensor& seed,
               " requires float64 values");
   TORCH_CHECK(word_stride >= 1, operation, " requires word_stride >= 1");
   const auto source = values.contiguous();
-  auto out = at::empty(values.sizes(), seed.options());
+  auto out = at::empty(values.sizes(), seed.options().dtype(at::kDouble));
   const detail_ops::StochasticRoundSampler sampler{
       source.const_data_ptr<double>(), word_stride};
   if (word_stride == 1) {
     run(seed,
         sampler,
-        detail_ops::DirectOutput<int64_t>{out.data_ptr<int64_t>()},
+        detail_ops::DirectOutput<double>{out.data_ptr<double>()},
         source.numel());
   } else {
     run(seed,
         sampler,
-        detail_ops::StridedOutput<int64_t>{out.data_ptr<int64_t>(),
-                                           word_stride},
+        detail_ops::StridedOutput<double>{out.data_ptr<double>(), word_stride},
         source.numel() * word_stride);
   }
   return out;
@@ -299,10 +298,10 @@ at::Tensor expand_seeded_key(const at::Tensor& seed_rows,
               " requires int32 or int64 row moduli [limb] on the seed device");
   const int64_t rows = moduli.size(0);
   const int64_t digits = seed_rows.size(0);
-  TORCH_CHECK(rows < core::kSeededKeyIndexLimit &&
-                  digits < core::kSeededKeyIndexLimit,
-              operation,
-              " requires fewer than 2^16 rows and digits");
+  TORCH_CHECK(
+      rows < core::kSeededKeyIndexLimit && digits < core::kSeededKeyIndexLimit,
+      operation,
+      " requires fewer than 2^16 rows and digits");
   TORCH_CHECK(ring_dimension > 0 &&
                   ring_dimension % core::kSeededKeyCoefficientsPerCall == 0 &&
                   ring_dimension / 4 <= core::kSeededKeySegmentLimit,

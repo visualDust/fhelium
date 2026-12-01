@@ -307,7 +307,9 @@ struct PlaceCkksManagementPass
         auto written = cast<CiphertextType>(op.getResult(0).getType());
         FailureOr<bool> pending = placeLogical(&op);
         if (failed(pending)) return signalPassFailure();
-        op.getResult(0).setType(pendingType(&op));
+        // The pending state keeps the inferred broadcast batch shape.
+        op.getResult(0).setType(
+            withBatch(pendingType(&op), written.getBatchShape()));
         // Results without a pending rescale are ordinary values.
         if (*pending || explicitOps)
           values[op.getResult(0)] = Managed{op.getResult(0), *pending, written};

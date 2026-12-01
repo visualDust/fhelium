@@ -83,7 +83,8 @@ def test_provisioned_keys_serve_an_engine_without_secret_key():
     x = _message(client, 6, "cpu")
     keys = client.create_keys(
         EvaluationKeyRequirements(
-            rotation_steps=frozenset({1, 4}), requires_relinearization=True
+            rotations={1: frozenset({0}), 4: frozenset({0})},
+            relinearization=frozenset({0}),
         ),
         device="cpu",
     )

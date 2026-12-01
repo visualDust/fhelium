@@ -1,5 +1,5 @@
 // Python extension for the FHElium compiler: dialect and pass registration
-// and the key-requirement analysis.
+// and the key-use analysis.
 // Type constructors live in _fhelium_ckks_types.
 
 #include "fhelium-compiler-c/Analysis.h"
@@ -13,6 +13,7 @@
 #include "mlir/Bindings/Python/Nanobind.h"
 #include "mlir/Bindings/Python/NanobindAdaptors.h"
 
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
@@ -41,20 +42,20 @@ NB_MODULE(_fhelium_compiler, m) {
     fheliumRegisterCompilerPasses();
   });
   m.def(
-      "required_keys",
+      "key_uses",
       [](MlirOperation op) {
-        std::vector<std::string> found;
-        fheliumRequiredKeys(
+        std::vector<std::pair<std::string, int64_t>> found;
+        fheliumKeyUses(
             op,
-            [](MlirStringRef text, void* data) {
-              static_cast<std::vector<std::string>*>(data)->emplace_back(
-                  text.data, text.length);
+            [](MlirStringRef symbol, int64_t depth, void* data) {
+              static_cast<std::vector<std::pair<std::string, int64_t>>*>(data)
+                  ->emplace_back(std::string(symbol.data, symbol.length),
+                                 depth);
             },
             &found);
         return found;
       },
       nb::arg("operation"),
-      "Key requirements of the operations nested in `operation`: "
-      "\"relinearization\", \"conjugation\", \"rotation:<step>\" and "
-      "\"role:<role>\".");
+      "(symbol, depth) pairs of the key materials nested in `operation` and "
+      "the depths of the key switches that use them, sorted.");
 }

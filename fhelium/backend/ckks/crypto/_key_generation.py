@@ -22,7 +22,7 @@ from fhelium.values import (
     SecretKey,
     SeedSpec,
 )
-from ..rotation._galois import rotation_galois_element
+from fhelium.utils.rotation import rotation_galois_element
 from fhelium.errors import (
     PolynomialDomainError,
     ResidueRepresentationError,
@@ -35,7 +35,12 @@ from fhelium.backend.rns.context import RnsContext
 from fhelium.backend.rns.decomposition import _partition_q_digits
 from fhelium.backend.rns.layout import RnsLayout
 from fhelium.values._validation import validate_prime_ids
-from fhelium.backend.random.stream import RandomStream, advance_
+from fhelium.backend.random.stream import (
+    RandomStream,
+    advance_,
+    expand_seed_rows,
+    seed_rows,
+)
 
 _KeySwitchArguments: TypeAlias = tuple[
     list[torch.Tensor | None],
@@ -449,6 +454,7 @@ class CkksKeyGenerator:
         *,
         modulus_basis: ModulusBasis = "Q",
         uniform_component: torch.Tensor | None = None,
+        uniform_seed: torch.Tensor | None = None,
         error_coefficients: torch.Tensor | None = None,
     ) -> PublicKey:
         r"""Generate ``(k_0,k_1)`` satisfying $k_0+k_1s=e$ modulo the basis.
@@ -458,7 +464,10 @@ class CkksKeyGenerator:
         and optional sampled uniform/error coefficients are read-only and
         never alias the returned stacked tensor. When error coefficients are
         omitted, the generator samples its configured discrete Gaussian.
-        Each sampled component consumes one nonce, error first.
+        Each sampled component consumes one nonce, error first. A
+        ``uniform_seed`` ``[5]`` sets $k_1$ to the expansion of its seed row
+        $(w_0,\ldots,w_3,\mathrm{id},0)$ on the key rows, and the key
+        carries that seed.
         """
 
         if modulus_basis not in ("Q", "QP"):
@@ -490,9 +499,28 @@ class CkksKeyGenerator:
                 raise ValueError(
                     "Public-key error coefficients are on another device"
                 )
-        tables = resources.tables(
-            resources.rns_context.rns_layout.prime_ids(0, include_p=include_p)
+        key_rows = resources.rns_context.rns_layout.prime_ids(
+            0, include_p=include_p
         )
+        seed: dict[str, object] = {}
+        if uniform_seed is not None:
+            if uniform_component is not None:
+                raise ValueError(
+                    "Give either a uniform component or a uniform seed"
+                )
+            rows = seed_rows(uniform_seed.to(resources.device), 1)
+            spec = SeedSpec(
+                moduli=tuple(resources.config.moduli[i] for i in key_rows)
+            )
+            uniform_component = expand_seed_rows(
+                rows,
+                spec.moduli,
+                resources.config.N,
+                resources.rns_context.dtype,
+                spec.rounds,
+            )[0]
+            seed = {"seed": rows, "seed_spec": spec}
+        tables = resources.tables(key_rows)
         public_key_data = ckks_ops.create_public_key(
             secret_key.data,
             table_slots("ring", tables),
@@ -512,6 +540,7 @@ class CkksKeyGenerator:
             polynomial_domain="ntt",
             modulus_basis=modulus_basis,
             residue_representation="montgomery",
+            **seed,  # type: ignore[arg-type]
         )
 
     def _key_switch_layout(
@@ -524,8 +553,12 @@ class CkksKeyGenerator:
         source_multiplier: int,
         uniform_component_by_key_digit: torch.Tensor | None,
         error_coefficients_by_key_digit: torch.Tensor | None,
+        uniform_seed: torch.Tensor | None = None,
     ) -> tuple[_KeySwitchArguments, _KeySwitchKeyLayout]:
-        """Select the key rows and digits; return native arguments and metadata."""
+        """Select the key rows and digits; return native arguments and metadata.
+
+        A ``uniform_seed`` ``[5]`` becomes the digits' uniform components on the key rows and the seed of the returned layout.
+        """
         metadata = key_switch_key_layout(
             resources.config,
             resources.rns_context.rns_layout,
@@ -547,6 +580,38 @@ class CkksKeyGenerator:
                 f"[{len(digit_prime_ids)}, {resources.config.N}]"
             )
         all_rows = resources.rns_context.rns_layout.prime_ids(0, include_p=True)
+        if uniform_seed is not None:
+            if uniform_component_by_key_digit is not None:
+                raise ValueError(
+                    "Give either uniform components or a uniform seed"
+                )
+            key_rows = metadata["prime_ids"]
+            rows = seed_rows(
+                uniform_seed.to(resources.device), len(digit_prime_ids)
+            )
+            spec = SeedSpec(
+                moduli=tuple(resources.config.moduli[i] for i in key_rows)
+            )
+            expanded = expand_seed_rows(
+                rows,
+                spec.moduli,
+                resources.config.N,
+                resources.rns_context.dtype,
+                spec.rounds,
+            )
+            uniform_component_by_key_digit = expanded.new_zeros(
+                (len(digit_prime_ids), len(all_rows), resources.config.N)
+            )
+            uniform_component_by_key_digit.index_copy_(
+                1,
+                torch.tensor(
+                    [all_rows.index(i) for i in key_rows],
+                    device=resources.device,
+                ),
+                expanded,
+            )
+            metadata["seed"] = rows
+            metadata["seed_spec"] = spec
         tables = {
             **resources.tables(all_rows),
             "source_product": resources.source_product(
@@ -582,7 +647,9 @@ class CkksKeyGenerator:
             resources.rng.seed,
             (arguments[-2] is None) + digits * (arguments[-1] is None),
         )
-        if seed is not None:
+        if "seed" in metadata:
+            seed = metadata["seed"]
+        elif seed is not None:
             metadata = {
                 **metadata,
                 "seed": seed,
@@ -603,6 +670,7 @@ class CkksKeyGenerator:
         source_depth: int = 0,
         source_multiplier: int = 1,
         error_coefficients_by_key_digit: torch.Tensor | None = None,
+        uniform_seed: torch.Tensor | None = None,
     ) -> KeySwitchKey:
         r"""Create a hybrid-RNS key from source to destination secret relation.
 
@@ -642,6 +710,7 @@ class CkksKeyGenerator:
             source_multiplier=source_multiplier,
             uniform_component_by_key_digit=uniform_component_by_key_digit,
             error_coefficients_by_key_digit=error_coefficients_by_key_digit,
+            uniform_seed=uniform_seed,
         )
         result = ckks_ops.create_key_switch_key(
             source_secret_key.data, destination_secret_key.data, *arguments
@@ -709,6 +778,8 @@ class CkksKeyGenerator:
         source_depth: int = 0,
         digit_prime_ids: tuple[tuple[int, ...], ...] | None = None,
         p_prime_ids: tuple[int, ...] | None = None,
+        uniform_component_by_key_digit: torch.Tensor | None = None,
+        uniform_seed: torch.Tensor | None = None,
     ) -> RelinearizationKey:
         r"""Return QP key material that switches the $s^2$ phase term to $s$.
 
@@ -727,8 +798,9 @@ class CkksKeyGenerator:
             digit_prime_ids=digit_prime_ids,
             p_prime_ids=p_prime_ids,
             source_multiplier=1,
-            uniform_component_by_key_digit=None,
+            uniform_component_by_key_digit=uniform_component_by_key_digit,
             error_coefficients_by_key_digit=None,
+            uniform_seed=uniform_seed,
         )
         result = ckks_ops.create_relinearization_key(
             secret_key.data, *arguments
@@ -750,6 +822,7 @@ class CkksKeyGenerator:
         source_depth: int = 0,
         digit_prime_ids: tuple[tuple[int, ...], ...] | None = None,
         p_prime_ids: tuple[int, ...] | None = None,
+        uniform_seed: torch.Tensor | None = None,
     ) -> RotationKey:
         r"""Construct QP key material from $\sigma_g(s)$ back to $s$.
 
@@ -776,14 +849,11 @@ class CkksKeyGenerator:
             source_multiplier=1,
             uniform_component_by_key_digit=uniform_component_by_key_digit,
             error_coefficients_by_key_digit=None,
+            uniform_seed=uniform_seed,
         )
         result = ckks_ops.create_galois_key(
             secret_key.data,
-            rotation_galois_element(
-                resources.config.N,
-                rotation_step,
-                resources.config.galois_generator,
-            ),
+            rotation_galois_element(resources.config.N, rotation_step),
             *arguments,
         )
         return cast(
@@ -806,6 +876,8 @@ class CkksKeyGenerator:
         source_depth: int = 0,
         digit_prime_ids: tuple[tuple[int, ...], ...] | None = None,
         p_prime_ids: tuple[int, ...] | None = None,
+        uniform_component_by_key_digit: torch.Tensor | None = None,
+        uniform_seed: torch.Tensor | None = None,
     ) -> ConjugationKey:
         r"""Construct QP key material from $\sigma_{2N-1}(s)$ back to $s$.
 
@@ -824,8 +896,9 @@ class CkksKeyGenerator:
             digit_prime_ids=digit_prime_ids,
             p_prime_ids=p_prime_ids,
             source_multiplier=1,
-            uniform_component_by_key_digit=None,
+            uniform_component_by_key_digit=uniform_component_by_key_digit,
             error_coefficients_by_key_digit=None,
+            uniform_seed=uniform_seed,
         )
         result = ckks_ops.create_galois_key(
             secret_key.data, 2 * resources.config.N - 1, *arguments

@@ -83,7 +83,9 @@ class RnsContext:
         self.q_row_stop = len(self.rns_layout.prime_ids(0))
 
         self._build_parameter_store()
-        self._integer_scalar_parameters: dict[int, torch.Tensor] = {}
+        self._integer_scalar_parameters: dict[
+            tuple[int, tuple[int, ...] | None], torch.Tensor
+        ] = {}
 
     @property
     def basis_count(self) -> int:
@@ -95,18 +97,23 @@ class RnsContext:
     # Arrange according to partitioning scheme input variables, and copy to GPUs for fast access.
     # -------------------------------------------------------------------------------------------------
 
-    def integer_scalar_parameters(self, scalar: int) -> torch.Tensor:
-        r"""Return the reusable QP row vector $kR \bmod q_i$ for integer $k$."""
-
-        parameters = self._integer_scalar_parameters.get(scalar)
+    def integer_scalar_parameters(
+        self, scalar: int, prime_ids: tuple[int, ...] | None = None
+    ) -> torch.Tensor:
+        r"""Return the cached row vector $kR \bmod q_i$ for integer $k$ in ``prime_ids`` order, or full QP order when omitted."""
+        key = (scalar, prime_ids)
+        parameters = self._integer_scalar_parameters.get(key)
         if parameters is None:
+            moduli = self.config.moduli
             parameters = rns_ops.integer_scalar_table(
-                list(self.config.moduli),
+                list(moduli)
+                if prime_ids is None
+                else [moduli[i] for i in prime_ids],
                 str(int(scalar)),
                 self.dtype,
                 self.device,
             )
-            self._integer_scalar_parameters[scalar] = parameters
+            self._integer_scalar_parameters[key] = parameters
         return parameters
 
     def _prepare_context_parameters(self):
@@ -478,10 +485,10 @@ class RnsContext:
         ``a`` is integral ``[*batch, limb, N]`` and ``compressed_b`` is
         ``[*compressed_batch, limb, unique_index]`` on the same device, domain,
         prime rows, and Montgomery form. The compact final axis repeats
-        cyclically to extent $N$. After leading axes are collapsed, the compact
-        batch count must equal the dense batch count or be one; no other
-        broadcasting occurs. Output is lazy Montgomery RNS and aliases neither
-        input.
+        cyclically to extent $N$. The batch shapes of ``a`` and
+        ``compressed_b`` broadcast as in :func:`torch.broadcast_shapes`.
+        Output is lazy Montgomery RNS of the broadcast batch shape and aliases
+        neither input.
         """
 
         params = self._operand_rns_parameters(
@@ -639,12 +646,14 @@ class RnsContext:
     ) -> torch.Tensor:
         r"""Lift signed ``[*batch, coefficient]`` integers into coefficient RNS.
 
-        ``coefficients`` is an int32 or int64 tensor of final extent $N$.
-        Output is ``[*batch, limb, coefficient]`` in standard representation
-        with limb order ``rns_layout.prime_ids(depth, include_p=include_p)``;
-        row $i$ holds $x+q_i$ for $-q_i\le x<q_i$ and $x \bmod q_i$
-        otherwise, both in the lazy range $[0,2q_i)$. The functional result
-        does not alias ``coefficients``.
+        ``coefficients`` is an int32, int64 or integer-valued float64 tensor
+        of final extent $N$. Output is ``[*batch, limb, coefficient]`` in
+        standard representation with limb order
+        ``rns_layout.prime_ids(depth, include_p=include_p)``; row $i$ holds
+        $x+q_i$ for $-q_i\le x<q_i$ and $x \bmod q_i$ otherwise, both in the
+        lazy range $[0,2q_i)$. Float64 input requires
+        $\max|x| < \prod_i q_i/2$ over the selected rows. The functional
+        result does not alias ``coefficients``.
         """
 
         return rns_ops.lift_integer_coefficients(

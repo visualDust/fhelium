@@ -1218,7 +1218,9 @@ def compile_fragment(
 
     ``samples`` lists the fragment inputs in order: Tensors fix the layouts of runtime Tensors, Python floats and integers become :class:`HostScalar` and :class:`HostInt` inputs. ``lower`` receives the builder and the corresponding placeholders and returns the results; a :class:`HostInt` result is returned as a 0-dim int64 CPU Tensor. With ``destinations``, operators that have a destination overload write their results, and their workspaces, into allocated buffers that a schedule's arena can place (:attr:`ExecBuilder.destinations`).
     """
-    with isolated():
+    # Inference mode bypasses the dispatch mode for composite conversions such
+    # as ``Tensor.to`` and ``Tensor.contiguous``; recording runs outside it.
+    with isolated(), torch.inference_mode(False), torch.no_grad():
         builder = ExecBuilder(destinations=destinations)
         arguments = tuple(
             Value(

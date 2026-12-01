@@ -38,7 +38,6 @@ def encapsulation_configs(
             logN=config.logN,
             scale=config.scales[0],
             sigma=config.sigma,
-            galois_generator=config.galois_generator,
             security_bits=config.security_bits,
             enforce_security_budget=False,
             q_depth_groups=groups,
@@ -109,7 +108,6 @@ def prepare_encapsulated_raise_operands(
     low_facts.update(
         moddown_rounding=rounding,
         basis_conversion="exact",
-        galois_generator=low_config.galois_generator,
         ntt_backend=policy,
     )
     facts = {
@@ -134,7 +132,6 @@ class KeySwitchTables:
 
     rns_context: RnsContext
     ntt_context: NttContext | None
-    galois_generator: int = 3
     _tensor_views: dict[
         tuple[object, ...], tuple[dict[str, torch.Tensor], dict[str, object]]
     ] = field(default_factory=dict, init=False, repr=False, compare=False)
@@ -146,10 +143,6 @@ class KeySwitchTables:
         ):
             raise ValueError(
                 "Key-switch NTT context composes another RNS context"
-            )
-        if self.galois_generator not in {3, 5}:
-            raise ValueError(
-                "Key-switch resource galois generator must be 3 or 5"
             )
 
     @property
@@ -315,10 +308,7 @@ class KeySwitchTables:
                     self.ntt_context.tensor_operands(ids, inverse=inverse)
                 ):
                     tensors[f"{basis}_{direction}_{index}"] = tensor
-        facts.update(
-            basis_conversion=basis_conversion,
-            galois_generator=self.galois_generator,
-        )
+        facts["basis_conversion"] = basis_conversion
         if self.ntt_context is not None:
             facts["ntt_backend"] = self.ntt_context.ntt_backend_name
         self._tensor_views[cache_key] = (tensors, facts)

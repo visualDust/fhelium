@@ -206,7 +206,7 @@ work = ciphertext.clone()
 engine.add_plaintext_(work, compressed_add)
 ```
 
-The homogeneous-batch shape requirement is unchanged. A genuinely unbatched compressed plaintext broadcasts over a ciphertext batch. A compressed plaintext with a nonempty batch prefix must match `ciphertext.batch_shape` exactly.
+Compressed and dense plaintexts follow the same batch broadcasting rule: the plaintext batch shape and `ciphertext.batch_shape` combine as in `torch.broadcast_shapes`, so a compressed plaintext with batch `[16, 1]` applies one stored plaintext to every member of the corresponding row of a `[16, 8]` ciphertext batch.
 
 ## 6. Verify equivalence against dense arithmetic
 
@@ -307,14 +307,14 @@ A source vector can be semantically short, constant over blocks, or generated fr
 
 ## Direct preparation from a periodic message
 
-`Engine.prepare_compressed_plaintext` accepts one period of a slot message and returns contiguous NTT/Montgomery `CompressedPlaintext` data. It prepares the compact polynomial directly rather than encoding a full slot vector and then compressing its RNS rows:
+`Engine.prepare_compressed_plaintext` accepts one period of a slot message and returns contiguous NTT/Montgomery `CompressedPlaintext` data. It prepares the compact polynomial directly rather than encoding a full slot vector and then compressing its RNS rows. A period of all $N/2$ slots has no shorter encoding, so that call returns an ordinary prepared `Plaintext` of the same depth, scale, basis and domain; one call therefore prepares messages of any period:
 
 ```python
 period = torch.linspace(-0.02, 0.03, 256, dtype=torch.float64)
 compact = engine.prepare_compressed_plaintext(period)
 ```
 
-The period length must be a power of two dividing $N/2$. For period $r$, set $U=2r$ (at least four for generator 3) and $R=N/U$. The full polynomial has the form $p(X)=a(X^R)$, with $a$ of degree below $U$. Preparation computes a $U$-point inverse embedding and quantizes those coefficients. Its NTT uses $\psi_N^R$, derived from the configured full-ring root, so each compact NTT entry represents $R$ consecutive full-ring entries in bit-reversed order. The selected depth, prime rows, Q/QP basis and actual scale are preserved.
+The period length must be a power of two dividing $N/2$. For period $r$, set $U=2r$ and $R=N/U$. The full polynomial has the form $p(X)=a(X^R)$, with $a$ of degree below $U$. Preparation computes a $U$-point inverse embedding and quantizes those coefficients. Its NTT uses $\psi_N^R$, derived from the configured full-ring root, so each compact NTT entry represents $R$ consecutive full-ring entries in bit-reversed order. The selected depth, prime rows, Q/QP basis and actual scale are preserved.
 
 Random rounding selects the words associated with coefficient positions $0,R,2R,\ldots$ and advances the stream by $N$ words per batch item, including the omitted zero coefficients. A reduced FFT may differ from a full FFT in floating-point roundoff near quantization thresholds; the API does not promise bit-for-bit agreement with every full-size FFT implementation. Use `from_plaintext` when the requirement is lossless compression of an already encoded Tensor.
 

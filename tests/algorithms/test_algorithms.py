@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 import torch
 
 import fhelium as fh
 from fhelium import compile as fc
 from fhelium.algorithms import linear, polynomial
+from fhelium.compile import mlir as fm
 from fhelium.eager import Engine
 from fhelium.values import EvaluationKeySet
 
@@ -18,7 +20,6 @@ def _engine(depth: int) -> Engine:
         scale_bits=40,
         depth=depth,
         p_count=2,
-        galois_generator=5,
         enforce_security_budget=False,
     )
     return Engine(config, allow_automatic_key_generation=False)
@@ -47,6 +48,148 @@ def test_polynomial_evaluate_matches_plaintext_reference() -> None:
     decoded = engine.decrypt_message(result, secret_key, is_real=True)
     expected = p.evaluate_plaintext(values.numpy())
     assert np.abs(decoded.numpy() - expected).max() < 1e-5
+
+
+def test_prepared_polynomial_encodes_nothing_and_repeats_bitwise(
+    monkeypatch,
+) -> None:
+    engine = _engine(8)
+    secret_key = engine.create_secret_key()
+    public_key = engine.create_public_key(secret_key)
+    keys = EvaluationKeySet([engine.create_relinearization_key(secret_key)])
+    p = polynomial.chebyshev_fit(np.tanh, 15)
+    ciphertext = engine.encrypt_message(
+        _message(engine, 1.0).real, public_key, depth=1
+    )
+    prepared = polynomial.prepare(engine, ciphertext, p, keys=keys)
+    stream = engine._rng_for("cpu").seed
+    rounding_state = stream.clone()
+    encodings = []
+    encode = Engine.prepare_compressed_plaintext
+
+    def counted(self, *args, **kwargs):
+        encodings.append(args)
+        return encode(self, *args, **kwargs)
+
+    monkeypatch.setattr(Engine, "prepare_compressed_plaintext", counted)
+
+    first = polynomial.evaluate(engine, ciphertext, prepared=prepared)
+    second = polynomial.evaluate(engine, ciphertext, prepared=prepared)
+
+    assert not encodings
+    assert torch.equal(stream, rounding_state)
+    assert torch.equal(first.data, second.data)
+
+
+def test_recursive_polynomial_on_non_nested_chain_matches_nested() -> None:
+    p = polynomial.chebyshev_fit(np.tanh, 63)
+    selected = polynomial.RecursiveChebyshevPlan()
+    errors = []
+    for config in (
+        fh.CkksConfig.catalog_suffix_chain(
+            logN=14,
+            scale_bits=40,
+            depth=7,
+            p_count=2,
+            enforce_security_budget=False,
+        ),
+        fh.CkksConfig.parse(fh.Preset.slots8192_scale40_depth7),
+    ):
+        engine = Engine(
+            config, allow_automatic_key_generation=False, rng_seed=41
+        )
+        secret_key = engine.create_secret_key()
+        public_key = engine.create_public_key(secret_key)
+        keys = EvaluationKeySet([engine.create_relinearization_key(secret_key)])
+        values = _message(engine, 1.0).real
+        ciphertext = engine.encrypt_message(
+            values, public_key, depth=1, scale=1.17 * config.scale_at(1)
+        )
+
+        def activation(value):
+            return polynomial.evaluate(engine, value, p, selected, keys=keys)
+
+        eager = activation(ciphertext)
+        assert eager.depth == 1 + selected.required_depths(p) == 7
+        decoded = engine.decrypt_message(eager, secret_key, is_real=True)
+        error = np.abs(
+            decoded.numpy() - p.evaluate_plaintext(values.numpy())
+        ).max()
+        errors.append(error)
+        assert error < 1e-5
+        if not config.is_subbasis(1, 2):
+            compiled = fc.compile(activation, cache=False)(ciphertext)
+            assert (compiled.depth, compiled.scale) == (
+                eager.depth,
+                eager.scale,
+            )
+            difference = engine.decrypt_message(
+                compiled, secret_key
+            ) - engine.decrypt_message(eager, secret_key)
+            assert difference.abs().max() < 1e-6
+    # Compare the same polynomial, messages, input scale and ring dimension.
+    assert errors[1] < errors[0] + 1e-6
+
+
+@pytest.mark.parametrize("degree, depth", [(13, 12), (63, 20)])
+def test_blocked_polynomial_preserves_requested_scale(degree, depth) -> None:
+    engine = Engine(
+        fh.Preset.slots32768_scale40_depth29_boot13,
+        allow_automatic_key_generation=False,
+        rng_seed=41,
+    )
+    secret_key = engine.create_secret_key()
+    public_key = engine.create_public_key(secret_key)
+    if degree == 13:
+        # At entry depth 12 these GELU coefficients require weights above 2**63.
+        def gelu(x):
+            return (
+                0.5
+                * x
+                * (1 + np.tanh(np.sqrt(2 / np.pi) * (x + 0.044715 * x**3)))
+            )
+
+        p = polynomial.chebyshev_fit(gelu, degree, domain=(-8, 8))
+    else:
+        p = polynomial.Polynomial(
+            "chebyshev", tuple(np.random.default_rng(0).normal(size=64) / 64)
+        )
+    selected = polynomial.BlockedChebyshevPlan()
+    keys = EvaluationKeySet(
+        engine.create_relinearization_key(secret_key, source_depth=d)
+        for d in selected.relinearization_depths(p, input_depth=depth)
+    )
+    target_depth = depth + selected.required_depths(p)
+    target_scale = engine.config.scale_at(target_depth)
+    values = torch.linspace(-1, 1, engine.num_slots, dtype=torch.float64)
+    ciphertext = engine.encrypt_message(values, public_key, depth=depth)
+
+    def activation(value):
+        return polynomial.evaluate(
+            engine, value, p, selected, keys=keys, output_scale=target_scale
+        )
+
+    # Keep stochastic coefficient rounding identical across execution paths.
+    stream = engine._rng_for("cpu").seed
+    start = stream.clone()
+    eager = activation(ciphertext)
+    assert eager.depth == target_depth
+    assert eager.scale == target_scale
+    expected = p.evaluate_plaintext(values.numpy())
+    decoded = engine.decrypt_message(eager, secret_key, is_real=True)
+    assert np.abs(decoded.numpy() - expected).max() < 3e-4
+    captured = fm.capture(activation, engine, (ciphertext,))
+    fm.default_pipeline().run(captured)
+    stream.copy_(start)
+    compiled = fm.execute(captured, engine, (ciphertext,), check_types=True)
+    assert (compiled.depth, compiled.scale) == (eager.depth, eager.scale)
+    decoded = engine.decrypt_message(compiled, secret_key, is_real=True)
+    assert np.abs(decoded.numpy() - expected).max() < 3e-4
+    if degree == 13:
+        difference = engine.decrypt_message(
+            compiled, secret_key
+        ) - engine.decrypt_message(eager, secret_key)
+        assert difference.abs().max() < 1e-6
 
 
 def test_linear_apply_matches_plaintext_reference() -> None:
@@ -101,14 +244,18 @@ def test_prepared_algorithms_inside_compile_match_eager() -> None:
         _message(engine, 0.5), public_key, depth=0
     )
     prepared = linear.prepare(engine, ciphertext, stages, selected, keys=keys)
+    hidden = linear.apply(engine, ciphertext, prepared=prepared)
+    activation = polynomial.prepare(engine, hidden, p, keys=keys)
+    constants = dict(activation._constants)
 
     def layer(value):
         hidden = linear.apply(engine, value, prepared=prepared)
-        return polynomial.evaluate(engine, hidden, p, keys=keys)
+        return polynomial.evaluate(engine, hidden, prepared=activation)
 
     eager = layer(ciphertext)
     compiled = fc.compile(layer, cache=False)(ciphertext)
 
+    assert activation._constants == constants
     assert (compiled.depth, compiled.scale) == (eager.depth, eager.scale)
     difference = engine.decrypt_message(
         compiled, secret_key

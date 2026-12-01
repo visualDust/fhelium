@@ -7,7 +7,7 @@ description: Write, compile, deploy, debug, and measure CKKS homomorphic-encrypt
 
 FHElium is a PyTorch library for CKKS homomorphic encryption. Programs are written as Eager `Engine` calls on encrypted values, verified against clear computations, then compiled with `fhelium.compile` for repeated execution and export. Documentation: https://fhelium.550w.host.
 
-This skill describes FHElium 0.60.0; check `fhelium.__version__` and prefer the installed package's documentation when they differ.
+This skill describes FHElium 0.60.1; check `fhelium.__version__` and prefer the installed package's documentation when they differ.
 
 ## Mental model
 

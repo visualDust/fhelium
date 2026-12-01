@@ -32,8 +32,11 @@ class Plaintext(TensorResident):
     - ``representation="slots"`` stores a scalar (repeated to all slots during
       encoding) or ``[*batch, slot]`` real/complex semantic messages. Encoding
       has not occurred; ``data`` and all RNS-state metadata are absent.
-    - ``representation="integer_coefficients"`` stores an integral
-      ``[*batch, coefficient]`` tensor for $p(X)\in R$, before RNS reduction.
+    - ``representation="integer_coefficients"`` stores the integer
+      coefficients of $p(X)\in R$ before RNS reduction as an integer-valued
+      float64 ``[*batch, coefficient]`` tensor. Binary64 holds every integer
+      below $2^{53}$ and, above it, integers $\mu 2^e$ with a 53-bit $\mu$,
+      so coefficients at large scales keep their 53 leading bits.
     - ``representation="approximate_coefficients"`` stores the bounded
       binary64 ``[*batch, coefficient]`` tail-Q reconstruction produced by
       decryption. It is valid only for decoding and cannot be encrypted or
@@ -110,7 +113,7 @@ class Plaintext(TensorResident):
             raise ValueError(
                 "Encoded Plaintext requires data and no slots message"
             )
-        if self.representation == "approximate_coefficients":
+        if self.representation != "rns":
             if not isinstance(self.data, torch.Tensor):
                 raise TypeError("Encoded Plaintext data must be a torch.Tensor")
             if (
@@ -118,7 +121,7 @@ class Plaintext(TensorResident):
                 or self.data.dtype != torch.float64
             ):
                 raise TypeError(
-                    "approximate_coefficients Plaintext requires dense strided float64 data"
+                    f"{self.representation} Plaintext requires dense strided float64 data"
                 )
         else:
             validate_integral_tensor(

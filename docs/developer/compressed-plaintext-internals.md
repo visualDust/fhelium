@@ -29,11 +29,10 @@ This check operates on encoded coefficients or NTT evaluations. Semantic slot re
 `Engine.prepare_compressed_plaintext` interprets its last message axis as one period of slots, repeated semantically to fill $N/2$ slots. `backend/ckks/codec/_periodic.py` computes the encoded subring extent
 
 $$
-U=\max(U_{\min},2r),\qquad
-U_{\min}=\begin{cases}4,&\text{generator 3},\\2,&\text{generator 5},\end{cases}
+U=2r,
 $$
 
-where $r$ is the supplied period. The period must be a power of two dividing $N/2$, and $U$ must be smaller than $N$. In particular, generator-3 period one uses four encoded coefficients. Its slot ordering alternates the two conjugacy classes modulo four.
+where $r$ is the supplied period. The period must be a power of two dividing $N/2$, and $U$ must be smaller than $N$; a period of $N/2$ ($U=N$) is prepared as an ordinary Plaintext by `encode` and `prepare_plaintext_for_addition` with the requested depth, scale, basis and domain.
 
 The compact embedding constructs a degree-below-$U$ polynomial $a$ such that the full-ring polynomial is
 

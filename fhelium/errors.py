@@ -79,6 +79,18 @@ class SecurityParametersUnsupportedError(ConfigurationError):
         )
 
 
+class ParameterDigestMismatchError(ConfigurationError):
+    """A serialized value records the parameter digest of another CKKS parameter set."""
+
+    def __init__(self, *, recorded: str, expected: str) -> None:
+        self.recorded = recorded
+        self.expected = expected
+        super().__init__(
+            "The value was produced under other CKKS parameters: recorded "
+            f"parameter digest {recorded}, expected {expected}"
+        )
+
+
 class StateError(FHEliumError, RuntimeError):
     """Base class for an invalid cryptographic value state."""
 

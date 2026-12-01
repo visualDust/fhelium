@@ -30,8 +30,12 @@ def within_budget(source: str, budget: KernelBudget) -> bool:
     )
 
 
+class KernelBudgetError(ValueError):
+    """A generated kernel with one output exceeds its kernel budget."""
+
+
 def indivisible_kernel(source: str, budget: KernelBudget) -> ValueError:
-    return ValueError(
+    return KernelBudgetError(
         f"One output or NTT endpoint exceeds kernel_budget: "
         f"cost={kernel_cost(source)}, budget={budget}; split its computation "
         "or select a larger TritonFusionImplementation kernel budget"

@@ -50,7 +50,7 @@ def test_decryption_phase_matches_across_input_domains(
     ntt_before = ntt.data.clone()
     secret_before = secret.data.clone()
     rns_context = engine.rns_context(torch.device("cpu"))
-    ntt_context = engine._ntt_context_for(torch.device("cpu"))
+    ntt_context = engine.ntt_context(torch.device("cpu"))
     ids = coefficient.prime_ids
     forward = ntt_context.tensor_operands(ids, inverse=False)
     inverse = ntt_context.tensor_operands(ids, inverse=True)
@@ -117,3 +117,33 @@ def test_delayed_rescale_decrypts_actual_scale_independently_of_default(
         rtol=0.0,
         atol=1e-5,
     )
+
+
+def test_domain_round_trip_at_every_depth_of_a_non_nested_chain() -> None:
+    # The boot13 chain restores dropped primes after depth 16, so later depth
+    # bases are not row intervals of the depth-zero basis.
+    preset = fh.CkksConfig.parse(fh.Preset.slots32768_scale40_depth29_boot13)
+    engine = Engine(
+        fh.CkksConfig(
+            q_moduli=preset.q_moduli,
+            q_bases=preset.q_bases,
+            scales=preset.scales,
+            p_moduli=preset.p_moduli,
+            logN=12,
+            enforce_security_budget=False,
+        ),
+        allow_automatic_key_generation=False,
+    )
+    secret = engine.create_secret_key(device="cpu")
+    public = engine.create_public_key(secret)
+    message = torch.linspace(-1, 1, engine.num_slots, dtype=torch.float64)
+    for depth in range(engine.max_depth + 1):
+        coefficient = engine.encrypt_message(message, public, depth=depth)
+        ntt = cast(
+            Ciphertext, engine.coefficient_domain_to_ntt_domain(coefficient)
+        )
+        back = cast(Ciphertext, engine.ntt_domain_to_coefficient_domain(ntt))
+        assert torch.equal(back.data, coefficient.data)
+        for value in (ntt, back, ntt):
+            decrypted = engine.decrypt_message(value, secret, is_real=True)
+            assert (decrypted - message).abs().max() < 1e-4, depth

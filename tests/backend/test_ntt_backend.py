@@ -312,7 +312,7 @@ def _cuda_runtime(preset: Preset, ntt_backend: str) -> SimpleNamespace:
         config=engine.config,
         device=torch.device("cuda:0"),
         rns=engine.rns_context("cuda:0"),
-        ntt=engine._ntt_context_for("cuda:0"),
+        ntt=engine.ntt_context("cuda:0"),
     )
 
 
@@ -579,3 +579,22 @@ def test_partial_shared_tail_bit_budgets_match_global_digits_exactly(
             shared_memory_log_n,
         )
         assert torch.equal(candidate_inverse, global_inverse)
+
+
+def test_compressed_encoding_accepts_batch_above_cuda_grid_z_limit():
+    _require_cuda()
+    config = CkksConfig.catalog_suffix_chain(
+        logN=9,
+        scale_bits=25,
+        depth=1,
+        p_count=1,
+        p_bits=28,
+        catalog_logN=14,
+        enforce_security_budget=False,
+    )
+    engine = Engine(config, ntt_backend=INDEXED_BACKEND)
+    message = torch.ones((65537, 256), dtype=torch.complex128, device="cuda")
+    result = engine.prepare_compressed_plaintext(message, scale=2.0**20)
+    expected = engine.prepare_compressed_plaintext(message[0], scale=2.0**20)
+    torch.cuda.synchronize()
+    assert torch.equal(result.data, expected.data.expand_as(result.data))

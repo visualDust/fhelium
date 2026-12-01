@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from math import prod
 
 from fhelium.ir._operations import OperationStructure
 
 Shape = tuple[int, ...] | None
 
 GENERATED_LAYOUTS = frozenset(
-    ("same", "select", "pack", "key_product", "component_product", "transform")
+    (
+        "same",
+        "select",
+        "pack",
+        "key_product",
+        "component_product",
+        "transform",
+        "permute",
+    )
 )
-"""Result layouts whose access the Triton code generator emits. ``permute`` and ``reduce_rows`` operations are region boundaries."""
+"""Result layouts whose access the Triton code generator emits. A generated ``permute`` reads a region input through one unsigned index table; ``reduce_rows`` operations are region boundaries."""
 
 
 def generated_structure(operation) -> OperationStructure | None:
@@ -41,6 +48,26 @@ def polynomial_shape(state) -> tuple[int, ...] | None:
     )
 
 
+def broadcast_batch(*shapes: Sequence[int]) -> tuple[int, ...]:
+    """Right-aligned broadcast of batch shapes; a missing or size-one axis takes the other extent."""
+    rank = max(map(len, shapes), default=0)
+    batch = [1] * rank
+    for shape in shapes:
+        for axis, extent in enumerate(shape, rank - len(shape)):
+            if extent != 1:
+                if batch[axis] not in (1, extent):
+                    raise ValueError(
+                        f"Batch shapes {tuple(map(tuple, shapes))} do not broadcast"
+                    )
+                batch[axis] = extent
+    return tuple(batch)
+
+
+def batch_of(shape: tuple[int, ...], component_axis: bool) -> tuple[int, ...]:
+    """Batch extents of ``[component?, *batch, prime, coefficient]`` storage."""
+    return shape[1:-2] if component_axis else shape[:-2]
+
+
 def result_layout(
     structure: OperationStructure,
     shapes: Sequence[Shape],
@@ -48,17 +75,8 @@ def result_layout(
 ) -> tuple[Shape, bool]:
     """Check known extents and infer an output layout; unknown shapes stay unknown.
 
-    ``shapes`` and ``component_axes`` describe the operands with ``data`` or ``compact`` roles, in operand order.
+    ``shapes`` and ``component_axes`` describe the operands with ``data`` or ``compact`` roles, in operand order. Operand batch axes broadcast right-aligned after any component axis; the result has the broadcast batch shape.
     """
-    reduction = structure.reduction
-    if reduction is not None and reduction.stacked is not None:
-        # The leading term axis of a stacked operand is reduced away.
-        position = structure.operands("data", "compact").index(
-            reduction.stacked
-        )
-        stacked = shapes[position]
-        shapes = list(shapes)
-        shapes[position] = None if stacked is None else stacked[1:]
     first = shapes[0]
     axis = component_axes[0]
     for shape in shapes:
@@ -85,10 +103,12 @@ def result_layout(
     if structure.layout == "pack":
         if any(component_axes):
             raise ValueError("Fusion packing requires polynomial operands")
-        known = [shape for shape in shapes if shape is not None]
-        if known and any(shape != known[0] for shape in known):
-            raise ValueError("Fusion packing requires equal polynomial shapes")
-        return (None if first is None else (len(shapes), *first)), True
+        if any(shape is None for shape in shapes):
+            return None, True
+        if any(shape[-2:] != first[-2:] for shape in shapes):  # type: ignore[index]
+            raise ValueError("Fusion packing requires equal polynomial extents")
+        batch = broadcast_batch(*(shape[:-2] for shape in shapes))  # type: ignore[index]
+        return (len(shapes), *batch, *first[-2:]), True  # type: ignore[index]
     if structure.layout == "key_product":
         if axis:
             raise ValueError(
@@ -100,12 +120,17 @@ def result_layout(
             shape is not None and shape[0] != 2 for shape in shapes
         ):
             raise ValueError("A tensor product requires two-component operands")
-        known = [shape for shape in shapes if shape is not None]
-        if known and any(shape != known[0] for shape in known):
-            raise ValueError("A tensor product requires equal operand shapes")
-        return (None if first is None else (3, *first[1:])), True
+        if any(shape is None for shape in shapes):
+            return None, True
+        if any(shape[-2:] != first[-2:] for shape in shapes):  # type: ignore[index]
+            raise ValueError(
+                "A tensor product requires equal polynomial extents"
+            )
+        batch = broadcast_batch(*(shape[1:-2] for shape in shapes))  # type: ignore[index]
+        return (3, *batch, *first[-2:]), True  # type: ignore[index]
     compact = "compact" in structure.roles
     plaintext = structure.plaintext
+    batches = [] if first is None else [batch_of(first, axis)]
     for shape, rhs_axis in zip(shapes[1:], component_axes[1:], strict=True):
         if plaintext and rhs_axis:
             raise ValueError("Prepared plaintext cannot carry a component axis")
@@ -119,17 +144,15 @@ def result_layout(
             raise ValueError(
                 "Fusion arithmetic requires matching prime and polynomial extents"
             )
-        lhs_batch = first[1:-2] if axis else first[:-2]
-        rhs_batch = shape[1:-2] if rhs_axis else shape[:-2]
-        if prod(rhs_batch) not in (1, prod(lhs_batch)):
-            raise ValueError(
-                "Fusion arithmetic requires equal batches or one broadcast polynomial"
-            )
+        batches.append(batch_of(shape, rhs_axis))
         lhs_components = first[0] if axis else 1
         rhs_components = shape[0] if rhs_axis else 1
         if not plaintext and rhs_components not in (1, lhs_components):
             raise ValueError("Fusion arithmetic component extents differ")
-    return first, axis
+    if first is None or len(batches) < len(shapes):
+        return None, axis
+    batch = broadcast_batch(*batches)
+    return (*first[: int(axis)], *batch, *first[-2:]), axis
 
 
 def check_ntt_extent(n: int | None) -> None:

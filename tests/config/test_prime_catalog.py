@@ -69,10 +69,7 @@ def test_all_presets_resolve_to_exact_distinct_ntt_primes() -> None:
 
 
 def test_dump_round_trip_records_bases_and_scales() -> None:
-    config = CkksConfig.parse(
-        Preset.slots8192_scale40_depth7,
-        galois_generator=5,
-    )
+    config = CkksConfig.parse(Preset.slots8192_scale40_depth7)
     dumped = config.dumps()
 
     assert dumped["fhelium_version"] == fh.__version__

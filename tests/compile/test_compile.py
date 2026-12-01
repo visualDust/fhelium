@@ -115,7 +115,8 @@ def test_compiled_method_matches_eager_and_rebinds_in_place(setup):
     layer.weight.mul_(2.0)
     check(0.5)
     assert first.refreshes == 2
-    assert not layer.activate.specializations
+    # The called method is compiled once for its single input state.
+    assert len(layer.activate.specializations) == 1
 
 
 def test_on_miss_error_requires_prepare(setup):
@@ -154,6 +155,46 @@ def test_lowering_without_fusion_matches_default(setup):
     assert torch.equal(*results)
     assert "fhelium_rns.fused" in modules[0]
     assert "fhelium_rns.fused" not in modules[1]
+
+
+def test_profiled_generated_kernels_resolve_to_source_members(setup, tmp_path):
+    engine, rotation, x = setup
+    plain = _plaintext(engine, _message(engine, 6), x.depth)
+
+    def source(value):
+        return _weighted(engine, rotation, value, plain)
+
+    tables = []
+    for _ in range(2):
+        compiled = fc.compile(source, cache=tmp_path, graph=False)
+        compiled(x)
+        (specialization,) = compiled.specializations
+        activities = [torch.profiler.ProfilerActivity.CUDA]
+        with torch.profiler.profile(activities=activities) as profile:
+            compiled(x)
+            torch.cuda.synchronize(DEVICE)
+        names = {
+            event.name
+            for event in profile.events()
+            if event.device_type == torch.autograd.DeviceType.CUDA
+            and event.name.startswith(("fhelium_fused_", "fhelium_endpoint_"))
+        }
+        assert names
+        provenance = specialization.kernel_provenance
+        for name in names:
+            uses = provenance["kernels"][name]
+            assert uses
+            for use in uses:
+                entry = provenance["entries"][use["entry"]]
+                assert entry["op"] == "fhelium_rns.fused"
+                assert entry["members"]
+                assert all(
+                    member["op"].startswith(("fhelium_rns.", "fhelium_ntt."))
+                    for member in entry["members"]
+                )
+        tables.append(provenance)
+    assert specialization.path in ("source", "trace")
+    assert tables[0] == tables[1]
 
 
 def test_exported_function_binds_keys_and_argument_materials(setup, tmp_path):
@@ -378,3 +419,37 @@ def test_disk_cache_entry_serves_another_device(tmp_path):
     assert first == "source True cuda:1 [1]"
     assert second == "trace True cuda:1 [1]"
     assert third.split()[:3] == ["compiled", "True", "cuda:1"]
+
+
+def test_compiled_hoisted_rotations_accept_ntt_batched_input():
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    engine = Engine(Preset.slots8192_scale40_depth7, rng_seed=12)
+    secret = engine.create_secret_key(device=DEVICE)
+    public = engine.create_public_key(secret, device=DEVICE)
+    keys = tuple(
+        engine.create_rotation_key(step, secret, device=DEVICE)
+        for step in (-1, 1)
+    )
+    messages = torch.stack((_message(engine, 12), _message(engine, 13)))
+    value = engine.coefficient_domain_to_ntt_domain(
+        engine.encrypt_message(messages, public, device=DEVICE)
+    )
+
+    def rotate(x, selected):
+        return tuple(
+            engine.rotate_many_with_keys(x, selected, output_domain="ntt")
+        )
+
+    expected = rotate(value, keys)
+    compiled = fc.compile(rotate, graph=True, cache=False)
+    for _ in range(4):
+        actual = compiled(value, keys)
+    for step, eager, result in zip((-1, 1), expected, actual, strict=True):
+        assert torch.equal(result.data, eager.data)
+        torch.testing.assert_close(
+            engine.decrypt_message(result, secret, is_real=True),
+            torch.roll(messages, step, dims=-1),
+            atol=1e-6,
+            rtol=0,
+        )

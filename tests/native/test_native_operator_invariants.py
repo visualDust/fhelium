@@ -417,7 +417,7 @@ def test_cpu_and_cuda_complete_native_dispatch_sets_match() -> None:
 
 
 @pytest.mark.gpu
-def test_native_binary_op_rejects_incompatible_batch_counts() -> None:
+def test_native_binary_op_rejects_nonbroadcasting_batches() -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
 
@@ -439,7 +439,7 @@ def test_native_binary_op_rejects_incompatible_batch_counts() -> None:
     )
     parameters = rns.rns_parameters_for(lhs)
 
-    with pytest.raises(RuntimeError, match="batch counts differ"):
+    with pytest.raises(RuntimeError, match="do not broadcast"):
         rns_ops.add_standard(lhs, rhs, parameters)
 
 
@@ -502,7 +502,7 @@ def test_native_compressed_arithmetic_rejects_invalid_storage_and_dtype() -> (
         device="cuda:0",
     )
 
-    with pytest.raises(RuntimeError, match="ring dimension must be"):
+    with pytest.raises(RuntimeError, match="power-of-two ring dimension"):
         rns_ops.montgomery_mul_cyclic_compressed(
             invalid_ring,
             compressed,

@@ -565,6 +565,16 @@ NB_MODULE(_fhelium_schedule, m) {
           "Schedule table of the exec function `name`, in the destination "
           "form for result positions `destinations`.")
       .def(
+          "capture_safe",
+          [](Schedules& self, const std::string& name) {
+            bool safe = captureSafe(*self.module->form(name, {}), *self.module);
+            self.check();
+            return safe;
+          },
+          nb::arg("name"),
+          "Whether every instruction of the exec function `name` may run in "
+          "a captured Graph segment.")
+      .def(
           "plan",
           [](Schedules& self,
              const std::string& name,

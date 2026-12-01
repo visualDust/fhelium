@@ -357,20 +357,32 @@ body {
   }
 }
 
+.vp-doc .table-wrap {
+  margin: 20px 0;
+  overflow-x: auto;
+}
+
+.vp-doc .table-wrap > table {
+  margin: 0;
+}
+
 .vp-doc table {
   display: table;
   width: 100%;
-  max-width: 100%;
   table-layout: auto;
   overflow: visible;
   border-color: var(--fhe-c-divider);
 }
 
+/* break-word, unlike anywhere, keeps each column at least as wide as its
+ * longest word, so auto layout does not split words to fit the page; a table
+ * whose words do not fit scrolls in its wrapper. */
 .vp-doc th,
 .vp-doc td {
   min-width: 0;
+  padding: 8px 10px;
   white-space: normal;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
   word-break: normal;
   vertical-align: top;
 }
@@ -378,8 +390,8 @@ body {
 .vp-doc th code,
 .vp-doc td code {
   white-space: normal;
-  overflow-wrap: anywhere;
-  word-break: break-word;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .vp-doc th {
@@ -398,13 +410,6 @@ body {
   min-width: 100%;
   max-width: 100%;
   overflow-x: auto;
-}
-
-@media (max-width: 640px) {
-  .vp-doc th,
-  .vp-doc td {
-    padding: 8px 10px;
-  }
 }
 
 /* Keep tablet navigation within the available width without hiding links. */

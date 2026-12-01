@@ -66,13 +66,17 @@ $$
 
 ```python
 prepared = linear.prepare(engine, x, transform, keys=keys)
+hidden = linear.apply(engine, x, prepared=prepared)
+prepared_activation = polynomial.prepare(
+    engine, hidden, activation, activation_plan, keys=keys
+)
 
 def layer(value):
     hidden = linear.apply(engine, value, prepared=prepared)
-    return polynomial.evaluate(engine, hidden, activation, activation_plan, keys=keys)
+    return polynomial.evaluate(engine, hidden, prepared=prepared_activation)
 ```
 
-Diagonal encoding draws stochastic-rounding samples. Preparing outside `layer` encodes once and reuses the same plaintexts for every call, Eager or compiled. `linear.apply` consumes one depth: the plaintext products are followed by one rescale. `polynomial.evaluate` multiplies ciphertexts, relinearizes the products, and rescales according to its plan.
+Diagonal and scalar encoding draw stochastic-rounding samples. `polynomial.prepare` evaluates the activation once to record its scalar plaintexts and relinearization keys at each product depth. Preparing outside `layer` encodes once and reuses the same plaintexts for every call, Eager or compiled, without further stochastic rounding. `linear.apply` consumes one depth: the plaintext products are followed by one rescale. `polynomial.evaluate` multiplies ciphertexts, relinearizes the products, and rescales according to its plan.
 
 ## 5. Compile the same function
 

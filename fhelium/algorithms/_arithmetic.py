@@ -6,7 +6,7 @@ from collections.abc import Iterator, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import cached_property
-from typing import Any, Literal
+from typing import Any, Literal, cast
 import math
 import threading
 
@@ -288,21 +288,17 @@ def _prepare_scalar(
 ) -> CompressedPlaintext:
     r"""Encode a constant slot message with the target ring's periodic map.
 
-    The period-one message uses the Engine's generator-dependent compact
+    The period-one message uses the Engine's two-coefficient compact
     polynomial and actual Q rows. The first preparation consumes stochastic
     rounding state. A cache hit reuses that encoded sample without consuming
     further randomness; clearing the caller's cache permits fresh encoding.
     Engine identity separates independently configured material owners.
     """
 
-    coefficient_bound = (
-        max(abs(complex(scalar).real), abs(complex(scalar).imag)) * scale
+    engine._require_coefficient_bound(
+        max(abs(complex(scalar).real), abs(complex(scalar).imag)) * scale,
+        ciphertext.prime_ids,
     )
-    if coefficient_bound >= 2**63:
-        raise ValueError(
-            'scalar plaintext coefficients exceed the signed integer encoding range; '
-            'advance the input to a suitable arithmetic scale before polynomial evaluation'
-        )
     cache_key = (
         'bootstrap-scalar',
         engine,
@@ -318,17 +314,21 @@ def _prepare_scalar(
         constant_cache, cache_key, prepare=prepare_materials
     )
     if not isinstance(plaintext, CompressedPlaintext):
-        plaintext = engine.prepare_compressed_plaintext(
-            torch.full(
-                (1,),
-                complex(scalar),
-                dtype=torch.complex128,
+        # A one-slot period is always below N/2 slots and stays compressed.
+        plaintext = cast(
+            CompressedPlaintext,
+            engine.prepare_compressed_plaintext(
+                torch.full(
+                    (1,),
+                    complex(scalar),
+                    dtype=torch.complex128,
+                    device=ciphertext.device,
+                ),
+                depth=ciphertext.depth,
+                scale=scale,
                 device=ciphertext.device,
+                polynomial_domain=domain,
             ),
-            depth=ciphertext.depth,
-            scale=scale,
-            device=ciphertext.device,
-            polynomial_domain=domain,
         )
         _store_constant(constant_cache, cache_key, plaintext)
     return plaintext
@@ -441,13 +441,14 @@ class Arithmetic:
 
     Keys and encoded constants pass through the object, so the same
     ``evaluate`` call serves both preparation and prepared execution: during
-    :func:`fhelium.bootstrap.prepare` and :func:`fhelium.algorithms.linear.prepare`
-    a relinearization inventory selects and records one key per depth and
+    :func:`fhelium.bootstrap.prepare`, :func:`fhelium.algorithms.linear.prepare`
+    and :func:`fhelium.algorithms.polynomial.prepare` a relinearization inventory selects and records one key per depth and
     ``constant_cache`` records each scalar plaintext with its first stochastic
     encoding sample; prepared calls read the recorded entries and encode
     nothing. A component therefore obtains keys and constants only through
     its arguments and these methods. Scalar preparation requires
-    ``max(abs(real(c)), abs(imag(c))) * scale < 2**63``; addition uses the
+    ``max(abs(real(c)), abs(imag(c))) * scale < Q / 2`` for the product ``Q``
+    of the ciphertext's primes; addition uses the
     ciphertext scale and multiplication its selected plaintext scale, and
     values outside this bound raise ``ValueError``. ``retain_ntt=False``
     returns coefficient-domain results, and ``basis_conversion`` is forwarded
@@ -602,11 +603,6 @@ class Arithmetic:
                     f"Missing relinearization key at depth {ciphertext.depth}"
                 )
             key = selected
-            if (
-                self._prepare_materials
-                and self._relinearization_bindings is not None
-            ):
-                self._relinearization_bindings[ciphertext.depth] = key
         else:
             if isinstance(key, Mapping):
                 key = key[ciphertext.depth]
@@ -615,6 +611,11 @@ class Arithmetic:
                 and self._explicit_relinearization_keys is not None
             ):
                 self._explicit_relinearization_keys[id(key)] = key
+        if (
+            self._prepare_materials
+            and self._relinearization_bindings is not None
+        ):
+            self._relinearization_bindings[ciphertext.depth] = key
         return self.engine.relinearize(
             ciphertext,
             key,

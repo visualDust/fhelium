@@ -1,12 +1,15 @@
-r"""CKKS full-slot bootstrapping composed from ordinary Eager operations.
+r"""CKKS bootstrapping of full-slot and periodic (sparse-slot) messages composed from ordinary Eager operations.
 
 :func:`plan` returns a :class:`BootstrapPlan` holding every component choice
-(modulus raise, CoeffsToSlots, EvalMod, SlotsToCoeffs) and its depth placement.
+(modulus raise, SubSum, CoeffsToSlots, EvalMod, SlotsToCoeffs) and its depth
+placement for a message period $n$ (``slots``) dividing the $S=N/2$ slots;
+$n<S$ refreshes messages with $m_i=m_{i\bmod n}$ in $\log_2(S/n)$
+additional rotations and the same depths.
 :func:`create_evaluation_keys` provisions the keys the plan requires,
 :func:`bootstrap` refreshes a ciphertext, and :func:`prepare` returns a
 caller-owned :class:`PreparedBootstrap` for repeated execution and capture.
 Key arguments default to ``engine.keys``.
-The step functions (:func:`modulus_raise`, :func:`coeffs_to_slots`,
+The step functions (:func:`modulus_raise`, :func:`sub_sum`, :func:`coeffs_to_slots`,
 :func:`split_real_imag`, :func:`eval_mod`, :func:`merge_real_imag`,
 :func:`slots_to_coeffs`) evaluate one step each for custom compositions.
 """
@@ -42,7 +45,9 @@ def create_evaluation_keys(
     :meth:`BootstrapPlan.key_steps`); keys already present in ``into`` with a
     compatible layout are reused. Relinearization and conjugation keys are
     added when missing. An :class:`Encapsulated` raise also adds its low and
-    return key-switch keys, sampling the intermediate secret internally.
+    return key-switch keys, sampling the intermediate secret internally, unless
+    ``into`` already holds a pair for the plan's source depth and device, so
+    plans of different periods share one pair.
     """
 
     from fhelium.bootstrap._keys import _create_evaluation_keys
@@ -55,11 +60,18 @@ def create_evaluation_keys(
         device=device,
     )
     if isinstance(plan.modulus_raise, Encapsulated):
-        from fhelium.bootstrap._encapsulation import _add_encapsulation_keys
-
-        _add_encapsulation_keys(
-            engine, plan, secret_key, inventory, device=device
+        from fhelium.bootstrap._encapsulation import (
+            _add_encapsulation_keys,
+            _matching_keys,
         )
+
+        selected = torch.device(secret_key.device if device is None else device)
+        if selected.type == "cuda" and selected.index is None:
+            selected = torch.device("cuda", torch.cuda.current_device())
+        if not all(_matching_keys(engine, plan, inventory, selected).values()):
+            _add_encapsulation_keys(
+                engine, plan, secret_key, inventory, device=device
+            )
     return inventory
 
 
@@ -68,9 +80,7 @@ def prepare(
 ) -> PreparedBootstrap:
     """Encode the plan's constants and diagonals and select its keys once.
 
-    Keys are selected from ``keys``, by default ``engine.keys``. ``like`` fixes the input signature (depth, scale, batch shape, device);
-    preparation refreshes it once and discards the output. Call before CUDA
-    Graph capture.
+    Keys are selected from ``keys``, by default ``engine.keys``. ``like`` fixes the input state (depth, scale, components, limb and ring extents, dtype, device); inputs of any batch shape in that state share the prepared object. Preparation refreshes ``like`` once and discards the output. Call before CUDA Graph capture.
     """
 
     if like.device.type == "cuda":
@@ -139,6 +149,16 @@ def modulus_raise(engine, ciphertext, plan: BootstrapPlan, *, keys=None):
     )
 
 
+def sub_sum(engine, ciphertext, plan: BootstrapPlan, *, keys=None):
+    r"""Return $\sum_{j<S/n}\operatorname{Rot}_{jn}(c)$ for a raised ciphertext; depth and scale are preserved and $n=S$ returns ``ciphertext``."""
+    if not plan.sub_sum_steps:
+        return ciphertext
+    algorithm, materials, ops = _step(engine, plan)
+    return algorithm.sub_sum(
+        ops, ciphertext, engine.keys if keys is None else keys, materials, True
+    )
+
+
 def coeffs_to_slots(engine, ciphertext, plan: BootstrapPlan, *, keys=None):
     r"""Apply $\alpha_C C$ and the $1/S$ normalization to a raised ciphertext."""
     algorithm, materials, ops = _step(engine, plan)
@@ -203,4 +223,5 @@ __all__ = [
     "prepare",
     "slots_to_coeffs",
     "split_real_imag",
+    "sub_sum",
 ]

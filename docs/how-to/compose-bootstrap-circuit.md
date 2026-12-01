@@ -2,7 +2,7 @@
 
 `fhelium.bootstrap.plan` assembles modulus raising, CoeffsToSlots, periodic reduction (EvalMod) and SlotsToCoeffs into a `BootstrapPlan`. A named profile supplies a common circuit; keyword arguments and `dataclasses.replace` replace individual components. Every plan uses the same key provisioning, refresh and preparation functions.
 
-For a complete executable example and measured configurations, start with [Bootstrap a full-slot CKKS ciphertext](../tutorial/composable-ckks-bootstrap). This guide assumes an `Engine` with Galois generator 5, a selected modulus chain, and an input range and precision requirement.
+For a complete executable example and measured configurations, start with [Bootstrap a full-slot CKKS ciphertext](../tutorial/composable-ckks-bootstrap). This guide assumes an `Engine` with a selected modulus chain, and an input range and precision requirement.
 
 ## Choose a profile or replace components
 
@@ -157,7 +157,7 @@ refreshed = bootstrap.bootstrap(engine, ciphertext, plan, keys=keys)
 
 `create_evaluation_keys` reuses compatible keys already in the inventory and generates the missing rotation, relinearization, conjugation and encapsulation keys. Each consumed depth receives the layout of `CkksConfig.key_layout(depth)`. `signed_power_of_two` composes rotations from a smaller key basis, and `signed_power_of_two_with_baby_steps` additionally supplies direct baby steps; inspect `plan.key_steps(strategy)` and `plan.key_requirements(strategy)` before generation. Selection uses the active Q supports, P basis, physical rows, ring dimension, dtype and device.
 
-For `message_domain="real"`, supply real slot messages. Complex execution batches its two reduction branches when `batch_branches=True`. `product_implementation="auto"` with `product_chunk_size=16` selects the weighted-product implementation from represented data and device; `None` requests native weighted products. `compress_diagonals=True` losslessly compresses eligible encoded integers.
+For `message_domain="real"`, supply real slot messages. Complex execution batches its two reduction branches when `batch_branches=True`. `product_implementation=None` selects the native weighted-product kernel, which reads dense and compressed diagonals in their stored layouts; naming `"triton-montgomery-weighted-sum"` selects the generated implementation, for which `product_chunk_size=16` sets the terms per launch. `compress_diagonals=True` losslessly compresses eligible encoded integers.
 
 ## Prepare repeated Eager or compiled execution
 

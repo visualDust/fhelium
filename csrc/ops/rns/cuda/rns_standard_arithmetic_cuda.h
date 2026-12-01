@@ -26,3 +26,11 @@ void rns_sum_standard_batch_out_cuda(const torch::Tensor source,
                                      const int64_t dim,
                                      const torch::Tensor rns_params,
                                      torch::Tensor out);
+
+void rns_moddown_rescale_numerator_out_cuda(const torch::Tensor base,
+                                            const torch::Tensor products,
+                                            const torch::Tensor row_scalars,
+                                            const torch::Tensor rns_params,
+                                            const int64_t drop_count,
+                                            torch::Tensor numerator,
+                                            torch::Tensor dropped);

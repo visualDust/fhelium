@@ -21,6 +21,7 @@ from fhelium.values import (
 from fhelium.algorithms._arithmetic import Arithmetic
 from fhelium.algorithms.linear._execution import (
     _apply_linear_transform,
+    _rotate_bound_path,
 )
 
 
@@ -119,6 +120,41 @@ class _CoreAlgorithm:
             target_depth=self.plan.raise_target_depth,
             keys=keys,
         )
+
+    def sub_sum(self, ops, value, keys, materials, prepare):
+        r"""Return $\sum_{j<S/n}\operatorname{Rot}_{jn}(x)$ by $x\leftarrow x+\operatorname{Rot}_r(x)$ over ``sub_sum_steps``."""
+        steps = self.plan.sub_sum_steps
+        binding = (-1, "sub_sum", value.depth)
+        if prepare:
+            from fhelium.bootstrap._keys import _select_rotation_paths
+
+            selected = _select_rotation_paths(
+                self.engine,
+                keys,
+                value.depth,
+                steps,
+                "independent",
+                value.device,
+                direct_steps=steps,
+            )
+            if selected is None:
+                raise ValueError(
+                    f"Missing SubSum rotation keys at depth {value.depth}: {steps}"
+                )
+            materials.rotation_paths[binding] = selected
+        paths = materials.rotation_paths[binding]
+        for step in steps:
+            value = self.engine.add(
+                value,
+                _rotate_bound_path(
+                    self.engine,
+                    value,
+                    step,
+                    rotation_paths=paths,
+                    basis_conversion=ops.basis_conversion,
+                ),
+            )
+        return value
 
     def _linear(self, ops, stages, plan, value, keys, materials, prepare):
         return _apply_linear_transform(
@@ -258,6 +294,8 @@ class _CoreAlgorithm:
             )
         raised = self.raise_modulus(coordinate, materials.raise_keys)
         del coordinate
+        if plan.sub_sum_steps:
+            raised = self.sub_sum(ops, raised, keys, materials, prepare)
         value = self.coeffs_to_slots(ops, raised, keys, materials, prepare)
         del raised
         real, imaginary = self.split(ops, value, keys, materials, prepare)
@@ -297,8 +335,10 @@ def _entry(engine: Engine, plan, value: Ciphertext) -> tuple[Ciphertext, float]:
 class PreparedBootstrap:
     """Caller-owned encoded constants, diagonals and selected keys for one plan.
 
-    :func:`fhelium.bootstrap.prepare` creates it for one input signature and
-    device. Calling it refreshes an input without encoding or key selection, so
+    :func:`fhelium.bootstrap.prepare` creates it for one input state (depth,
+    scale, components, limb and ring extents, dtype) and device; any batch
+    shape in that state shares the materials, which broadcast over the batch.
+    Calling it refreshes an input without encoding or key selection, so
     Eager execution, ``fhelium.compile`` capture and CUDA Graph replay read only
     the prepared materials. Drop the object, or call :meth:`close` after
     closing Graphs that use it, to release them.
@@ -351,9 +391,10 @@ class PreparedBootstrap:
             return cast(Ciphertext, captured)
         expected = self.input_signature
         data = dict(expected.tensors)["data"]
+        shape = value.data.shape
         if (
             any(getattr(value, key) != item for key, item in expected.metadata)
-            or tuple(value.data.shape) != data.shape
+            or (shape[0], *shape[-2:]) != (data.shape[0], *data.shape[-2:])
             or value.data.dtype != data.dtype
             or value.device != self.device
         ):

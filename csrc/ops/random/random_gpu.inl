@@ -23,7 +23,9 @@ __global__ void __launch_bounds__(kThreads)
                   int64_t limbs_per_group) {
   constexpr int per_block = kBlockWords / Sampler::kWords;
   constexpr int tile = kThreads * per_block;
-  __shared__ int64_t values[tile];
+  using sample_t =
+      std::invoke_result_t<const Sampler&, const uint32_t*, int64_t>;
+  __shared__ sample_t values[tile];
   const int64_t tile_begin = static_cast<int64_t>(blockIdx.x) * tile;
   const int local = threadIdx.x * per_block;
   if (tile_begin + local < count) {
@@ -79,7 +81,8 @@ __global__ void __launch_bounds__(kThreads)
                       scalar_t* out) {
   namespace core = ::fhelium::random::detail;
   constexpr int kCall = core::kSeededKeyCoefficientsPerCall;
-  const int64_t call = static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x;
+  const int64_t call =
+      static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x;
   if (call >= calls) {
     return;
   }
@@ -88,7 +91,11 @@ __global__ void __launch_bounds__(kThreads)
   const auto q = static_cast<uint64_t>(moduli[row * stride]);
   std::make_unsigned_t<scalar_t> values[kCall];
   core::seeded_key_residues<Rounds>(
-      seed_rows + digit * core::kSeededKeyRowWords, row, call * kCall, q, values);
+      seed_rows + digit * core::kSeededKeyRowWords,
+      row,
+      call * kCall,
+      q,
+      values);
   scalar_t* target = out + ((digit * rows + row) * calls + call) * kCall;
   for (int j = 0; j < kCall; ++j) {
     target[j] = static_cast<scalar_t>(values[j]);
@@ -160,7 +167,8 @@ void seeded_key_into(const int64_t* seed_rows,
                      int64_t ring_dimension,
                      scalar_t* out,
                      const at::Tensor& like) {
-  TORCH_CHECK(like.is_cuda(), "GPU seeded-key expansion requires GPU seed rows");
+  TORCH_CHECK(like.is_cuda(),
+              "GPU seeded-key expansion requires GPU seed rows");
   if (digits == 0 || rows == 0) {
     return;
   }
@@ -171,7 +179,9 @@ void seeded_key_into(const int64_t* seed_rows,
                   static_cast<unsigned>(rows),
                   static_cast<unsigned>(digits));
   detail_gpu::seeded_key_kernel<Rounds, scalar_t>
-      <<<grid, detail_gpu::kThreads, 0,
+      <<<grid,
+         detail_gpu::kThreads,
+         0,
          FHELIUM_RANDOM_GPU_STREAM(like.device().index())>>>(
           seed_rows, moduli, stride, rows, calls, out);
   FHELIUM_RANDOM_GPU_CHECK_LAUNCH();

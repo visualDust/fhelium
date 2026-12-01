@@ -62,7 +62,7 @@ $$
 
 A compiled method keeps one `CompiledCallable` per instance, with its own specializations; the two layers in the example each report two specializations. Capture reads instance attributes such as `self.prepared` as materials, which each call locates again on the instance.
 
-`forward` calls the compiled `activate`. A compiled helper called during capture runs its source function on the traced arguments, so it is inlined and compiled under the options of the outer callable, and `forward` has one captured module and one schedule. Calling `layer.activate(...)` directly uses its own specializations.
+`forward` calls the compiled `activate`. A compiled helper called during capture is a separate compilation unit: the call selects or prepares `activate`'s specialization for the traced argument's state, and `forward`'s schedule calls that specialization's schedule. Calling `layer.activate(...)` directly uses the same specializations. Decorating the helper with `@fc.compile(inline=True)` instead compiles its operations as part of `forward`.
 
 Python scalars are static parameters. Each `gain` value selects its own specialization; a quantity that changes from call to call should be a Tensor or value argument. Specialization records value kind, shape, strides, dtype, device, CKKS state, and static scalar arguments; Tensor contents and storage addresses are not part of it, so a new ciphertext with the same state reuses the specialization.
 

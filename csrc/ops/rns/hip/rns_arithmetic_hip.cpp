@@ -12,22 +12,6 @@ at::Tensor montgomery_mul(const at::Tensor& lhs,
   return rns_montgomery_mul_hip(lhs, rhs, rns_params);
 }
 
-void montgomery_weighted_sum_out(at::TensorList ciphertexts,
-                                 at::TensorList plaintexts,
-                                 const at::Tensor& rns_params,
-                                 at::Tensor& out) {
-  rns_montgomery_weighted_sum_out_hip(ciphertexts, plaintexts, rns_params, out);
-}
-
-void montgomery_weighted_sums_out(at::TensorList ciphertexts,
-                                  at::TensorList plaintexts,
-                                  int64_t group_count,
-                                  const at::Tensor& rns_params,
-                                  at::Tensor& out) {
-  rns_montgomery_weighted_sums_hip(
-      ciphertexts, plaintexts, group_count, rns_params, out);
-}
-
 void montgomery_mul_cyclic_compressed_out(const at::Tensor& lhs,
                                           const at::Tensor& compressed_rhs,
                                           const at::Tensor& rns_params,

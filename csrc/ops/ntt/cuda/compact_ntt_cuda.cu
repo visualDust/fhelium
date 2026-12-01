@@ -13,13 +13,17 @@ namespace compact = fhelium::ntt::compact;
 namespace {
 
 template <typename Function>
-void dispatch(const torch::Tensor& tensor, const char* name, Function&& function) {
+void dispatch(const torch::Tensor& tensor,
+              const char* name,
+              Function&& function) {
   const c10::cuda::CUDAGuard guard(tensor.device());
   const auto stream = at::cuda::getCurrentCUDAStream(tensor.device().index());
   if (tensor.scalar_type() == at::kInt) {
     function(int32_t{}, stream.stream());
   } else {
-    TORCH_CHECK(tensor.scalar_type() == at::kLong, name, " requires int32 or int64 residues");
+    TORCH_CHECK(tensor.scalar_type() == at::kLong,
+                name,
+                " requires int32 or int64 residues");
     function(int64_t{}, stream.stream());
   }
 }
@@ -52,31 +56,32 @@ void compact_inverse_ntt_cuda(torch::Tensor residues,
                               const torch::Tensor& rns_params,
                               CompactInverseResult result) {
   const auto values = view_rns_batch_3d(residues, "residues");
-  dispatch(values, "compact_inverse_ntt_cuda", [&](auto zero, cudaStream_t stream) {
-    using T = decltype(zero);
-    const auto v = compact::operand<T>(values);
-    auto run = [&](auto output) {
-      output.data = v.data;
-      output.batch_stride = v.layout.batch_stride;
-      output.row_stride = v.layout.row_stride;
-      compact::inverse<T>(v, output, inverse_twiddles, rns_params, stream);
-    };
-    using compact::InverseOutput;
-    switch (result) {
-      case CompactInverseResult::Montgomery:
-        run(compact::StoreInverse<T, InverseOutput::Montgomery>{});
-        break;
-      case CompactInverseResult::StandardLazy:
-        run(compact::StoreInverse<T, InverseOutput::StandardLazy>{});
-        break;
-      case CompactInverseResult::Standard:
-        run(compact::StoreInverse<T, InverseOutput::Standard>{});
-        break;
-      case CompactInverseResult::Centered:
-        run(compact::StoreInverse<T, InverseOutput::Centered>{});
-        break;
-    }
-  });
+  dispatch(
+      values, "compact_inverse_ntt_cuda", [&](auto zero, cudaStream_t stream) {
+        using T = decltype(zero);
+        const auto v = compact::operand<T>(values);
+        auto run = [&](auto output) {
+          output.data = v.data;
+          output.batch_stride = v.layout.batch_stride;
+          output.row_stride = v.layout.row_stride;
+          compact::inverse<T>(v, output, inverse_twiddles, rns_params, stream);
+        };
+        using compact::InverseOutput;
+        switch (result) {
+          case CompactInverseResult::Montgomery:
+            run(compact::StoreInverse<T, InverseOutput::Montgomery>{});
+            break;
+          case CompactInverseResult::StandardLazy:
+            run(compact::StoreInverse<T, InverseOutput::StandardLazy>{});
+            break;
+          case CompactInverseResult::Standard:
+            run(compact::StoreInverse<T, InverseOutput::Standard>{});
+            break;
+          case CompactInverseResult::Centered:
+            run(compact::StoreInverse<T, InverseOutput::Centered>{});
+            break;
+        }
+      });
 }
 
 void compact_forward_ntt_add_scaled_cuda(torch::Tensor source,
@@ -90,23 +95,32 @@ void compact_forward_ntt_add_scaled_cuda(torch::Tensor source,
               "NTT addend must match source shape, dtype and device");
   TORCH_CHECK(multiplier.device() == source.device() &&
                   multiplier.scalar_type() == source.scalar_type() &&
-                  multiplier.dim() == 1 && multiplier.size(0) == source.size(-2),
+                  multiplier.dim() == 1 &&
+                  multiplier.size(0) == source.size(-2),
               "NTT multiplier must match prime rows, dtype and device");
   fhelium::ntt::validate_no_residue_overlap(source, addend, "NTT addend");
-  fhelium::ntt::validate_no_residue_overlap(source, multiplier, "NTT multiplier");
+  fhelium::ntt::validate_no_residue_overlap(
+      source, multiplier, "NTT multiplier");
   const auto values = view_rns_batch_3d(source, "source");
   const auto addends = view_rns_batch_3d(addend, "addend");
-  TORCH_CHECK(addends.stride(2) == 1, "NTT addend requires unit coefficient stride");
-  dispatch(values, "compact_forward_ntt_add_scaled_cuda", [&](auto zero, cudaStream_t stream) {
-    using T = decltype(zero);
-    const auto v = compact::operand<T>(values);
-    const compact::StoreAddScaled<T> output{
-        v.data,          v.layout.batch_stride,  v.layout.row_stride,
-        addends.data_ptr<T>(), addends.stride(0), addends.stride(1),
-        multiplier.data_ptr<T>(), multiplier.stride(0)};
-    compact::forward<T, compact::Load::ToMontgomery>(
-        v, v, output, forward_twiddles, rns_params, stream);
-  });
+  TORCH_CHECK(addends.stride(2) == 1,
+              "NTT addend requires unit coefficient stride");
+  dispatch(values,
+           "compact_forward_ntt_add_scaled_cuda",
+           [&](auto zero, cudaStream_t stream) {
+             using T = decltype(zero);
+             const auto v = compact::operand<T>(values);
+             const compact::StoreAddScaled<T> output{v.data,
+                                                     v.layout.batch_stride,
+                                                     v.layout.row_stride,
+                                                     addends.data_ptr<T>(),
+                                                     addends.stride(0),
+                                                     addends.stride(1),
+                                                     multiplier.data_ptr<T>(),
+                                                     multiplier.stride(0)};
+             compact::forward<T, compact::Load::ToMontgomery>(
+                 v, v, output, forward_twiddles, rns_params, stream);
+           });
 }
 
 void compact_forward_ntt_keyswitch_accumulate_cuda(
@@ -117,7 +131,9 @@ void compact_forward_ntt_keyswitch_accumulate_cuda(
     torch::Tensor accumulator0_qp,
     torch::Tensor accumulator1_qp,
     int64_t key_row_start,
-    int64_t key_p_row_start) {
+    int64_t key_p_row_start,
+    int64_t skip_row_start,
+    int64_t skip_row_count) {
   for (const auto& tensor : {key_digit_qp, accumulator0_qp, accumulator1_qp}) {
     TORCH_CHECK(tensor.device() == coefficient_digit_qp.device() &&
                     tensor.scalar_type() == coefficient_digit_qp.scalar_type(),
@@ -132,9 +148,12 @@ void compact_forward_ntt_keyswitch_accumulate_cuda(
   }
   at::assert_no_overlap(accumulator0_qp, accumulator1_qp);
   at::assert_no_overlap(coefficient_digit_qp, key_digit_qp);
-  const auto digit = view_rns_batch_3d(coefficient_digit_qp, "coefficient_digit_qp");
-  const auto accumulator0 = view_rns_batch_3d(accumulator0_qp, "accumulator0_qp");
-  const auto accumulator1 = view_rns_batch_3d(accumulator1_qp, "accumulator1_qp");
+  const auto digit =
+      view_rns_batch_3d(coefficient_digit_qp, "coefficient_digit_qp");
+  const auto accumulator0 =
+      view_rns_batch_3d(accumulator0_qp, "accumulator0_qp");
+  const auto accumulator1 =
+      view_rns_batch_3d(accumulator1_qp, "accumulator1_qp");
   constexpr const char* operation = "forward_ntt_compact_keyswitch_accumulate";
   check_rns_binary_3d(accumulator0, digit, operation, false);
   check_rns_binary_3d(accumulator1, digit, operation, false);
@@ -150,8 +169,11 @@ void compact_forward_ntt_keyswitch_accumulate_cuda(
                     tensor.stride(1) * tensor.element_size() % 16 == 0,
                 "Fused NTT key products require 16-byte aligned rows");
   }
-  const auto key_rows = fhelium::detail::key_row_map(
-      digit.size(1), key_digit_qp.size(1), key_row_start, key_p_row_start, operation);
+  const auto key_rows = fhelium::detail::key_row_map(digit.size(1),
+                                                     key_digit_qp.size(1),
+                                                     key_row_start,
+                                                     key_p_row_start,
+                                                     operation);
   dispatch(digit, operation, [&](auto zero, cudaStream_t stream) {
     using T = decltype(zero);
     const auto d = compact::operand<T>(digit);
@@ -167,6 +189,13 @@ void compact_forward_ntt_keyswitch_accumulate_cuda(
         static_cast<int>(key_rows.q_rows),
         static_cast<int>(key_rows.p_row_start)};
     compact::forward<T, compact::Load::Plain>(
-        d, d, output, forward_twiddles, rns_params, stream);
+        d,
+        d,
+        output,
+        forward_twiddles,
+        rns_params,
+        stream,
+        compact::RowSkip{static_cast<int>(skip_row_start),
+                         static_cast<int>(skip_row_count)});
   });
 }

@@ -2,6 +2,7 @@
 // folders.
 
 #include "fhelium-compiler/Dialect/Logical/IR/LogicalDialect.h"
+#include "fhelium-compiler/Dialect/CKKS/Utils/Utils.h"
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
@@ -144,7 +145,18 @@ static FailureOr<CiphertextType> rescaledProduct(
             type.getScaleValue() * factor / chain.getRescaleDivisors()[depth]);
 }
 
-static FailureOr<CiphertextType> inferBinary(std::optional<Location> location,
+// The batch shape of a ciphertext or of a public message Tensor
+// `[*batch, slots]`.
+static ArrayRef<int64_t> operandBatch(Value operand) {
+  if (auto type = dyn_cast<CiphertextType>(operand.getType()))
+    return type.getBatchShape();
+  if (auto tensor = dyn_cast<RankedTensorType>(operand.getType());
+      tensor && tensor.getRank())
+    return tensor.getShape().drop_back();
+  return {};
+}
+
+static FailureOr<CiphertextType> inferJoined(std::optional<Location> location,
                                              ValueRange operands,
                                              bool product) {
   auto lhs = dyn_cast<CiphertextType>(operands[0].getType());
@@ -173,6 +185,19 @@ static FailureOr<CiphertextType> inferBinary(std::optional<Location> location,
   }
   CiphertextType joined = at(lhs, depth, left);
   return product ? rescaledProduct(location, joined, right) : joined;
+}
+
+static FailureOr<CiphertextType> inferBinary(std::optional<Location> location,
+                                             ValueRange operands,
+                                             bool product) {
+  // Batch axes broadcast right-aligned; size-one and missing axes repeat.
+  FailureOr<SmallVector<int64_t>> batch = ckks::broadcastBatch(
+      operandBatch(operands[0]), operandBatch(operands[1]));
+  if (failed(batch))
+    return emitOptionalError(location, "batch shapes do not broadcast");
+  FailureOr<CiphertextType> joined = inferJoined(location, operands, product);
+  if (failed(joined)) return joined;
+  return cast<CiphertextType>(withBatch(*joined, *batch));
 }
 
 #define FHELIUM_LOGICAL_INFER(Op, body)                         \

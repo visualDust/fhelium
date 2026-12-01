@@ -259,7 +259,6 @@ def test_secret_key_weight_and_basis_conversion(device):
         q_depth_groups=((254279681, 253493249), (205651969, 204865537)),
         p_moduli=(257949697, 258605057),
         scale=2.0**40,
-        galois_generator=5,
         enforce_security_budget=False,
     )
     target = CkksConfig.catalog_suffix_chain(
@@ -268,7 +267,6 @@ def test_secret_key_weight_and_basis_conversion(device):
         depth=2,
         p_count=1,
         catalog_logN=14,
-        galois_generator=5,
         enforce_security_budget=False,
     )
     engine, other = Engine(config, rng_seed=327), Engine(target)

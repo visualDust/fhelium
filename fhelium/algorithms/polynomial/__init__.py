@@ -3,7 +3,10 @@ r"""Polynomials, evaluation plans and homomorphic polynomial evaluation.
 A :class:`Polynomial` stores ascending power or Chebyshev coefficients over an
 interval. A plan object (for example :class:`BlockedChebyshevPlan`) selects the
 evaluation schedule and reports ``required_depths(p)`` and
-``operation_inventory(p)``. :func:`evaluate` executes a plan on a ciphertext.
+``operation_inventory(p)``. :func:`evaluate` executes a plan on a ciphertext;
+:func:`prepare` encodes its scalar constants and selects its relinearization
+keys once so repeated :func:`evaluate` calls and Compile capture only read the
+prepared materials.
 
 A plan, built-in or custom, provides:
 
@@ -26,6 +29,8 @@ The input coordinate is the polynomial's normalized coordinate $x$.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any, cast
 
 import numpy as np
 
@@ -73,14 +78,77 @@ def plan(p: Polynomial):
     )
 
 
-def evaluate(
+@dataclass
+class PreparedPolynomial:
+    """Encoded scalar constants and selected relinearization keys owned by the caller.
+
+    The object is produced by :func:`prepare` for one input depth, scale and
+    device. Passing it to :func:`evaluate` reuses its materials without
+    encoding or key selection; drop the object to release them.
+    """
+
+    polynomial: Polynomial
+    plan: Any
+    output_scale: float | None
+    _constants: dict = field(default_factory=dict, repr=False)
+    _relinearization_keys: dict = field(default_factory=dict, repr=False)
+
+
+def _run(engine, ciphertext, prepared, keys, *, prepare_materials):
+    from fhelium.algorithms._arithmetic import Arithmetic
+
+    selected, p = prepared.plan, prepared.polynomial
+    depth = ciphertext.depth + selected.required_depths(p)
+    scales = list(engine.config.scales)
+    if prepared.output_scale is not None:
+        scales[depth] = float(prepared.output_scale)
+    arithmetic = Arithmetic(
+        engine,
+        prepared._constants,
+        _prepare_materials=prepare_materials,
+        _scales=tuple(scales),
+        _relinearization_bindings=prepared._relinearization_keys,
+    )
+    return selected.evaluate(
+        arithmetic, ciphertext, p, relinearization_key=keys
+    )
+
+
+def prepare(
     engine,
-    ciphertext,
+    like,
     p: Polynomial,
     plan=None,
     *,
     keys=None,
     output_scale: float | None = None,
+) -> PreparedPolynomial:
+    """Encode scalar constants and select relinearization keys for inputs with the state of ``like``.
+
+    The preparation evaluates the plan once on ``like`` (any ciphertext with
+    the intended depth, scale, batch shape and device). Each distinct scalar
+    plaintext is encoded once, drawing stochastic-rounding samples;
+    keys are selected per product depth from ``keys``, by default
+    ``engine.keys``, and recorded by depth. ``keys`` can also supply a key or a
+    depth-to-key mapping. The result does not retain ``like``.
+    """
+
+    selected = globals()["plan"](p) if plan is None else plan
+    prepared = PreparedPolynomial(p, selected, output_scale)
+    keys = engine.keys if keys is None else keys
+    _run(engine, like, prepared, keys, prepare_materials=True)
+    return prepared
+
+
+def evaluate(
+    engine,
+    ciphertext,
+    p: Polynomial | None = None,
+    plan=None,
+    *,
+    keys=None,
+    output_scale: float | None = None,
+    prepared: PreparedPolynomial | None = None,
 ):
     r"""Evaluate $p(x)$ slot-wise on a ciphertext at depth $d$.
 
@@ -88,24 +156,34 @@ def evaluate(
     actual scale ``output_scale`` (default $\Delta_{d+L}$ of the configuration).
     Intermediate basis values follow $s_{k+1}=s_k^2/\rho_k$ from the input's
     actual scale; coefficient products select plaintext scales that reach the
-    configured scale of their output depth. ``keys`` supplies the
+    configured scale of their output depth. The input polynomial domain is
+    retained.
+
+    Without ``prepared``, every scalar constant is encoded for this call,
+    consuming stochastic-rounding samples, and ``keys`` supplies the
     relinearization key, either directly or through an ``EvaluationKeySet``,
-    by default ``engine.keys``; degree-one polynomials need none. The input polynomial domain is retained.
+    by default ``engine.keys``; degree-one polynomials need none. With
+    ``prepared``, its polynomial, plan, output scale, plaintexts and selected
+    keys are used: the call encodes nothing, consumes no stochastic-rounding
+    samples and does not consult ``keys``. The input must have the depth and
+    scale of the ciphertext used for :func:`prepare`.
     """
 
-    from fhelium.algorithms._arithmetic import Arithmetic
-
-    selected = globals()["plan"](p) if plan is None else plan
-    depth = ciphertext.depth + selected.required_depths(p)
-    scales = list(engine.config.scales)
-    if output_scale is not None:
-        scales[depth] = float(output_scale)
-    arithmetic = Arithmetic(engine, {}, _scales=tuple(scales))
-    return selected.evaluate(
-        arithmetic,
+    if prepared is not None:
+        return _run(
+            engine,
+            ciphertext,
+            prepared,
+            prepared._relinearization_keys,
+            prepare_materials=False,
+        )
+    selected = globals()["plan"](cast(Polynomial, p)) if plan is None else plan
+    return _run(
+        engine,
         ciphertext,
-        p,
-        relinearization_key=engine.keys if keys is None else keys,
+        PreparedPolynomial(cast(Polynomial, p), selected, output_scale),
+        engine.keys if keys is None else keys,
+        prepare_materials=True,
     )
 
 
@@ -118,8 +196,10 @@ __all__ = [
     "HornerPlan",
     "PatersonStockmeyerPlan",
     "Polynomial",
+    "PreparedPolynomial",
     "RecursiveChebyshevPlan",
     "chebyshev_fit",
     "evaluate",
     "plan",
+    "prepare",
 ]

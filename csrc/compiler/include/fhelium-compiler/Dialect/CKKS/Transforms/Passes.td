@@ -69,6 +69,69 @@ def SinkModSwitch : Pass<"fhelium-sink-mod-switch", "::mlir::func::FuncOp"> {
   let dependentDialects = ["::fhelium::ckks::CKKSDialect"];
 }
 
+def RecoverStructuredSums : Pass<"fhelium-recover-structured-sums", "::mlir::func::FuncOp"> {
+  let summary = "Recover plaintext-product sums and rotation sums written term by term";
+  let description = [{
+    An addition tree is a tree of `add` operations whose inner sums have no
+    other use; its leaves are the operands that are not inner sums.
+
+    A tree whose leaves are single-use `multiply_plaintext` results of
+    NTT/Montgomery ciphertexts in one state, with plaintexts of one actual
+    scale and without `strided_sparse` compression, computes
+    $y = \sum_t c_t p_t$ and becomes `sum_plaintext_products`. Trees with
+    one result type over the same multiset of ciphertexts become one
+    operation with `group_count` $G$ and rows in the ciphertext order of the
+    first tree, placed before the first use of any of their sums; tree $g$
+    is replaced by `select_batch` of item $g$. A tree with an operand defined
+    after that position is recovered alone. Every residue of the result is
+    unchanged.
+
+    A tree whose leaves include at least two single-use nonzero `rotate`
+    results with one key layout, default output domain and exact basis
+    conversion, equal remaining options and pairwise distinct sources, and
+    whose other leaves have the type of those sources and of the sum, becomes
+    `rotation_sum` with the unrotated leaves as zero steps. The rotation sum
+    divides the summed key products by $P$ once instead of once per
+    rotation, so its result differs from the written sum within the same
+    error bound. Rotations of one source stay for `fhelium-hoist-rotations`.
+
+    A tree that meets neither condition is unchanged. Each `add` belongs to
+    one tree, so the pass is linear in the number of operations.
+  }];
+  let statistics = [
+    Statistic<"sums", "sums", "Recovered sum_plaintext_products operations">,
+    Statistic<"groups", "groups", "Recovered operations with several groups">,
+    Statistic<"terms", "terms", "Plaintext products placed in recovered sums">,
+    Statistic<"rotationSums", "rotation-sums", "Recovered rotation_sum operations">,
+    Statistic<"rotationTerms", "rotation-terms", "Terms placed in recovered rotation sums">
+  ];
+  let dependentDialects = ["::fhelium::ckks::CKKSDialect"];
+}
+
+def GroupPlaintextOperands : Pass<"fhelium-group-plaintext-operands", "::mlir::func::FuncOp"> {
+  let summary = "Give the plaintexts of each weighted sum as one operand";
+  let description = [{
+    A `sum_plaintext_products` with several plaintexts reads them as one
+    plaintext whose leading batch axes enumerate its row-major items. When
+    the plaintexts are batch items `0, 1, ...` of one value with leading
+    axes `[n]`, or items `[g, t]` of one value with leading axes `[G, T]`,
+    the sum reads that value, stored as one Tensor. When every plaintext is
+    a `material` or a batch item of one and all have one type, the sum reads
+    a new `material` of the stacked type named `<function>/plaintexts<k>`
+    whose `members` and `items` attributes name the item sources; execution
+    binds it as a table of the addresses of the separately stored items,
+    unless the sum names a `triton-` implementation, which reads Tensors.
+    Other sums are unchanged. Selections and materials that no other
+    operation reads are erased. Every residue of every result is unchanged.
+  }];
+  let statistics = [
+    Statistic<"stacked", "stacked", "Sums that read the items' source value">,
+    Statistic<"grouped", "grouped", "Sums that read a plaintext table">,
+    Statistic<"items", "items", "Plaintexts placed in one operand">
+  ];
+  let dependentDialects = ["::fhelium::ckks::CKKSDialect"];
+}
+
 def HoistRotations : Pass<"fhelium-hoist-rotations", "::mlir::func::FuncOp"> {
   let summary = "Group rotations of one ciphertext into rotate_many";
   let description = [{
@@ -111,7 +174,7 @@ def OutlinePreparation : Pass<"fhelium-outline-preparation", "::mlir::ModuleOp">
     `fhelium_ckks.material` with symbol `prepared_<i>` and the same type.
     Existing `@f_prepare` arguments and operations stay first; the
     function attribute `fhelium_ckks.preparation` of `@f` names it.
-    Materials stay in `@f` when only their own value is used. Private
+    Materials and batch selections of materials stay in `@f`. Private
     functions, such as bootstrap callees, are not outlined.
   }];
   let dependentDialects = ["::fhelium::ckks::CKKSDialect", "::mlir::func::FuncDialect"];

@@ -29,8 +29,7 @@ fhelium/
   store/           value store references, generations, and repository
   residency/       live-value ownership, accounting, admission, plans, and lifetimes
   algorithms/      polynomial evaluation and linear transforms over Eager arithmetic
-  bootstrap/       CKKS full-slot bootstrapping plans, keys, preparation, and steps
-  experimental/    opt-in multiparty CKKS
+  bootstrap/       CKKS bootstrapping plans (full-slot and periodic), keys, preparation, and steps
   benchmarks/      benchmark definitions, evidence schemas, and built-in runners
   utils/           narrowly shared algorithms such as rotation decomposition
   _cli/            command-line entry points
@@ -220,7 +219,6 @@ Run `python scripts/generate_native_wrappers.py` after changing a native schema 
 | Versioned value serialization | `fhelium/serialization/value.py` |
 | Polynomial evaluation and linear transforms | `fhelium/algorithms/polynomial/`, `fhelium/algorithms/linear/` |
 | Bootstrapping plans, keys, and periodic reduction | `fhelium/bootstrap/` |
-| Multiparty CKKS | `fhelium/experimental/mpc/` |
 
 ## Focused test entry points
 

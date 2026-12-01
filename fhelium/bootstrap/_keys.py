@@ -194,6 +194,10 @@ def _consumers(
     consumers: list[_Consumer] = []
     depth = bootstrap.modulus_raise_target_depth
     reduction_start = reduction_stop = depth
+    # SubSum rotates the raised value by each step in sequence with direct keys.
+    sub_sum = _offsets(bootstrap.sub_sum_steps, 2 * bootstrap.num_slots)
+    if sub_sum:
+        consumers.append((depth, sub_sum, "independent", sub_sum))
     for stages, evaluator, forward in (
         (bootstrap.coeffs_to_slots, bootstrap.coeffs_to_slots_evaluator, True),
         (bootstrap.slots_to_coeffs, bootstrap.slots_to_coeffs_evaluator, False),
@@ -206,7 +210,7 @@ def _consumers(
             ):
                 direct_babies = _offsets(
                     cast(Iterable[int], baby_offsets(transform)),
-                    bootstrap.engine.config.N,
+                    2 * transform.slots,
                 )
             for index, (consumer_depth, offsets, kind) in enumerate(
                 _stage_rotation_uses(evaluator, transform, depth)
@@ -237,6 +241,19 @@ def _geometry(
         "dtype": engine.dtype,
         "device": device,
     }
+
+
+def _covers(engine, layout: _Layout, depth: int | None) -> bool:
+    """Whether keys stored in ``layout`` switch values whose active basis is that of ``depth``.
+
+    As in :meth:`EvaluationKeySet.select_rotations`, the basis primes must lie in the key's digits in basis order and occupy consecutive stored rows. On a suffix chain this holds for every depth at or after the layout's generation depth; chains that restore primes at later depths can fail it at later depths.
+    """
+    basis = engine.config.q_prime_ids(0 if depth is None else depth)
+    represented = tuple(row for digit in layout[2] for row in digit)
+    if tuple(row for row in represented if row in basis) != basis:
+        return False
+    start = layout[1].index(basis[0])
+    return layout[1][start : start + len(basis)] == basis
 
 
 def _layout(engine, depth: int) -> _Layout:
@@ -363,9 +380,7 @@ def _rotation_additions(
         choices = []
         for stored in physical:
             layout = reproducible.get(stored)
-            if layout is not None and layout[0] > (
-                0 if depth is None else depth
-            ):
+            if layout is not None and not _covers(engine, layout, depth):
                 continue
             added: set[_Addition] = set()
             prefixes: set[tuple[int | None, int]] = set()
@@ -421,7 +436,7 @@ def _rotation_additions(
             tuple(
                 (layout, frozenset(((step, layout),)), frozenset())
                 for layout in ordered_layouts
-                if layout[0] <= (0 if depth is None else depth)
+                if _covers(engine, layout, depth)
             )
             for depth, step in ordered_needs
         ),
@@ -469,17 +484,13 @@ def _rotation_additions(
                 stored: set(present) for stored, present in existing.items()
             }
             for step, layout in unique:
-                if layout[0] <= (0 if depth is None else depth):
+                if _covers(engine, layout, depth):
                     combined.setdefault(layout[1:], set()).add(step)
             unshared += not any(
                 steps <= present for present in combined.values()
             )
         return payload, unshared, len(unique), tuple(sorted(unique))
 
-    full_start = tuple(
-        next(i for i, (layout, _, _) in enumerate(choices) if layout == full)
-        for choices in options
-    )
     active_start = tuple(
         next(
             (
@@ -490,6 +501,15 @@ def _rotation_additions(
             0,
         )
         for depth, choices in zip(depths, options, strict=True)
+    )
+    # The full layout covers every depth of a suffix chain; a depth whose
+    # basis it does not cover starts from its own layout.
+    full_start = tuple(
+        next(
+            (i for i, (layout, _, _) in enumerate(choices) if layout == full),
+            active,
+        )
+        for choices, active in zip(options, active_start, strict=True)
     )
     starts = {full_start, active_start}
     for common in ordered_layouts:

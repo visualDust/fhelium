@@ -1,6 +1,6 @@
 [project]
 name = "fhelium"
-version = "0.60.0"
+version = "0.60.1"
 description = "A tensor-native CKKS framework with Python and PyTorch for CPU, NVIDIA CUDA, and experimental AMD ROCm source builds."
 authors = [
     { name = "Gavin Gong", email = "gavin@gong.host" },
@@ -110,10 +110,10 @@ ignore = [
 
 [tool.ruff.lint.isort]
 combine-as-imports = true
-known-first-party = ["fhelium"]
+known-first-party = ["fhelium", "fhelium_heir", "fhelium_mpc"]
 
 [tool.pyright]
-include = ["fhelium", "scripts"]
+include = ["fhelium", "scripts", "plugins/heir", "plugins/mpc"]
 # Generated MLIR Python bindings; their modules are resolved through the
 # extension stubs installed with them.
 exclude = ["fhelium/_mlir"]
@@ -130,6 +130,8 @@ build = [
     "scikit-build-core==1.0.3",
 ]
 dev = [
+    "fhelium-heir",
+    "fhelium-mpc",
     "jsonschema==4.26.0",
     "packaging==26.3",
     "pre-commit==4.5.1",
@@ -146,6 +148,13 @@ fhelium = [
     "ninja==1.13.0",
     "torch==2.15.0",
 ]
+
+[tool.uv.workspace]
+members = ["plugins/heir", "plugins/mpc"]
+
+[tool.uv.sources]
+fhelium-heir = { workspace = true }
+fhelium-mpc = { workspace = true }
 
 [tool.uv]
 # Keep the default developer Torch line aligned with the current configurations

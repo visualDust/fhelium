@@ -113,8 +113,8 @@ def _operator_latency(
     engine.keys.update(
         engine.create_keys(
             EvaluationKeyRequirements(
-                rotation_steps=frozenset(rotation_steps),
-                requires_relinearization=True,
+                rotations={step: frozenset({0}) for step in rotation_steps},
+                relinearization=frozenset({0}),
             ),
             device=device,
         )

@@ -19,7 +19,7 @@ and the Python members replace hyphens with underscores. `slots16384-scale40-dep
 
 - The scale field is $\log_2$ of `config.scale_at(config.max_depth)`. The default scales of earlier depths are derived from the rescale ratios and stay within about one bit of it; depth zero may hold a larger scale when its first rescale ratio exceeds the target.
 - The depth field is `config.max_depth`, the number of one-depth transitions available from depth zero.
-- A `-boot{k}` suffix marks a chain for full-slot bootstrapping: its first 16 depths form the segment consumed by the default `"3/38"` profile of `fhelium.bootstrap.plan`, leaving `k` application depths after each refresh. These presets use Galois generator 5, which full-slot bootstrapping requires, and Q primes of about 25, 28, and 30 bits; their key layouts take auxiliary primes from P and from Q primes inactive at the source depth.
+- A `-boot{k}` suffix marks a chain for full-slot bootstrapping: its first 16 depths form the segment consumed by the default `"3/38"` profile of `fhelium.bootstrap.plan`, leaving `k` application depths after each refresh. These presets use Q primes of about 25, 28, and 30 bits; their key layouts take auxiliary primes from P and from Q primes inactive at the source depth.
 
 The residue dtype follows the prime widths: the Engine selects `torch.int32` residues when every configured prime is below $2^{30}$ and `torch.int64` otherwise. Every built-in preset uses primes below $2^{30}$ and therefore runs with `torch.int32`; `engine.dtype` reports the selection.
 

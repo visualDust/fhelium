@@ -1,6 +1,6 @@
 """Identify a Python source and the static values it reads before capture.
 
-:func:`source_identity` digests a function, bound method or callable object together with everything it reads: its code, defaults, closure cells, the globals and module attributes it loads, the attributes it reads from bound instances, the Engine configurations and installed keys it reaches and the layouts of the Tensors and CKKS values among them, with the environment of the process (:func:`environment_identity`). Tensor contents are excluded. The scan accepts a statically checked subset of Python: assignments to local names, ``for`` loops, ``if`` statements, expressions including starred unpacking, calls of pure builtins, ``math`` and ``torch`` functions, Engine methods, other functions in the subset and compiled callables, and reads of the CKKS and Tensor metadata attributes. Any other construct raises :class:`CacheIneligible`.
+:func:`source_identity` digests a function, bound method or callable object together with everything it reads: its code, defaults, closure cells, the globals and module attributes it loads, the attributes it reads from bound instances, the Engine configurations and installed keys it reaches and the layouts of the Tensors and CKKS values among them, with the environment of the process (:func:`environment_identity`). Tensor contents are excluded. The scan accepts a statically checked subset of Python: assignments to local names, ``for`` loops, ``if`` statements, expressions including starred unpacking, calls of pure builtins, ``math`` and ``torch`` functions, Engine methods, other functions in the subset and compiled callables, reads of the CKKS and Tensor metadata attributes, and attribute chains on the source's parameters. Any other construct raises :class:`CacheIneligible`.
 """
 
 from __future__ import annotations
@@ -107,7 +107,6 @@ _METADATA = {
     "q_bases",
     "q_moduli",
     "p_moduli",
-    "galois_generator",
 }
 _TENSOR_METHODS = {
     "size",
@@ -322,9 +321,14 @@ class _Eligibility(ast.NodeVisitor):
         ast.expr_context,
     )
 
-    def __init__(self, function, path, scan, receiver=_NO_RECEIVER):
+    def __init__(
+        self, function, path, scan, receiver=_NO_RECEIVER, arguments=None
+    ):
         self.function, self.path, self.scan = function, path, scan
         self.receiver = None
+        # Parameters of the scanned source; attribute chains on them read the
+        # call arguments, whose values enter the call signature.
+        self.arguments = frozenset(arguments or ())
         self.environment = {
             name: (value, _step(path, "global", name))
             for name, value in function.__globals__.items()
@@ -478,6 +482,11 @@ class _Eligibility(ast.NodeVisitor):
     def visit_Attribute(self, node):
         if not isinstance(node.ctx, ast.Load):
             raise CacheIneligible("Assignments to bound state are not cached")
+        base = node.value
+        while isinstance(base, ast.Attribute):
+            base = base.value
+        if isinstance(base, ast.Name) and base.id in self.arguments:
+            return
         external = self._external(node)
         if external is not None:
             value, path = external
@@ -680,7 +689,15 @@ class _Scan:
         if type(function) is types.MethodType:
             receiver, function = function.__self__, function.__func__
         code = function.__code__
-        members = _Eligibility(function, path, self, receiver).check()
+        members = _Eligibility(
+            function,
+            path,
+            self,
+            receiver,
+            _parameters(code, receiver is not _NO_RECEIVER)
+            if path == _ROOT
+            else None,
+        ).check()
         globals_ = function.__globals__
         entry = {
             "code": hashlib.blake2b(
@@ -724,6 +741,19 @@ class _Scan:
             "bound": receiver is not _NO_RECEIVER,
         }
         return ["function", entry]
+
+
+_ROOT: _Path = [["root", "fn"]]
+
+
+def _parameters(code: types.CodeType, bound: bool) -> tuple[str, ...]:
+    count = (
+        code.co_argcount
+        + code.co_kwonlyargcount
+        + bool(code.co_flags & inspect.CO_VARARGS)
+        + bool(code.co_flags & inspect.CO_VARKEYWORDS)
+    )
+    return code.co_varnames[bound:count]
 
 
 def _distributed_function(value: object) -> Any:
@@ -956,7 +986,7 @@ def source_identity(
     if material_names is not None and type(material_names) is not dict:
         raise CacheIneligible("Material names require an ordinary dictionary")
     scan = _Scan()
-    root = scan.value(function, [["root", "fn"]])
+    root = scan.value(function, _ROOT)
     names = scan.value(material_names or {}, [["root", "names"]])
     payload: object = [environment_identity(), root, names]
     if device is not None and not scan.names_device:
@@ -966,6 +996,56 @@ def source_identity(
             json.dumps(payload, sort_keys=True, allow_nan=False), device
         )
     return SourceIdentity(_digest(payload), scan.reads_rank, scan.names_device)
+
+
+def argument_reads(
+    function: Any,
+) -> dict[str, frozenset[tuple[str, ...]]] | None:
+    """The attribute paths that ``function`` reads from each of its parameters, or None when its definition is unavailable.
+
+    A path lists the attribute names of a chain such as ``layer.norm.scale``, read as ``("norm", "scale")``. A chain ends at the first operation other than an attribute read, so ``layer.weights[0]`` reads ``("weights",)``. Any other occurrence of a parameter's name in the function, including nested functions, lambdas and comprehensions, records the empty path, a read of the whole argument: passing it to a function, placing it in a container, subscripting it, assigning to its name or to one of its attributes, or binding the name again in a nested scope. The scan reads only the function's syntax and applies per parameter, so it covers functions outside the subset that :func:`source_identity` accepts.
+    """
+    function = _callable_root(function)
+    if not _python_function(function):
+        return None
+    bound = type(function) is types.MethodType
+    if bound:
+        function = function.__func__
+    try:
+        definition = _function_definition(function)
+    except CacheIneligible:
+        return None
+    reads: dict[str, set[tuple[str, ...]]] = {
+        name: set() for name in _parameters(function.__code__, bound)
+    }
+    parents: dict[ast.AST, ast.AST] = {}
+    for statement in definition.body:
+        for node in ast.walk(statement):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+    for statement in definition.body:
+        for node in ast.walk(statement):
+            if isinstance(node, ast.arg) and node.arg in reads:
+                reads[node.arg].add(())
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                for name in node.names:
+                    if name in reads:
+                        reads[name].add(())
+            elif isinstance(node, ast.Name) and node.id in reads:
+                chain: list[str] = []
+                top: ast.AST = node
+                while True:
+                    parent = parents.get(top)
+                    if (
+                        not isinstance(parent, ast.Attribute)
+                        or parent.value is not top
+                    ):
+                        break
+                    chain.append(parent.attr)
+                    top = parent
+                load = isinstance(getattr(top, "ctx", None), ast.Load)
+                reads[node.id].add(tuple(chain) if load else ())
+    return {name: frozenset(paths) for name, paths in reads.items()}
 
 
 def runtime_cacheable(arguments: Mapping[str, object]) -> bool:

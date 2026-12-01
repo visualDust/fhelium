@@ -23,7 +23,7 @@ void launch_forward_ntt_montgomery_indexed_cuda(
   const auto N = even_indices.size(1);
 
   const int dim_block = std::min<int64_t>(kCudaBlockSize, N);
-  dim3 dim_grid(C, (N + kCudaBlockSize - 1) / kCudaBlockSize, B);
+  dim3 dim_grid(B, (N + kCudaBlockSize - 1) / kCudaBlockSize, C);
 
   auto a_acc = FHELIUM_CUDA_ACCESSOR32(a, scalar_t, 3);
   const auto even_acc = FHELIUM_CUDA_ACCESSOR32(even_indices, int, 2);
@@ -36,6 +36,7 @@ void launch_forward_ntt_montgomery_indexed_cuda(
     forward_ntt_indexed_stage_kernel<scalar_t>
         <<<dim_grid, dim_block, 0, stream>>>(
             a_acc, even_acc, odd_acc, forward_twiddles_acc, params_acc, i);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 }
 

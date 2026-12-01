@@ -115,7 +115,8 @@ std::unique_ptr<CapturedGraph> capture_graph(
     allocator::endAllocateToPool(index, pool);
     return status;
   };
-  const auto begin = cudaStreamBeginCapture(side, cudaStreamCaptureModeGlobal);
+  const auto begin =
+      cudaStreamBeginCapture(side, cudaStreamCaptureModeThreadLocal);
   if (begin != cudaSuccess) {
     allocator::endAllocateToPool(index, pool);
     allocator::releasePool(index, pool);

@@ -58,7 +58,7 @@ RNS and NTT operations act on residue Tensors; their numerical tables are `fheli
 
 | Operation | Effect | Fusable structure | Implementations |
 | --- | --- | --- | --- |
-| `fhelium_ntt.automorphism` | pure |  | `native-ntt-automorphism` (`backend/ntt/automorphism.py`) |
+| `fhelium_ntt.automorphism` | pure | yes | `native-ntt-automorphism` (`backend/ntt/automorphism.py`) |
 | `fhelium_ntt.coefficient_montgomery_to_ntt_montgomery` | pure | yes | `native-ntt` (`backend/ntt/operations.py`) |
 | `fhelium_ntt.coefficient_standard_to_ntt_montgomery` | pure | yes | `native-ntt` (`backend/ntt/operations.py`) |
 | `fhelium_ntt.ntt_montgomery_to_coefficient_montgomery` | pure | yes | `native-ntt` (`backend/ntt/operations.py`) |
@@ -80,7 +80,7 @@ RNS and NTT operations act on residue Tensors; their numerical tables are `fheli
 | `fhelium_rns.moddown_qp_to_q` | pure | yes | `native-key-switch-moddown` (`backend/rns/moddown.py`) |
 | `fhelium_rns.montgomery_multiply` | pure | yes | `native-montgomery-multiply` (`backend/rns/operations.py`) |
 | `fhelium_rns.montgomery_to_standard` | pure | yes | `native-rns-transition` (`backend/rns/operations.py`) |
-| `fhelium_rns.montgomery_weighted_sum` | pure | yes | `native-montgomery-weighted-sum` (`backend/rns/operations.py`); `triton-montgomery-weighted-sum` (`backend/triton/_weighted_sum.py`) |
+| `fhelium_rns.montgomery_weighted_sum` | pure |  | `native-montgomery-weighted-sum` (`backend/rns/operations.py`); `triton-montgomery-weighted-sum` (`backend/triton/_weighted_sum.py`) |
 | `fhelium_rns.montgomery_weighted_sums` | pure |  | `native-montgomery-weighted-sum` (`backend/rns/operations.py`); `triton-montgomery-weighted-sum` (`backend/triton/_weighted_sum.py`) |
 | `fhelium_rns.multiply_compressed_plaintext` | pure | yes | `native-compressed-plaintext` (`backend/ckks/arithmetic.py`) |
 | `fhelium_rns.multiply_integer_scalar` | pure |  | `native-ckks-scalar-arithmetic` (`backend/ckks/scalar.py`) |

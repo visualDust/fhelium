@@ -21,8 +21,7 @@ MlirAttribute fheliumChainGet(MlirContext context,
                               const int64_t* basisIds,
                               const double* scales,
                               const double* rescaleDivisors,
-                              int64_t ringDimension,
-                              int64_t galoisGenerator) {
+                              int64_t ringDimension) {
   MLIRContext* ctx = unwrap(context);
   return wrap(ChainAttr::get(
       ctx,
@@ -32,8 +31,7 @@ MlirAttribute fheliumChainGet(MlirContext context,
       DenseI64ArrayAttr::get(ctx, {basisIds, size_t(idCount)}),
       DenseF64ArrayAttr::get(ctx, {scales, size_t(depths)}),
       DenseF64ArrayAttr::get(ctx, {rescaleDivisors, size_t(depths)}),
-      ringDimension,
-      galoisGenerator));
+      ringDimension));
 }
 
 static FloatAttr f64(MLIRContext* context, double value) {

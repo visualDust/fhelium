@@ -1,3 +1,5 @@
+import re
+
 import pytest
 import torch
 
@@ -162,10 +164,10 @@ def test_managed_operations_match_eager_operators(device):
         ]
 
     captured = _logical(engine, (x, y, w), materials, body)
-    required = fm.required_keys(captured)
-    assert required["relinearization"] and not required["conjugation"]
-    assert required["rotation_steps"] == sorted(steps)
     fm.default_pipeline().run(captured)
+    required = fm.required_keys(captured)
+    assert required.relinearization and not required.conjugation
+    assert required.rotation_steps == set(steps)
 
     stream = engine._rng_for(device).seed
     start = stream.clone()
@@ -367,3 +369,162 @@ def test_compiled_function_reuses_disk_entries_and_rebinds(tmp_path):
         assert specialization.rebinds == 1
         paths.append(specialization.path)
     assert paths == ["compiled", "source"]
+
+
+def _recovered(engine, body, arguments):
+    """Counts of CKKS operations after the CKKS pipeline and structured-sum recovery."""
+
+    captured = fm.capture(body, engine, arguments)
+    fm.default_pipeline().run(captured)
+    fm.Pipeline(("func.func(fhelium-recover-structured-sums)",)).run(captured)
+    text = str(captured.module)
+    return {
+        name: len(re.findall(rf"fhelium_ckks\.{name}\b", text))
+        for name in (
+            "multiply_plaintext",
+            "sum_plaintext_products",
+            "rotate",
+            "rotation_sum",
+        )
+    }
+
+
+def test_written_sums_compile_like_structured_sums():
+    engine, _, public, keys = _engine("cuda:0")
+    terms = [
+        engine.coefficient_domain_to_ntt_domain(
+            engine.encrypt_message(
+                _message(engine, "cuda:0", seed), public, device="cuda:0"
+            )
+        )
+        for seed in range(3)
+    ]
+    depth, scale = terms[0].depth, terms[0].scale
+    generator = torch.Generator().manual_seed(9)
+    rows = [
+        list(
+            engine.prepare_compressed_plaintext(
+                0.01
+                * torch.randn(
+                    3, 256, generator=generator, dtype=torch.float64
+                ).to("cuda:0"),
+                depth=depth,
+                scale=engine.config.scale_at(depth + 1)
+                * float(engine.config.rescale_divisor(depth))
+                / scale,
+                polynomial_domain="ntt",
+                device="cuda:0",
+            ).unbind_batch()
+        )
+        for _ in range(3)
+    ]
+
+    def written(xs, rows):
+        sums = []
+        for row in rows:
+            total = None
+            for x, plain in zip(xs, row, strict=True):
+                term = engine.multiply_plaintext(x, plain)
+                total = term if total is None else engine.add(total, term)
+            sums.append(engine.ntt_domain_to_coefficient_domain(total))
+        total = sums[0]
+        for value, step in zip(sums[1:], (3, -5), strict=True):
+            total = engine.add(total, engine.rotate_with_key(value, keys[step]))
+        return engine.rescale_to_next_depth(total)
+
+    def structured(xs, rows):
+        sums = [
+            engine.ntt_domain_to_coefficient_domain(value)
+            for value in engine.sum_plaintext_product_groups(
+                xs, rows
+            ).unbind_batch()
+        ]
+        total = engine.sum_rotations(
+            [(sums[0], None), (sums[1], keys[3]), (sums[2], keys[-5])]
+        )
+        return engine.rescale_to_next_depth(total)
+
+    expected = {
+        "multiply_plaintext": 0,
+        "sum_plaintext_products": 1,
+        "rotate": 0,
+        "rotation_sum": 1,
+    }
+    assert _recovered(engine, written, (terms, rows)) == expected
+    assert _recovered(engine, structured, (terms, rows)) == expected
+    actual = fc.compile(written, cache=False)(terms, rows)
+    reference = fc.compile(structured, cache=False)(terms, rows)
+    assert torch.equal(actual.data, reference.data)
+    assert (actual.depth, actual.scale) == (reference.depth, reference.scale)
+
+
+def test_rotations_of_one_source_stay_written():
+    engine, _, public, keys = _engine("cuda:0")
+    x = engine.encrypt_message(
+        _message(engine, "cuda:0", 1), public, device="cuda:0"
+    )
+
+    def body(value):
+        return engine.add(
+            engine.rotate_with_key(value, keys[3]),
+            engine.rotate_with_key(value, keys[-5]),
+        )
+
+    counts = _recovered(engine, body, (x,))
+    assert (counts["rotate"], counts["rotation_sum"]) == (2, 0)
+
+
+def test_grouped_plaintext_operands_match_plaintext_lists():
+    """Sums that read their plaintexts as one stacked value or item table equal the per-item sums bitwise, also after the items are replaced."""
+
+    engine, _, public, _ = _engine("cuda:0")
+    xs = [
+        engine.coefficient_domain_to_ntt_domain(
+            engine.encrypt_message(
+                _message(engine, "cuda:0", seed), public, device="cuda:0"
+            )
+        )
+        for seed in range(3)
+    ]
+    depth = xs[0].depth
+    generator = torch.Generator().manual_seed(9)
+
+    def plaintexts(count):
+        return engine.prepare_compressed_plaintext(
+            0.01
+            * torch.randn(
+                count, 256, generator=generator, dtype=torch.float64
+            ).to("cuda:0"),
+            depth=depth,
+            polynomial_domain="ntt",
+            device="cuda:0",
+        )
+
+    def stacked(xs, plain):
+        return engine.sum_plaintext_products(xs, plain)
+
+    def table(xs, rows):
+        return engine.sum_plaintext_product_groups(xs, rows)
+
+    def separate(signature):
+        lowering = fc.default_lowering(signature)
+        return fm.Pipeline(
+            tuple(
+                entry
+                for entry in lowering.passes
+                if entry != "func.func(fhelium-group-plaintext-operands)"
+            )
+        )
+
+    grouped = fc.compile(table, cache=False)
+    reference = fc.compile(table, cache=False, lowering=separate)
+    for _ in range(2):
+        rows = [list(plaintexts(3).unbind_batch()) for _ in range(2)]
+        assert torch.equal(grouped(xs, rows).data, reference(xs, rows).data)
+    (record,) = grouped.stats()["specializations"]
+    assert record["rebinds"] == 1
+    plain = plaintexts(3)
+    assert torch.equal(
+        fc.compile(stacked, cache=False)(xs, plain).data,
+        fc.compile(stacked, cache=False)(xs, list(plain.unbind_batch())).data,
+    )

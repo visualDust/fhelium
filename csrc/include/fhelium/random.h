@@ -189,9 +189,10 @@ FHELIUM_API at::Tensor sample_fixed_weight_ternary(
 /// (|x| - \lfloor |x| \rfloor) \rfloor])$, so the rounding probability is
 /// quantized to $2^{-32}$. Value $i$ of the flattened `values` reads word
 /// $i \cdot$ `word_stride`, so a compact array of every `word_stride`-th
-/// coefficient rounds with the words of the corresponding full array. The
-/// result is an int64 Tensor with the shape of `values`, which reside on the
-/// device of `seed`. Requires `word_stride` $\ge 1$.
+/// coefficient rounds with the words of the corresponding full array. Values
+/// with $|x| \ge 2^{52}$ are integers in binary64 and are returned unchanged.
+/// The result is an integer-valued float64 Tensor with the shape of `values`,
+/// which reside on the device of `seed`. Requires `word_stride` $\ge 1$.
 FHELIUM_API at::Tensor stochastic_round(const at::Tensor& seed,
                                         const at::Tensor& values,
                                         int64_t word_stride = 1);

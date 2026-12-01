@@ -185,6 +185,11 @@ class FHELIUM_TORCH_API Runner : public torch::CustomClassHolder {
               std::vector<int64_t> int_registers,
               std::vector<int64_t> float_registers);
   void outputs(std::vector<int64_t> buffers);
+  // Supplies the Tensor inputs at `positions` with `values` on every run, so
+  // runs and schedule calls pass only the other Tensor inputs, in order. A
+  // later call replaces the fixed inputs.
+  void fix_inputs(std::vector<int64_t> positions,
+                  std::vector<at::Tensor> values);
   // Binds a material or state buffer. A bound buffer may be rebound between
   // runs; rebinding to a different pointer or layout drops the captured graphs.
   void bind(int64_t buffer, const at::Tensor& value);

@@ -30,7 +30,7 @@ def compile(
     material_names: Mapping[str, object] | None = None,
     cache: bool | str | os.PathLike[str] = True,
     graph: Literal["auto"] | bool = "auto",
-    placement: Literal["managed", "all"] = "managed",
+    inline: bool = False,
 ) -> CompiledCallable[_P, _R]: ...
 
 
@@ -46,7 +46,7 @@ def compile(
     material_names: Mapping[str, object] | None = None,
     cache: bool | str | os.PathLike[str] = True,
     graph: Literal["auto"] | bool = "auto",
-    placement: Literal["managed", "all"] = "managed",
+    inline: bool = False,
 ) -> Callable[[Callable[_P, _R]], CompiledCallable[_P, _R]]: ...
 
 
@@ -61,7 +61,7 @@ def compile(
     material_names: Mapping[str, object] | None = None,
     cache: bool | str | os.PathLike[str] = True,
     graph: Literal["auto"] | bool = "auto",
-    placement: Literal["managed", "all"] = "managed",
+    inline: bool = False,
 ) -> (
     CompiledCallable[_P, _R]
     | Callable[[Callable[_P, _R]], CompiledCallable[_P, _R]]
@@ -82,7 +82,7 @@ def compile(
             material_names=material_names,
             cache=cache,
             graph=graph,
-            placement=placement,
+            inline=inline,
         )
 
     return wrap if source is None else wrap(source)

@@ -52,6 +52,17 @@ FHELIUM_TORCH_API void save_container(
 FHELIUM_TORCH_API Container load_container(const std::string& path,
                                            const c10::Device& device);
 
+// The bytes of the container file that `save_container` writes for
+// `tensors` and `metadata`, as a one-dimensional CPU uint8 Tensor.
+FHELIUM_TORCH_API at::Tensor encode_container(
+    const std::vector<std::pair<std::string, at::Tensor>>& tensors,
+    const std::map<std::string, std::string>& metadata);
+
+// Reads a container from its bytes, a one-dimensional CPU uint8 Tensor; the
+// tensors are views of one copy of the data section on `device`.
+FHELIUM_TORCH_API Container decode_container(const at::Tensor& bytes,
+                                             const c10::Device& device);
+
 // Reads the metadata and the tensor header JSON (name to dtype, shape and
 // data_offsets, without `__metadata__`) without reading tensor data.
 FHELIUM_TORCH_API std::pair<std::map<std::string, std::string>, std::string>

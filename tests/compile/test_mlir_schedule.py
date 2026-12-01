@@ -54,3 +54,19 @@ def test_instantiated_fragments_and_calls_match_torch():
             (result,) = function(a, b)
             assert isinstance(result, torch.Tensor)
             assert torch.equal(result, expected)
+
+
+def test_fragment_recorded_in_inference_mode_keeps_conversions():
+    """``Tensor.to`` and ``Tensor.contiguous`` recorded under inference mode run as recorded."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    with torch.inference_mode():
+        a = torch.arange(12, dtype=torch.int32, device="cuda").view(3, 4).t()
+        fragment = compile_fragment(
+            lambda builder, values: (
+                values[0].contiguous().to(torch.int64) * 2**31,
+            ),
+            (a,),
+        )
+        (result,) = fragment.function(a)
+    assert torch.equal(result, a.to(torch.int64) * 2**31)

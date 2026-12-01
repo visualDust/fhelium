@@ -11,25 +11,24 @@ enum class StandardBinaryOperation : int { kAdd, kSubtract, kNegate };
 
 template <typename scalar_t, StandardBinaryOperation operation>
 __global__ void rns_standard_binary_kernel(
-    HipTensorAccessor32<scalar_t, 3> out,
-    const HipTensorAccessor32<scalar_t, 3> lhs,
-    const HipTensorAccessor32<scalar_t, 3> rhs,
+    RnsRowsAccessor32<scalar_t> out,
+    const RnsRowsAccessor32<scalar_t> lhs,
+    const RnsRowsAccessor32<scalar_t> rhs,
     const HipTensorAccessor32<scalar_t, 2> params) {
   const int row = blockIdx.x;
   const int coefficient = blockIdx.y * blockDim.x + threadIdx.x;
   const int batch = blockIdx.z;
   if (coefficient >= lhs.size(2)) return;
 
-  const int rhs_batch = rhs.size(0) == lhs.size(0) ? batch : 0;
   const scalar_t twice_modulus = params[RNS_PARAM_TWICE_MODULUS][row];
   scalar_t value;
   if constexpr (operation == StandardBinaryOperation::kAdd) {
     value = add_lazy_residues(lhs[batch][row][coefficient],
-                              rhs[rhs_batch][row][coefficient],
+                              rhs[batch][row][coefficient],
                               twice_modulus);
   } else if constexpr (operation == StandardBinaryOperation::kSubtract) {
     value = sub_lazy_residues(lhs[batch][row][coefficient],
-                              rhs[rhs_batch][row][coefficient],
+                              rhs[batch][row][coefficient],
                               twice_modulus);
   } else {
     value = sub_lazy_residues(
@@ -39,9 +38,9 @@ __global__ void rns_standard_binary_kernel(
 }
 
 template <typename scalar_t, StandardBinaryOperation operation>
-void launch_standard_binary(torch::Tensor out,
-                            const torch::Tensor lhs,
-                            const torch::Tensor rhs,
+void launch_standard_binary(const RnsRows& out,
+                            const RnsRows& lhs,
+                            const RnsRows& rhs,
                             const torch::Tensor params) {
   const int device = lhs.device().index();
   hipSetDevice(device);
@@ -51,9 +50,9 @@ void launch_standard_binary(torch::Tensor out,
             lhs.size(0));
   rns_standard_binary_kernel<scalar_t, operation>
       <<<grid, kHipBlockSize, 0, stream>>>(
-          FHELIUM_HIP_ACCESSOR32(out, scalar_t, 3),
-          FHELIUM_HIP_ACCESSOR32(lhs, scalar_t, 3),
-          FHELIUM_HIP_ACCESSOR32(rhs, scalar_t, 3),
+          FHELIUM_RNS_ROWS32(out, scalar_t),
+          FHELIUM_RNS_ROWS32(lhs, scalar_t),
+          FHELIUM_RNS_ROWS32(rhs, scalar_t),
           FHELIUM_HIP_ACCESSOR32(params, scalar_t, 2));
 }
 
@@ -63,15 +62,13 @@ void standard_binary_into(torch::Tensor out,
                           const torch::Tensor rhs,
                           const torch::Tensor params,
                           const char* operation_name) {
-  auto out_rows = view_rns_batch_3d(out, "out");
-  const auto lhs_rows = view_rns_batch_3d(lhs, "lhs");
-  const auto rhs_rows = view_rns_batch_3d(rhs, "rhs");
-  check_rns_binary_3d(lhs_rows, rhs_rows, operation_name, true);
-  TORCH_CHECK(out_rows.sizes() == lhs_rows.sizes(),
-              operation_name,
-              " output shape must match lhs");
-  check_rns_parameter_rows(lhs_rows, params, operation_name);
-  check_mutable_rns_output(out_rows, rhs_rows, params);
+  const auto out_rows = view_rns_rows(out, "out");
+  const auto lhs_rows = view_rns_rows(lhs, "lhs");
+  const auto rhs_rows = view_rns_rows(rhs, "rhs");
+  check_rns_rows_binary(lhs_rows, rhs_rows, operation_name);
+  check_rns_rows_binary(lhs_rows, out_rows, operation_name);
+  check_rns_rows_parameters(lhs_rows, params, operation_name);
+  check_mutable_rns_output(out, rhs, params);
   AT_DISPATCH_INTEGRAL_TYPES(lhs.scalar_type(), "rns_standard_binary", [&] {
     launch_standard_binary<scalar_t, operation>(
         out_rows, lhs_rows, rhs_rows, params);
@@ -82,15 +79,15 @@ void standard_negate_into(torch::Tensor out,
                           const torch::Tensor source,
                           const torch::Tensor params) {
   constexpr const char* operation_name = "rns_negate_standard";
-  auto out_rows = view_rns_batch_3d(out, "out");
-  const auto source_rows = view_rns_batch_3d(source, "source");
-  TORCH_CHECK(out_rows.sizes() == source_rows.sizes(),
+  const auto out_rows = view_rns_rows(out, "out");
+  const auto source_rows = view_rns_rows(source, "source");
+  TORCH_CHECK(out.sizes() == source.sizes(),
               operation_name,
               " output shape must match source");
-  check_rns_parameter_rows(source_rows, params, operation_name);
-  at::assert_no_internal_overlap(out_rows);
-  at::assert_no_partial_overlap(out_rows, source_rows);
-  at::assert_no_overlap(out_rows, params);
+  check_rns_rows_parameters(source_rows, params, operation_name);
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, source);
+  at::assert_no_overlap(out, params);
   AT_DISPATCH_INTEGRAL_TYPES(source.scalar_type(), operation_name, [&] {
     launch_standard_binary<scalar_t, StandardBinaryOperation::kNegate>(
         out_rows, source_rows, source_rows, params);
@@ -234,5 +231,86 @@ void rns_sum_standard_batch_out_hip(const torch::Tensor source,
         FHELIUM_HIP_ACCESSOR32(rns_params, scalar_t, 2),
         count,
         inner);
+  });
+}
+
+namespace {
+
+// Row j < Q: v = [s_j b_j]_{q_j} + a_j, the same reductions as
+// montgomery_mul_row_scalars_standard followed by add_standard; rows j >= Q
+// copy the P rows of the products.
+template <typename scalar_t>
+__global__ void rns_moddown_rescale_numerator_kernel(
+    HipTensorAccessor32<scalar_t, 3> numerator,
+    HipTensorAccessor32<scalar_t, 3> dropped,
+    const HipTensorAccessor32<scalar_t, 3> base,
+    const HipTensorAccessor32<scalar_t, 3> products,
+    const HipTensorAccessor32<scalar_t, 1> row_scalars,
+    const HipTensorAccessor32<scalar_t, 2> params,
+    const int drop_count) {
+  const int row = blockIdx.x;
+  const int coefficient = blockIdx.y * blockDim.x + threadIdx.x;
+  const int batch = blockIdx.z;
+  if (coefficient >= products.size(2)) return;
+  const int q_rows = base.size(1);
+  if (row >= q_rows) {
+    dropped[batch][drop_count + row - q_rows][coefficient] =
+        products[batch][row][coefficient];
+    return;
+  }
+  const scalar_t twice_modulus = params[RNS_PARAM_TWICE_MODULUS][row];
+  const scalar_t scaled = reduce_lazy_residue(
+      montgomery_mul(base[batch][row][coefficient],
+                     row_scalars[row],
+                     params[RNS_PARAM_MODULUS_LO][row],
+                     params[RNS_PARAM_MODULUS_HI][row],
+                     params[RNS_PARAM_NEG_INV_MODULUS_LO][row],
+                     params[RNS_PARAM_NEG_INV_MODULUS_HI][row]),
+      twice_modulus);
+  const scalar_t value = reduce_lazy_residue(
+      add_lazy_residues(scaled, products[batch][row][coefficient], twice_modulus),
+      twice_modulus);
+  if (row < drop_count)
+    dropped[batch][row][coefficient] = value;
+  else
+    numerator[batch][row][coefficient] = value;
+}
+
+}  // namespace
+
+void rns_moddown_rescale_numerator_out_hip(const torch::Tensor base,
+                                           const torch::Tensor products,
+                                           const torch::Tensor row_scalars,
+                                           const torch::Tensor rns_params,
+                                           const int64_t drop_count,
+                                           torch::Tensor numerator,
+                                           torch::Tensor dropped) {
+  constexpr const char* operation = "moddown_rescale_numerator";
+  const auto base_rows = view_rns_batch_3d(base, "base");
+  const auto product_rows = view_rns_batch_3d(products, "products");
+  auto numerator_rows = view_rns_batch_3d(numerator, "numerator");
+  auto dropped_rows = view_rns_batch_3d(dropped, "dropped");
+  check_rns_parameter_rows(base_rows, rns_params, operation);
+  check_rns_row_vector(row_scalars, base_rows.size(1), operation, "p_times_base");
+  TORCH_CHECK(product_rows.size(0) == base_rows.size(0) &&
+                  numerator_rows.size(0) == base_rows.size(0) &&
+                  dropped_rows.size(0) == base_rows.size(0),
+              operation, " batch extents differ");
+  AT_DISPATCH_INTEGRAL_TYPES(base.scalar_type(), operation, [&] {
+    const int device = base_rows.device().index();
+    hipSetDevice(device);
+    auto stream = c10::cuda::getCurrentCUDAStream(device);
+    dim3 grid(product_rows.size(1),
+              (product_rows.size(2) + kHipBlockSize - 1) / kHipBlockSize,
+              product_rows.size(0));
+    rns_moddown_rescale_numerator_kernel<scalar_t>
+        <<<grid, kHipBlockSize, 0, stream>>>(
+            FHELIUM_HIP_ACCESSOR32(numerator_rows, scalar_t, 3),
+            FHELIUM_HIP_ACCESSOR32(dropped_rows, scalar_t, 3),
+            FHELIUM_HIP_ACCESSOR32(base_rows, scalar_t, 3),
+            FHELIUM_HIP_ACCESSOR32(product_rows, scalar_t, 3),
+            FHELIUM_HIP_ACCESSOR32(row_scalars, scalar_t, 1),
+            FHELIUM_HIP_ACCESSOR32(rns_params, scalar_t, 2),
+            static_cast<int>(drop_count));
   });
 }

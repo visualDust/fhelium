@@ -1,12 +1,15 @@
 #pragma once
 
 #include "overlap.h"
+#include "rns_broadcast.h"
 
 #include <ATen/MemoryOverlap.h>
 #include <torch/torch.h>
 
 #include <algorithm>
 #include <array>
+#include <optional>
+#include <vector>
 
 // Public dense RNS operands use [..., limb, coefficient] layout. Native
 // implementations flatten only the homogeneous batch prefix into a
@@ -28,6 +31,142 @@ inline torch::Tensor view_rns_batch_3d(const torch::Tensor& tensor,
   }
   return tensor.view({-1, tensor.size(-2), tensor.size(-1)});
 }
+
+namespace fhelium::detail {
+
+// Batch axes are [leading, dim - 2) of a [..., limb, coefficient] operand;
+// axes before `leading` belong to the operation, such as ciphertext
+// components. Undefined Tensors and empty lists take no part.
+
+inline int64_t rns_batch_rank(const at::Tensor& tensor, int64_t leading) {
+  return tensor.defined() ? std::max<int64_t>(tensor.dim() - 2 - leading, 0)
+                          : 0;
+}
+
+inline int64_t rns_batch_numel(const at::Tensor& tensor, int64_t leading) {
+  int64_t numel = 1;
+  for (int64_t axis = leading; axis < leading + rns_batch_rank(tensor, leading);
+       ++axis)
+    numel *= tensor.size(axis);
+  return numel;
+}
+
+// Whether the batch axes merge into one strided axis, the layout that
+// `view_rns_batch_3d` accepts.
+inline bool rns_batch_collapses(const at::Tensor& tensor, int64_t leading) {
+  int64_t extent = 0;
+  for (int64_t axis = leading + rns_batch_rank(tensor, leading) - 1;
+       axis >= leading;
+       --axis) {
+    if (tensor.size(axis) == 1) continue;
+    if (extent != 0 && tensor.stride(axis) != extent) return false;
+    extent = tensor.stride(axis) * tensor.size(axis);
+  }
+  return true;
+}
+
+inline bool rns_batch_collapses(const std::optional<at::Tensor>& tensor,
+                                int64_t leading) {
+  return !tensor.has_value() || rns_batch_collapses(*tensor, leading);
+}
+
+inline bool rns_batch_collapses(at::TensorList tensors, int64_t leading) {
+  return std::all_of(tensors.begin(), tensors.end(), [&](const auto& tensor) {
+    return rns_batch_collapses(tensor, leading);
+  });
+}
+
+// The batch shape with the most elements among the operands, preferring more
+// batch axes among equal element counts.
+inline void widen_rns_batch(std::vector<int64_t>& shape,
+                            int64_t& numel,
+                            const at::Tensor& tensor,
+                            int64_t leading) {
+  const int64_t candidate = rns_batch_numel(tensor, leading);
+  const auto rank = static_cast<size_t>(rns_batch_rank(tensor, leading));
+  if (candidate < numel || (candidate == numel && rank <= shape.size())) return;
+  numel = candidate;
+  const auto sizes = tensor.sizes();
+  shape.assign(sizes.begin() + leading,
+               sizes.begin() + leading + rns_batch_rank(tensor, leading));
+}
+
+inline void widen_rns_batch(std::vector<int64_t>& shape,
+                            int64_t& numel,
+                            const std::optional<at::Tensor>& tensor,
+                            int64_t leading) {
+  if (tensor.has_value()) widen_rns_batch(shape, numel, *tensor, leading);
+}
+
+inline void widen_rns_batch(std::vector<int64_t>& shape,
+                            int64_t& numel,
+                            at::TensorList tensors,
+                            int64_t leading) {
+  for (const auto& tensor : tensors)
+    widen_rns_batch(shape, numel, tensor, leading);
+}
+
+// Element `index` of the first batch axis of `shape`. An operand with one
+// batch element broadcasts unchanged; an operand with the same element count
+// in a different batch shape is first viewed in `shape`, as the flattened
+// [batch, limb, coefficient] pairing implies.
+inline at::Tensor select_rns_batch(const at::Tensor& tensor,
+                                   int64_t leading,
+                                   c10::IntArrayRef shape,
+                                   int64_t index) {
+  if (!tensor.defined() || rns_batch_numel(tensor, leading) == 1) return tensor;
+  const auto sizes = tensor.sizes();
+  const auto batch = sizes.slice(leading, rns_batch_rank(tensor, leading));
+  if (batch == shape) return tensor.select(leading, index);
+  std::vector<int64_t> viewed(sizes.begin(), sizes.begin() + leading);
+  viewed.insert(viewed.end(), shape.begin(), shape.end());
+  viewed.insert(viewed.end(), sizes.end() - 2, sizes.end());
+  return tensor.view(viewed).select(leading, index);
+}
+
+inline std::optional<at::Tensor> select_rns_batch(
+    const std::optional<at::Tensor>& tensor,
+    int64_t leading,
+    c10::IntArrayRef shape,
+    int64_t index) {
+  if (!tensor.has_value()) return tensor;
+  return select_rns_batch(*tensor, leading, shape, index);
+}
+
+inline std::vector<at::Tensor> select_rns_batch(at::TensorList tensors,
+                                                int64_t leading,
+                                                c10::IntArrayRef shape,
+                                                int64_t index) {
+  std::vector<at::Tensor> selected;
+  selected.reserve(tensors.size());
+  for (const auto& tensor : tensors)
+    selected.push_back(select_rns_batch(tensor, leading, shape, index));
+  return selected;
+}
+
+// Calls `body(operands...)` once when the batch axes of every operand merge
+// into one strided axis, which native implementations address as
+// [batch, limb, coefficient] rows. Otherwise, such as for a batch slice of a
+// component-major ciphertext, it iterates the first batch axis and recurses
+// on the selected views, so implementations receive the caller's strides
+// without a copy. Operands are Tensors, optional Tensors or Tensor lists that
+// share one batch shape or broadcast a single batch element; `leading` axes
+// precede the batch axes.
+template <int64_t leading = 0, typename Body, typename... Operands>
+void for_each_rns_batch_block(Body&& body, Operands... operands) {
+  if ((rns_batch_collapses(operands, leading) && ...)) {
+    body(operands...);
+    return;
+  }
+  std::vector<int64_t> shape;
+  int64_t numel = 1;
+  (widen_rns_batch(shape, numel, operands, leading), ...);
+  for (int64_t index = 0; index < shape.front(); ++index)
+    for_each_rns_batch_block<leading>(
+        body, select_rns_batch(operands, leading, shape, index)...);
+}
+
+}  // namespace fhelium::detail
 
 // Validate caller-owned RNS output storage and collapse its batch prefix.
 inline torch::Tensor view_rns_output_3d(const torch::Tensor& out,

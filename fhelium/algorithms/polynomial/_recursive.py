@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from fractions import Fraction
 from functools import lru_cache
 
 from fhelium.algorithms._arithmetic import Arithmetic, _prepare_scalar
@@ -224,8 +225,18 @@ class RecursiveChebyshevPlan:
     root's product scale before its rescale; the default is the binary64
     successor of the power of two nearest $\Delta_{out}\rho$, where
     $\Delta_{out}$ is the evaluation's target output scale. The output scale is
-    ``working_scale`` divided by the last rescale ratio. Inputs at depth $d_0$
-    require nested bases $B_{d_0}\supseteq\cdots\supseteq B_{d_0+r}$.
+    ``working_scale`` divided by the last rescale ratio.
+
+    Reusing a basis value from depth $d$ at depth $t$ selects rows when
+    $B_t\subseteq B_d$. Otherwise it multiplies by the integer
+    $c=\operatorname{round}(\Delta_t\rho/s_d)$ and rescales directly to $B_t$,
+    where $\rho$ is the source-to-target modulus ratio. Its scale is recorded
+    as the arithmetic scale $s_d c/\rho$, rather than $\Delta_t$, so subsequent
+    constants use this actual scale and avoid the relative normalization bias
+    of at most $1/(2c)$. Integer rounding changes the scale; rescale rounding
+    contributes the usual CKKS approximation error. This alignment reaches an
+    existing schedule depth and does not increase the $r$ consumed depths.
+    Both nested and non-nested parameter bases are supported.
     """
 
     baby_step: int | None = None
@@ -250,7 +261,11 @@ class RecursiveChebyshevPlan:
         return self._schedule(polynomial).required_depths
 
     def operation_inventory(self, polynomial: Polynomial) -> dict[str, int]:
-        """Count products, relinearizations and rescales of one evaluation."""
+        """Count the split schedule's products, relinearizations and rescales.
+
+        Non-nested basis alignment adds integer products and rescales depending
+        on the parameter chain and input depth; these are outside this count.
+        """
         return dict(self._schedule(polynomial).inventory)
 
     def relinearization_depths(
@@ -279,12 +294,6 @@ class RecursiveChebyshevPlan:
         engine = arithmetic.engine
         config = engine.config
         entry = ciphertext.depth
-        for depth in range(entry, entry + schedule.required_depths):
-            if not config.is_subbasis(depth, depth + 1):
-                raise ValueError(
-                    'RecursiveChebyshevPlan requires nested bases over the '
-                    'consumed depths'
-                )
         if schedule.relinearization_depths and relinearization_key is None:
             raise ValueError(
                 'nonlinear Chebyshev evaluation requires relinearization key'
@@ -308,9 +317,22 @@ class RecursiveChebyshevPlan:
                 return value
             token = (degree, relative)
             if token not in restricted:
-                restricted[token] = engine.mod_switch_to_depth(
-                    value, entry + relative
-                )
+                target_depth = entry + relative
+                moved = engine.mod_switch_to_depth(value, target_depth)
+                if not config.is_subbasis(value.depth, target_depth):
+                    ratio = config.transition_ratio(value.depth, target_depth)
+                    source_scale = Fraction(value.scale)
+                    multiplier = round(
+                        Fraction(config.scale_at(target_depth))
+                        * ratio
+                        / source_scale
+                    )
+                    moved = engine.reinterpret_at_scale(
+                        moved,
+                        float(source_scale * multiplier / ratio),
+                        inplace=True,
+                    )
+                restricted[token] = moved
             return restricted[token]
 
         def at_scale(value: Ciphertext, scale: float) -> Ciphertext:

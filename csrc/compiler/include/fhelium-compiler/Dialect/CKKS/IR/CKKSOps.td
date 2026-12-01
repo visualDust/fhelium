@@ -34,7 +34,11 @@ def CKKS_MaterialOp : CKKS_Op<"material"> {
   let summary = "Reference a caller-bound value by symbol";
   let description = [{
     The result names the material bound to `symbol` at execution:
-    a public Tensor, a key or a prepared plaintext.
+    a public Tensor, a key or a prepared plaintext. A plaintext group has the
+    string array `members`, the symbols of separately stored plaintexts, and
+    the integer array `items`: item $i$ of the result's leading batch axis is
+    material `members[i]` when `items[i]` is negative and its batch item
+    `items[i]` otherwise.
   }];
   let arguments = (ins StrAttr:$symbol);
   let results = (outs AnyType:$result);
@@ -219,14 +223,14 @@ def CKKS_AddPlaintextOp : CKKS_InferOp<"add_plaintext"> {
 def CKKS_SumPlaintextProductsOp : CKKS_InferOp<"sum_plaintext_products", [AttrSizedOperandSegments]> {
   let summary = "$y = \\sum_t c_t p_t$ over NTT/Montgomery terms; $\\Delta' = \\Delta_c \\Delta_p$";
   let description = [{
-    Term $t$ pairs `ciphertexts[t]` with `plaintexts[t]`; a single batched
-    plaintext enumerates the terms along its first batch axis. All
-    ciphertexts share one state and all plaintexts one actual scale.
-    `implementation` and `term_chunk_size` carry the caller's selection of
-    the fused implementation, when given. With `group_count` $G$, the
-    plaintexts form a row-major $G \times T$ matrix and result batch item
-    $g$ is $y_g = \sum_t c_t p_{g,t}$; the group axis precedes the
-    ciphertexts' batch axes.
+    Term $t$ pairs `ciphertexts[t]` with `plaintexts[t]`. All ciphertexts
+    share one state and all plaintexts one actual scale. `implementation`
+    and `term_chunk_size` carry the caller's selection of the fused
+    implementation, when given. With `group_count` $G$, the plaintexts form a
+    row-major $G \times T$ matrix and result batch item $g$ is
+    $y_g = \sum_t c_t p_{g,t}$; the group axis precedes the ciphertexts'
+    batch axes. A single plaintext for more than one product holds the
+    row-major items along its leading batch axes, `[G T]` or `[G, T]`.
   }];
   let arguments = (ins Variadic<CKKS_Ciphertext>:$ciphertexts,
                        Variadic<CKKS_AnyPlaintext>:$plaintexts,
@@ -235,6 +239,31 @@ def CKKS_SumPlaintextProductsOp : CKKS_InferOp<"sum_plaintext_products", [AttrSi
                        OptionalAttr<I64Attr>:$group_count);
   let results = (outs CKKS_Ciphertext:$result);
   let assemblyFormat = "`(` $ciphertexts `)` `,` `(` $plaintexts `)` attr-dict `:` `(` type($ciphertexts) `)` `,` `(` type($plaintexts) `)` `->` type($result)";
+}
+
+def CKKS_SumIntegerScalarProductsOp : CKKS_InferOp<"sum_integer_scalar_products"> {
+  let summary = "$y_g = \\sum_k W_{gk} c_k \\bmod q_i$ for an integer matrix $W$; $\\Delta' = \\Delta_0 \\cdot$ `weight_scale`";
+  let description = [{
+    `weights` is an integer Tensor of shape `[G, K]` or `[K]`. With $K$
+    ciphertext operands, operand $k$ is term $k$; otherwise the single
+    ciphertext enumerates the terms along its first batch axis. Every
+    component and coefficient of every active prime row computes
+    $y_g = \sum_k (W_{gk} \bmod q_i)\, c_k$, in either polynomial domain and
+    residue representation. The terms share depth, rows, domain,
+    representation and component count; depth and these fields are
+    unchanged. The result scale is $\Delta_0$ `weight_scale` for the first
+    term's scale $\Delta_0$; a term with another scale $\Delta_k$ carries the
+    ratio $\Delta_0/\Delta_k$ in its weights. A 2-D `weights` inserts the
+    group axis $G$ before the remaining batch axes. `weight_bits`, when
+    given, bounds $|W_{gk}| < 2^{b}$ and lets the Backend use fewer weight
+    digits.
+  }];
+  let arguments = (ins Variadic<CKKS_Ciphertext>:$ciphertexts,
+                       AnyRankedTensor:$weights,
+                       DefaultValuedAttr<F64Attr, "1.0">:$weight_scale,
+                       OptionalAttr<I64Attr>:$weight_bits);
+  let results = (outs CKKS_Ciphertext:$result);
+  let assemblyFormat = "`(` $ciphertexts `)` `,` $weights attr-dict `:` `(` type($ciphertexts) `)` `,` type($weights) `->` type($result)";
 }
 
 // Key switching options shared by relinearize, rotate, rotate_many and
@@ -417,6 +446,26 @@ def CKKS_BootstrapOp : CKKS_Op<"bootstrap", [DeclareOpInterfaceMethods<SymbolUse
   let arguments = (ins CKKS_Ciphertext:$source, FlatSymbolRefAttr:$callee);
   let results = (outs CKKS_Ciphertext:$result);
   let assemblyFormat = "$callee `(` $source `)` attr-dict `:` type($source) `->` type($result)";
+}
+
+def CKKS_CallOp : Op<CKKS_Dialect, "call"> {
+  let summary = "Call a separately compiled function";
+  let description = [{
+    `callee` identifies one specialization of a compiled function: its call
+    signature, the value states of its results and the constants it reads.
+    The operands are the Ciphertext arguments of that specialization in
+    order, whose types are the argument states it was compiled for, followed
+    by the materials that vary between its calls: the plaintexts, keys and
+    Tensors of the call arguments and the prepared materials derived from
+    them. The results are its Ciphertext results with the states that
+    specialization produces. The operation is opaque to the CKKS and RNS passes: placement
+    brings each operand to its written state before the call, and no
+    rewrite moves, hoists or fuses operations across it. Linking runs the
+    callee's linked function as a call of the caller's schedule.
+  }];
+  let arguments = (ins Variadic<AnyType>:$inputs, StrAttr:$callee);
+  let results = (outs Variadic<CKKS_Ciphertext>:$results);
+  let assemblyFormat = "$callee `(` $inputs `)` attr-dict `:` functional-type($inputs, $results)";
 }
 
 //===----------------------------------------------------------------------===//

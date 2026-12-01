@@ -539,7 +539,6 @@ struct ModdownAddRescalePlan {
   WorkspaceTensor quotient;   // centered quotient by P on the D rows
   WorkspaceTensor quotient_term;
   WorkspaceTensor zero;
-  WorkspaceTensor moddown;      // exact quotient by D over B'
   WorkspaceTensor scaled;       // remaining rows times product_inverse
   WorkspaceTensor coefficient;  // remaining rows in the coefficient domain
   WorkspaceTensor coefficient_term;
@@ -580,7 +579,6 @@ ModdownAddRescalePlan plan_moddown_add_rescale(const at::Tensor& products,
   if (joint.restore.defined())
     plan.restored = layout.take(products.sizes().vec(), dtype);
   layout.release(start);
-  const auto target = with_rows(numerator, target_rows);
   if (joint.crt_t.matrix.defined()) {
     plan.quotient =
         layout.take(with_rows(products.sizes().vec(),
@@ -590,7 +588,6 @@ ModdownAddRescalePlan plan_moddown_add_rescale(const at::Tensor& products,
     plan.quotient_term = layout.take(plan.quotient.sizes, dtype);
     layout.release(term);
     plan.zero = layout.take({1}, dtype);
-    plan.moddown = layout.take(target, dtype);
     layout.release(start);
   }
   if (output_domain == "coefficient") {
@@ -634,25 +631,32 @@ at::Tensor moddown_add_rescale_into(const at::Tensor& products,
         products, *restore, joint.product_parameters, scaled_products);
   }
   auto numerator_q = temporary(plan.numerator);
-  montgomery_mul_row_scalars_standard_out(base.narrow(0, 0, products.size(0)),
-                                          joint.p_times_base,
-                                          q_parameters,
-                                          numerator_q);
-  add_standard_(
-      numerator_q, scaled_products.narrow(-2, 0, q_count), q_parameters);
   auto dropped = temporary(plan.dropped);
   auto dropped_q = dropped.narrow(-2, 0, joint_drop_count);
   auto remaining = numerator_q.narrow(
       -2, joint_drop_count, numerator_q.size(-2) - joint_drop_count);
   if (joint_drop_is_prefix) {
-    dropped_q.copy_(numerator_q.narrow(-2, 0, joint_drop_count));
+    moddown_rescale_numerator_out(base.narrow(0, 0, products.size(0)),
+                                  scaled_products,
+                                  joint.p_times_base,
+                                  q_parameters,
+                                  joint_drop_count,
+                                  numerator_q,
+                                  dropped);
   } else {
+    montgomery_mul_row_scalars_standard_out(base.narrow(0, 0, products.size(0)),
+                                            joint.p_times_base,
+                                            q_parameters,
+                                            numerator_q);
+    add_standard_(
+        numerator_q, scaled_products.narrow(-2, 0, q_count), q_parameters);
     at::index_select_out(dropped_q, numerator_q, -2, joint.drop_positions);
     remaining = temporary(plan.selected);
     at::index_select_out(remaining, numerator_q, -2, joint.remaining_positions);
+    dropped.narrow(-2, joint_drop_count, products.size(-2) - q_count)
+        .copy_(
+            scaled_products.narrow(-2, q_count, products.size(-2) - q_count));
   }
-  dropped.narrow(-2, joint_drop_count, products.size(-2) - q_count)
-      .copy_(scaled_products.narrow(-2, q_count, products.size(-2) - q_count));
   ntt::transform_(
       dropped, joint.dropped_inverse, ntt_backend, "inverse_to_standard");
   const auto& remaining_parameters = joint.remaining_parameters;
@@ -685,8 +689,8 @@ at::Tensor moddown_add_rescale_into(const at::Tensor& products,
     add_standard_(quotient, quotient_term, d_parameters);
     auto correction = centered_quotient_correction(p_rows, joint.crt_t, out);
     const auto half = optional_table(joint.crt_half);
-    // The quotient is consumed as the mixed-radix digit scratch.
-    auto moddown = temporary(plan.moddown);
+    // The quotient is consumed as the mixed-radix digit scratch; the exact
+    // quotient by D accumulates into the correction.
     ckks::keyswitch_moddown_qp_to_q_out(
         temporary(plan.zero).zero_().expand(correction.sizes()),
         quotient,
@@ -694,9 +698,9 @@ at::Tensor moddown_add_rescale_into(const at::Tensor& products,
         joint.crt_ordered_parameters,
         half,
         half.has_value() ? "nearest" : "floor",
-        moddown,
-        quotient);
-    add_standard_(correction, moddown, remaining_parameters);
+        correction,
+        quotient,
+        correction);
     if (output_domain == "coefficient") {
       auto term = temporary(plan.coefficient_term);
       montgomery_mul_row_scalars_standard_out(coefficient_remaining(),

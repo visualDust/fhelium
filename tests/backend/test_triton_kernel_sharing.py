@@ -136,7 +136,7 @@ def test_compact_implicit_load_broadcasts_scalar_pointer():
     layouts = tuple(
         InputLayout(tuple(x.shape), tuple(x.stride())) for x in inputs
     )
-    arguments = KernelArguments(layouts)
+    arguments = KernelArguments(layouts, {"0": ()})
     emitter = Emitter(layouts, arguments)
     expression = Expr(
         "compact",

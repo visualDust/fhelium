@@ -4,7 +4,7 @@
 """
 
 from . import mlir
-from ._callable import CompiledCallable
+from ._callable import CompiledCallable, register_argument_type
 from ._driver import compile
 from ._errors import CaptureError, CompileError
 from ._export import ArtifactMaterial, ExportError, LoadedFunction, export, load
@@ -39,4 +39,5 @@ __all__ = [
     "export",
     "load",
     "mlir",
+    "register_argument_type",
 ]

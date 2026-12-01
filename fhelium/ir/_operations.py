@@ -10,11 +10,10 @@ An RNS operation that a code generator may implement inside a fused region regis
 - ``compact``: a compressed plaintext row read through its compression layout;
 - ``key``: a two-component evaluation-key digit read at the result's QP rows;
 - ``parameters`` and ``table``: per-row modulus constants and transform tables;
-- ``index``: a per-coefficient index or sign table shared by all rows, components and batch entries.
+- ``index``: a per-coefficient index or sign table shared by all rows, components and batch entries;
+- ``reuse``: an NTT/Montgomery value whose rows ``[reuse_start, reuse_start + reuse_count)`` give the result rows of a forward transform at the same row numbers.
 
 The result layout states how result extents follow from the data operands. ``same`` keeps the first data operand's layout; ``select`` removes the component axis by selecting component ``component``; ``pack`` stacks single-component operands on a new component axis; ``key_product`` forms two components from one digit row; ``component_product`` forms three components from two two-component operands; ``transform`` is a polynomial transform along the coefficient axis, whose stages a Backend schedules. ``permute`` keeps the data layout and reads each result coefficient from the coefficient selected by the ``index`` operands. ``reduce_rows`` computes every result row at one coefficient from all prime rows of the data operand at that coefficient; the result row set is a subset of the input rows, and the per-row constants come from the ``parameters`` operands.
-
-``reduction`` declares an ordered accumulation axis. The result is $a_{T-1}$ with $a_0=f(\text{term}_0)$ and $a_t=a_{t-1}+f(\text{term}_t)$ in standard residues, where term $t$ reads the operands at ``reduction.terms[t]`` and $f$ is the ``reduction.term`` structure applied to those operands followed by the operation's parameters. ``body`` states the same fold with every term written out, so a code generator may either loop over the axis or emit the expanded expression. When ``reduction.stacked`` names an operand whose leading axis holds the terms, ``body`` is None and the reduction is the only description.
 
 ``body`` is None when the operation's arithmetic is not expressed as scalar component expressions; a code generator then needs an implementation specific to the layout. The body gives every result component as a :class:`Scalar` expression of operand components at one coefficient, row and batch position. Arithmetic is modulo the row's prime $q_i$: ``add`` and ``subtract`` give standard residues in $[0,q_i)$, ``add_lazy`` adds without the final reduction, ``negate`` maps $x\mapsto (q_i-x)\bmod q_i$, ``multiply`` is the Montgomery product $xyR^{-1}$, and ``to_montgomery``/``from_montgomery`` multiply by $R$ and $R^{-1}$. A ``compact`` node reads the compressed plaintext entry of the current coefficient; its first datum selects the compression layout (cyclic, contiguous or strided sparse).
 """
@@ -27,7 +26,7 @@ from dataclasses import dataclass
 from typing import Literal, TypeAlias, cast
 
 Role: TypeAlias = Literal[
-    "data", "compact", "key", "parameters", "table", "index", "seed"
+    "data", "compact", "key", "parameters", "table", "index", "seed", "reuse"
 ]
 Layout: TypeAlias = Literal[
     "same",
@@ -66,18 +65,6 @@ ComponentBody: TypeAlias = Callable[[tuple[int, ...]], tuple[Scalar, ...]]
 
 
 @dataclass(frozen=True)
-class Reduction:
-    """An ordered sum over operand groups that share one term structure.
-
-    When ``stacked`` names an operand, that operand appears in every group and its leading axis enumerates the terms: term $t$ reads row $t$.
-    """
-
-    terms: tuple[tuple[int, ...], ...]
-    term: OperationStructure
-    stacked: int | None = None
-
-
-@dataclass(frozen=True)
 class OperationStructure:
     """Operand roles, result layout and component body of one operation instance.
 
@@ -90,7 +77,6 @@ class OperationStructure:
     component: int | None = None
     accepted: bool = True
     plaintext: bool = False
-    reduction: Reduction | None = None
 
     def operands(self, *roles: Role) -> tuple[int, ...]:
         """Return operand positions with one of ``roles``."""
@@ -275,97 +261,6 @@ def reduce_rows(
     )
 
 
-def weighted_sum(
-    operand_count: int, attributes: Mapping[str, object]
-) -> OperationStructure:
-    r"""Ordered sum $\sum_t c_t \widetilde p_t R^{-1}$ of ``term_count`` ciphertext/plaintext products.
-
-    Operands are $T$ ciphertexts, $T$ plaintexts and the parameters; each plaintext is a dense row or a cyclic/contiguous compact row. Strided-sparse plaintexts carry implicit operands and are not described. With ``plaintext_term_axis`` one plaintext operand stacks the $T$ rows on its leading axis; the structure then declares the reduction only, with no expanded body.
-    """
-    count = int(cast(int, attributes["term_count"]))
-    if "plaintext_term_axis" in attributes:
-        (layout,) = cast(
-            tuple[str, ...], attributes.get("plaintext_layouts") or ("dense",)
-        )
-        accepted = (
-            attributes["plaintext_term_axis"] == 0
-            and operand_count == count + 2
-            and layout != "strided_sparse"
-        )
-        term = (
-            plaintext_product()
-            if layout == "dense"
-            else compressed("multiply", 3, layout, False)
-        )
-        return OperationStructure(
-            ("data",) * count
-            + ("data" if layout == "dense" else "compact", "parameters"),
-            "same",
-            accepted=accepted,
-            reduction=Reduction(
-                tuple((t, count) for t in range(count)), term, stacked=count
-            )
-            if accepted
-            else None,
-        )
-    layouts = attributes.get("plaintext_layouts") or ("dense",) * count
-    layouts = cast(tuple[str, ...], layouts)
-    accepted = (
-        operand_count == 2 * count + 1 and "strided_sparse" not in layouts
-    )
-    terms = tuple(
-        plaintext_product()
-        if layout == "dense"
-        else compressed("multiply", 3, layout, False)
-        for layout in layouts
-    )
-    groups = tuple((t, count + t) for t in range(count))
-
-    def body(counts: tuple[int, ...]) -> tuple[Scalar, ...]:
-        total: tuple[Scalar, ...] = ()
-        for (ciphertext, plaintext), term in zip(groups, terms, strict=True):
-            positions = (ciphertext, plaintext, operand_count - 1)
-
-            def rebase(item: Scalar) -> Scalar:
-                if item.op == "load":
-                    return load(positions[item.data[0]], item.data[1])
-                return Scalar(
-                    item.op, tuple(rebase(a) for a in item.args), item.data
-                )
-
-            product = tuple(
-                rebase(item)
-                for item in cast(ComponentBody, term.body)(
-                    (counts[ciphertext], counts[plaintext], 0)
-                )
-            )
-            total = (
-                product
-                if not total
-                else tuple(
-                    Scalar("add", (a, b))
-                    for a, b in zip(total, product, strict=True)
-                )
-            )
-        return total
-
-    data: Role = "data"
-    roles: list[Role] = [data] * count
-    roles.extend(
-        "data" if layout == "dense" else "compact" for layout in layouts
-    )
-    roles.append("parameters")
-    return OperationStructure(
-        tuple(roles),
-        "same",
-        body,
-        accepted=accepted,
-        reduction=Reduction(groups, terms[0])
-        if accepted and len(set(layouts)) == 1
-        else None,
-    )
-
-
 OperationEffect = Literal["pure", "rng-write", "opaque"]
 """``pure`` operations depend only on their operands; ``rng-write`` operations draw randomness; ``opaque`` operations communicate with other processes."""
 
@@ -400,7 +295,12 @@ def _fixed(structure: OperationStructure) -> StructureDescription:
 def _transform(
     operand_count: int, attributes: Mapping[str, object]
 ) -> OperationStructure:
-    return transform(operand_count - 2)
+    if "reuse_start" not in attributes:
+        return transform(operand_count - 2)
+    return OperationStructure(
+        ("data", "reuse", "parameters") + ("table",) * (operand_count - 3),
+        "transform",
+    )
 
 
 _STRUCTURES: dict[str, StructureDescription] = {
@@ -413,7 +313,6 @@ _STRUCTURES: dict[str, StructureDescription] = {
         plaintext_sum(attributes.get("polynomial_domain") == "ntt")
     ),
     "fhelium_rns.multiply_plaintext": _fixed(plaintext_product()),
-    "fhelium_rns.montgomery_weighted_sum": weighted_sum,
     "fhelium_rns.rescale": reduce_rows,
     "fhelium_rns.extract_component": lambda operand_count, attributes: (
         select_component(cast(int, attributes["component"]))
@@ -430,6 +329,9 @@ _STRUCTURES: dict[str, StructureDescription] = {
     "fhelium_rns.moddown_ntt_qp_to_q": reduce_rows,
     "fhelium_rns.moddown_add_rescale": reduce_rows,
     "fhelium_rns.coefficient_automorphism": _fixed(permute(2)),
+    "fhelium_ntt.automorphism": _fixed(
+        OperationStructure(("data", "index"), "permute")
+    ),
     "fhelium_rns.standard_to_montgomery": _fixed(
         elementwise("to_montgomery", 1)
     ),
@@ -489,15 +391,16 @@ _NAMES = (
             "scale_and_pad_rows",
             "rounded_trailing_quotient",
             "sum_standard_batch",
+            "montgomery_weighted_sum",
             "montgomery_weighted_sums",
             "hybrid_modup_digit",
             "restrict_depth",
             "reinterpret_scale",
             "multiply_integer_scalar",
+            "sum_integer_scalar_products",
             "fused",
         )
     ),
-    "fhelium_ntt.automorphism",
     *(
         f"fhelium_dist.{name}"
         for name in (
@@ -556,7 +459,6 @@ __all__ = [
     "OperationEffect",
     "OperationInfo",
     "OperationStructure",
-    "Reduction",
     "Scalar",
     "StructureDescription",
     "load",

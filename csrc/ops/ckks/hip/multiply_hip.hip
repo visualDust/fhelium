@@ -29,13 +29,13 @@ void check_hip_status(const hipError_t status,
 
 template <typename scalar_t>
 __global__ void fused_scalar_kernel(
-    HipTensorAccessor32<scalar_t, 3> d0,
-    HipTensorAccessor32<scalar_t, 3> d1,
-    HipTensorAccessor32<scalar_t, 3> d2,
-    const HipTensorAccessor32<scalar_t, 3> lhs0,
-    const HipTensorAccessor32<scalar_t, 3> lhs1,
-    const HipTensorAccessor32<scalar_t, 3> rhs0,
-    const HipTensorAccessor32<scalar_t, 3> rhs1,
+    RnsRowsAccessor32<scalar_t> d0,
+    RnsRowsAccessor32<scalar_t> d1,
+    RnsRowsAccessor32<scalar_t> d2,
+    const RnsRowsAccessor32<scalar_t> lhs0,
+    const RnsRowsAccessor32<scalar_t> lhs1,
+    const RnsRowsAccessor32<scalar_t> rhs0,
+    const RnsRowsAccessor32<scalar_t> rhs1,
     const HipTensorAccessor32<scalar_t, 2> params) {
   const int row = blockIdx.x;
   const int coefficient = blockIdx.y * blockDim.x + threadIdx.x;
@@ -74,13 +74,13 @@ void launch(const TwoComponentMultiplyInputs& inputs,
                   (inputs.lhs0.size(2) + kHipBlockSize - 1) / kHipBlockSize,
                   inputs.lhs0.size(0));
   fused_scalar_kernel<scalar_t><<<grid, kHipBlockSize, 0, stream>>>(
-      FHELIUM_HIP_ACCESSOR32(output.d0, scalar_t, 3),
-      FHELIUM_HIP_ACCESSOR32(output.d1, scalar_t, 3),
-      FHELIUM_HIP_ACCESSOR32(output.d2, scalar_t, 3),
-      FHELIUM_HIP_ACCESSOR32(inputs.lhs0, scalar_t, 3),
-      FHELIUM_HIP_ACCESSOR32(inputs.lhs1, scalar_t, 3),
-      FHELIUM_HIP_ACCESSOR32(inputs.rhs0, scalar_t, 3),
-      FHELIUM_HIP_ACCESSOR32(inputs.rhs1, scalar_t, 3),
+      FHELIUM_RNS_ROWS32(output.d0, scalar_t),
+      FHELIUM_RNS_ROWS32(output.d1, scalar_t),
+      FHELIUM_RNS_ROWS32(output.d2, scalar_t),
+      FHELIUM_RNS_ROWS32(inputs.lhs0, scalar_t),
+      FHELIUM_RNS_ROWS32(inputs.lhs1, scalar_t),
+      FHELIUM_RNS_ROWS32(inputs.rhs0, scalar_t),
+      FHELIUM_RNS_ROWS32(inputs.rhs1, scalar_t),
       FHELIUM_HIP_ACCESSOR32(params, scalar_t, 2));
 }
 

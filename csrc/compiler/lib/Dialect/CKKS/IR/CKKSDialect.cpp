@@ -2,6 +2,7 @@
 // and verifiers.
 
 #include "fhelium-compiler/Dialect/CKKS/IR/CKKSDialect.h"
+#include "fhelium-compiler/Dialect/CKKS/Utils/Utils.h"
 
 #include "llvm/ADT/TypeSwitch.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -385,38 +386,59 @@ LogicalResult CopyOp::inferReturnTypes(MLIRContext*,
   return success();
 }
 
-static LogicalResult inferAdditive(ValueRange operands,
-                                   SmallVectorImpl<Type>& types) {
-  auto lhs = ciphertext(operands[0]);
-  auto rhs = ciphertext(operands[1]);
-  types.push_back(
-      withState(lhs,
-                lhs.getDepth(),
-                lhs.getScale(),
-                lhs.getDomain(),
-                lhs.getResidues(),
-                std::max(lhs.getComponents(), rhs.getComponents())));
+// The type `type` with the broadcast of its batch shape and that of
+// `other`, or an error when the shapes do not broadcast.
+static FailureOr<Type> broadcastTo(std::optional<Location> location,
+                                   Type type,
+                                   Type other) {
+  FailureOr<SmallVector<int64_t>> batch =
+      broadcastBatch(batchOf(type), batchOf(other));
+  if (failed(batch))
+    return emitOptionalError(location, "batch shapes do not broadcast");
+  return withBatch(type, *batch);
+}
+
+static LogicalResult push(FailureOr<Type> type, SmallVectorImpl<Type>& types) {
+  if (failed(type)) return failure();
+  types.push_back(*type);
   return success();
 }
 
+static LogicalResult inferAdditive(std::optional<Location> location,
+                                   ValueRange operands,
+                                   SmallVectorImpl<Type>& types) {
+  auto lhs = ciphertext(operands[0]);
+  auto rhs = ciphertext(operands[1]);
+  return push(
+      broadcastTo(location,
+                  withState(lhs,
+                            lhs.getDepth(),
+                            lhs.getScale(),
+                            lhs.getDomain(),
+                            lhs.getResidues(),
+                            std::max(lhs.getComponents(), rhs.getComponents())),
+                  rhs),
+      types);
+}
+
 LogicalResult AddOp::inferReturnTypes(MLIRContext*,
-                                      std::optional<Location>,
+                                      std::optional<Location> location,
                                       ValueRange operands,
                                       DictionaryAttr,
                                       PropertyRef,
                                       RegionRange,
                                       SmallVectorImpl<Type>& types) {
-  return inferAdditive(operands, types);
+  return inferAdditive(location, operands, types);
 }
 
 LogicalResult SubtractOp::inferReturnTypes(MLIRContext*,
-                                           std::optional<Location>,
+                                           std::optional<Location> location,
                                            ValueRange operands,
                                            DictionaryAttr,
                                            PropertyRef,
                                            RegionRange,
                                            SmallVectorImpl<Type>& types) {
-  return inferAdditive(operands, types);
+  return inferAdditive(location, operands, types);
 }
 
 LogicalResult NegateOp::inferReturnTypes(MLIRContext*,
@@ -431,7 +453,7 @@ LogicalResult NegateOp::inferReturnTypes(MLIRContext*,
 }
 
 LogicalResult MultiplyOp::inferReturnTypes(MLIRContext* context,
-                                           std::optional<Location>,
+                                           std::optional<Location> location,
                                            ValueRange operands,
                                            DictionaryAttr,
                                            PropertyRef,
@@ -439,15 +461,18 @@ LogicalResult MultiplyOp::inferReturnTypes(MLIRContext* context,
                                            SmallVectorImpl<Type>& types) {
   auto lhs = ciphertext(operands[0]);
   auto rhs = ciphertext(operands[1]);
-  types.push_back(withState(lhs,
+  return push(
+      broadcastTo(location,
+                  withState(lhs,
                             lhs.getDepth(),
                             f64(context,
                                 lhs.getScale().getValueAsDouble() *
                                     rhs.getScale().getValueAsDouble()),
                             lhs.getDomain(),
                             lhs.getResidues(),
-                            lhs.getComponents() + rhs.getComponents() - 1));
-  return success();
+                            lhs.getComponents() + rhs.getComponents() - 1),
+                  rhs),
+      types);
 }
 
 static double plaintextScale(Value value) {
@@ -554,8 +579,7 @@ LogicalResult MultiplyMonomialOp::inferReturnTypes(
   return success();
 }
 
-// The value type of `source` with batch shape `batch`.
-static Type withBatch(Type source, ArrayRef<int64_t> batch) {
+Type fhelium::ckks::withBatch(Type source, ArrayRef<int64_t> batch) {
   if (auto value = dyn_cast<CiphertextType>(source))
     return CiphertextType::get(value.getChain(),
                                value.getDepth(),
@@ -587,7 +611,21 @@ static Type withBatch(Type source, ArrayRef<int64_t> batch) {
                                       batch);
 }
 
-static ArrayRef<int64_t> batchOf(Type type) {
+FailureOr<SmallVector<int64_t>> fhelium::ckks::broadcastBatch(
+    ArrayRef<int64_t> lhs, ArrayRef<int64_t> rhs) {
+  if (lhs.size() < rhs.size()) std::swap(lhs, rhs);
+  SmallVector<int64_t> batch(lhs);
+  size_t offset = lhs.size() - rhs.size();
+  for (auto [axis, extent] : llvm::enumerate(rhs)) {
+    int64_t& joined = batch[offset + axis];
+    if (extent == joined || extent == 1) continue;
+    if (joined != 1) return failure();
+    joined = extent;
+  }
+  return batch;
+}
+
+ArrayRef<int64_t> fhelium::ckks::batchOf(Type type) {
   if (auto value = dyn_cast<CiphertextType>(type)) return value.getBatchShape();
   if (auto value = dyn_cast<PlaintextType>(type)) return value.getBatchShape();
   return cast<CompressedPlaintextType>(type).getBatchShape();
@@ -727,29 +765,65 @@ LogicalResult SumPlaintextProductsOp::inferReturnTypes(
   return success();
 }
 
-LogicalResult MultiplyPlaintextOp::inferReturnTypes(
+LogicalResult SumIntegerScalarProductsOp::inferReturnTypes(
     MLIRContext* context,
     std::optional<Location>,
+    ValueRange operands,
+    DictionaryAttr attributes,
+    PropertyRef properties,
+    RegionRange regions,
+    SmallVectorImpl<Type>& types) {
+  Adaptor adaptor(operands, attributes, properties, regions);
+  auto source = ciphertext(adaptor.getCiphertexts()[0]);
+  auto weights = cast<RankedTensorType>(adaptor.getWeights().getType());
+  ArrayRef<int64_t> batch = source.getBatchShape();
+  // A single operand enumerates K > 1 terms along its first batch axis.
+  if (adaptor.getCiphertexts().size() != weights.getShape().back())
+    batch = batch.drop_front();
+  SmallVector<int64_t> shape;
+  if (weights.getRank() == 2) shape.push_back(weights.getShape().front());
+  llvm::append_range(shape, batch);
+  double factor = adaptor.getWeightScale().convertToDouble();
+  types.push_back(
+      CiphertextType::get(source.getChain(),
+                          source.getDepth(),
+                          f64(context, source.getScaleValue() * factor),
+                          source.getDomain(),
+                          source.getResidues(),
+                          source.getComponents(),
+                          source.getModulusBasis(),
+                          shape));
+  return success();
+}
+
+LogicalResult MultiplyPlaintextOp::inferReturnTypes(
+    MLIRContext* context,
+    std::optional<Location> location,
     ValueRange operands,
     DictionaryAttr,
     PropertyRef,
     RegionRange,
     SmallVectorImpl<Type>& types) {
   auto source = ciphertext(operands[0]);
-  types.push_back(source.withScale(
-      f64(context, source.getScaleValue() * plaintextScale(operands[1]))));
-  return success();
+  return push(
+      broadcastTo(
+          location,
+          source.withScale(f64(
+              context, source.getScaleValue() * plaintextScale(operands[1]))),
+          operands[1].getType()),
+      types);
 }
 
 LogicalResult AddPlaintextOp::inferReturnTypes(MLIRContext*,
-                                               std::optional<Location>,
+                                               std::optional<Location> location,
                                                ValueRange operands,
                                                DictionaryAttr,
                                                PropertyRef,
                                                RegionRange,
                                                SmallVectorImpl<Type>& types) {
-  types.push_back(operands[0].getType());
-  return success();
+  return push(
+      broadcastTo(location, operands[0].getType(), operands[1].getType()),
+      types);
 }
 
 LogicalResult RelinearizeOp::inferReturnTypes(MLIRContext* context,
@@ -961,9 +1035,10 @@ static LogicalResult verifyJoin(Operation* op, Value lhs, Value rhs) {
   auto left = ciphertext(lhs);
   auto right = ciphertext(rhs);
   if (failed(verifySameChain(op))) return failure();
-  if (left.getModulusBasis() != right.getModulusBasis() ||
-      left.getBatchShape() != right.getBatchShape())
-    return op->emitOpError("operands differ in modulus basis or batch shape");
+  if (left.getModulusBasis() != right.getModulusBasis())
+    return op->emitOpError("operands differ in modulus basis");
+  if (failed(broadcastBatch(left.getBatchShape(), right.getBatchShape())))
+    return op->emitOpError("operand batch shapes do not broadcast");
   if (left.getDepth() != right.getDepth())
     return op->emitOpError("operands have depths ")
            << left.getDepth() << " and " << right.getDepth();

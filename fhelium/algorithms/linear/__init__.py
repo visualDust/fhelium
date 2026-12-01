@@ -39,7 +39,6 @@ def radix2_dft(
     *,
     direction: Literal["coeffs_to_slots", "slots_to_coeffs"],
     stages: int,
-    generator: int = 5,
     scale: float = 1.0,
     scale_stage: int | None = None,
     imaginary_unit_correction: bool = False,
@@ -57,9 +56,7 @@ def radix2_dft(
         stage_count=stages,
         scale_stage=scale_stage,
         imaginary_unit_correction=imaginary_unit_correction,
-    ).compile(
-        slots=slots, direction=direction, generator=generator, scale=scale
-    )
+    ).compile(slots=slots, direction=direction, scale=scale)
 
 
 def plan(transform: LinearTransform | Sequence[LinearTransform]) -> BsgsPlan:

@@ -485,8 +485,8 @@ def test_codec_encrypt_decrypt_and_convenience_paths_are_correct(
 
 
 @pytest.mark.gpu
-def test_int64_coefficients_wider_than_scale_prime_use_exact_rns_lift() -> None:
-    """An int64 coefficient may exceed every active modulus."""
+def test_coefficients_wider_than_scale_prime_use_exact_rns_lift() -> None:
+    """An integer coefficient may exceed every active modulus."""
 
     with torch.device("cuda:0"):
         engine = Engine(Preset.slots8192_scale40_depth7)
@@ -512,16 +512,19 @@ def test_int64_coefficients_wider_than_scale_prime_use_exact_rns_lift() -> None:
         engine.rns_context("cuda:0").from_montgomery_(standard_rns)
         active_moduli = torch.tensor(
             engine.config.q_moduli,
-            dtype=plaintext_data.dtype,
+            dtype=torch.int64,
             device=plaintext_data.device,
         ).view(-1, 1)
+        # The coefficients lie below 2^63 and convert to int64 without rounding.
+        coefficients = plaintext_data.to(torch.int64)
+        standard_rns = standard_rns.to(torch.int64)
         # Standard residues may lie in the lazy range [0, 2q). The two
         # independent stochastic-rounding calls can differ by one integer.
         assert bool(
             ((standard_rns >= 0) & (standard_rns < 2 * active_moduli)).all()
         )
         difference = torch.remainder(
-            standard_rns - plaintext_data.unsqueeze(-2) + 1, active_moduli
+            standard_rns - coefficients.unsqueeze(-2) + 1, active_moduli
         )
         assert int(difference.max()) <= 2
 
@@ -826,6 +829,42 @@ def test_multiply_and_relinearize_pipeline_is_correct(
     )
 
 
+def test_plaintext_addition_at_product_scale_before_rescale(
+    engine: Engine,
+) -> None:
+    """A plaintext encoded at the product scale is added before the rescale."""
+
+    left_message = _message(engine)
+    right_message = _other_message(engine)
+    addend = _other_message(engine).conj()
+    relinearized = engine.relinearize(
+        engine.multiply(
+            engine.coefficient_domain_to_ntt_domain(
+                engine.encrypt_message(left_message)
+            ),
+            engine.coefficient_domain_to_ntt_domain(
+                engine.encrypt_message(right_message)
+            ),
+        )
+    )
+    # The product scale is near 2^80, so the encoded coefficients exceed 2^63.
+    assert relinearized.scale > 2.0**79
+    plaintext = engine.prepare_plaintext_for_addition(
+        engine.encode(
+            addend, depth=relinearized.depth, scale=relinearized.scale
+        )
+    )
+    _assert_decrypts_to(
+        engine,
+        engine.rescale_to_next_depth(
+            engine.add_plaintext(relinearized, plaintext)
+        ),
+        left_message * right_message + addend,
+        atol=_MULTIPLICATION_ATOL,
+        operation="product-scale plaintext addition",
+    )
+
+
 def test_multiply_matches_reference_component_convolution(
     engine: Engine,
 ) -> None:
@@ -908,7 +947,6 @@ def test_final_legal_depth_remains_decryptable() -> None:
                 depth=2,
                 p_count=1,
                 enforce_security_budget=False,
-                galois_generator=base_config.galois_generator,
             ),
         )
         try:
@@ -1171,6 +1209,36 @@ def test_conjugation_is_correct(engine: Engine) -> None:
         atol=_KEYSWITCH_ATOL,
         operation="conjugate",
     )
+
+
+def test_real_and_imaginary_parts_are_correct(engine: Engine) -> None:
+    message = _message(engine)
+    source = engine.encrypt_message(message)
+    real = engine.real(source, engine.create_conjugation_key(engine.secret_key))
+    assert real.depth == source.depth
+    _assert_decrypts_to(
+        engine,
+        real,
+        message.real.to(torch.complex128),
+        atol=_KEYSWITCH_ATOL,
+        operation="real",
+    )
+
+    real, imaginary = engine.real_imag(
+        source, engine.create_conjugation_key(engine.secret_key)
+    )
+    for value, expected, operation in (
+        (real, message.real, "real_imag real part"),
+        (imaginary, message.imag, "real_imag imaginary part"),
+    ):
+        assert value.depth == source.depth
+        _assert_decrypts_to(
+            engine,
+            value,
+            expected.to(torch.complex128),
+            atol=_KEYSWITCH_ATOL,
+            operation=operation,
+        )
 
 
 @pytest.mark.gpu

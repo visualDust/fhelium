@@ -29,6 +29,8 @@ pipeline.run(captured)
 
 `fc.default_pipeline()` assigns unassigned CKKS depths and scales, folds identities, places relinearization, rescaling and alignment for `fhelium_logical` arithmetic, lowers that arithmetic to CKKS operations, and eliminates common subexpressions; `default_pipeline(entry_depth=d)` assigns depth `d` to arguments without one, and `default_pipeline(placement="all")` also lets placement and rotation factoring rewrite written CKKS relinearizations, rescales and rotations. `pipeline.numerics()` pairs each entry with whether it can change ciphertext residues (`None` for Python passes and for passes it does not list). Upstream MLIR passes registered in the compiler, such as `canonicalize` and `cse`, are available by name. `Pipeline.run` rewrites the module in place and returns the `CapturedFunction`. With `verify=True`, the default, the module is verified after every pass; `run(captured, timing=True)` reports pass timing. `fc.compile` outlines the preparation function after the caller's pipeline, as it lowers and fuses after it, so a pipeline does not include `fhelium-outline-preparation`; the pass is available by that name for inspecting a captured module outside `fc.compile`.
 
+[Built-in passes](../developer/passes/index.md) lists every pass of both stages with its stage, default use, and effect on residues, with one page per pass.
+
 ## 3. Write a Python pass
 
 A callable entry `run(op, pass_)` is a Python pass on the module. It rewrites operations through the MLIR Python bindings in `fhelium._mlir`:
@@ -69,6 +71,8 @@ The pipeline runs on every captured specialization, followed by preparation outl
 
 | Pass | Options |
 | --- | --- |
+| `func.func(fhelium-recover-structured-sums)` | No options; omitted at run time when the capture holds no term-wise sums |
+| `func.func(fhelium-group-plaintext-operands)` | No options; omitted at run time when the capture holds neither term-wise sums nor a weighted sum of several plaintexts |
 | `func.func(fhelium-hoist-rotations{...})` | `residue-bytes`, the residue size of the Ciphertext arguments; `memory-limit`, 90% of the total memory of that device, set when every Ciphertext argument is on one CUDA device |
 | `func.func(fhelium-lower-ckks-to-rns{key-switches=true})` | `key-switches=false` keeps key switches as whole operations |
 | `func.func(fhelium-fuse-rns)` | Included when a registered fusion implementation covers the device type of the Ciphertext arguments; the built-in Triton implementation covers CUDA |
@@ -83,7 +87,7 @@ def unfused(signature):
 compiled = fc.compile(rotated_square, engine=engine, lowering=unfused)
 ```
 
-Filtering out `fhelium-hoist-rotations` in the same way keeps each rotation separate, and replacing the lowering entry with `"func.func(fhelium-lower-ckks-to-rns{key-switches=false})"` keeps key switches whole. Textual or Python passes inserted between the lowering and fusion entries run on the RNS/NTT function. With the persistent cache, `lowering=None` is keyed as the default stage, and a custom stage by its textual entries and the source identities of its Python passes; a Python pass whose source the scan does not identify makes the call ineligible for the disk cache, as it does in `pipeline`.
+Filtering out `fhelium-recover-structured-sums` in the same way keeps sums written term by term as separate operations, filtering out `fhelium-hoist-rotations` keeps each rotation separate, and replacing the lowering entry with `"func.func(fhelium-lower-ckks-to-rns{key-switches=false})"` keeps key switches whole. Textual or Python passes inserted between the lowering and fusion entries run on the RNS/NTT function. With the persistent cache, `lowering=None` is keyed as the default stage, and a custom stage by its textual entries and the source identities of its Python passes; a Python pass whose source the scan does not identify makes the call ineligible for the disk cache, as it does in `pipeline`.
 
 ## Verify the outcome
 

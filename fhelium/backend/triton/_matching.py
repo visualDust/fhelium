@@ -104,6 +104,21 @@ class _Region:
             return False
         if structure.layout == "transform" and not self.include_ntt:
             return False
+        # A generated permutation gathers a region input, or a component of
+        # one, through one index table.
+        if structure.layout == "permute":
+            source = operation.operands[0]
+            while source.owner is not None and (
+                (selected := generated_structure(source.owner)) is not None
+                and selected.layout == "select"
+            ):
+                source = source.owner.operands[0]
+            if (
+                structure.operands("parameters")
+                or len(structure.operands("index")) != 1
+                or source.owner is not None
+            ):
+                return False
         # Generated key products address the active Q rows as one stored slice.
         if "key_q_rows" in operation.attributes:
             return False

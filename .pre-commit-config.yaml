@@ -43,7 +43,7 @@ repos:
         entry: pyright
         language: system
         pass_filenames: false
-        files: ^(fhelium|scripts)/.*\.py$
+        files: ^(fhelium|plugins|scripts)/.*\.py$
       - id: cpp-api-docs
         name: libfhelium API reference
         entry: python scripts/generate_cpp_api_docs.py

@@ -379,6 +379,24 @@ def test_real_periodic_slots_compress_and_multiply_numerically(
     assert max_error < 4e-5
 
 
+def test_full_period_message_prepares_dense_plaintext(engine: Engine) -> None:
+    slot_index = torch.arange(engine.num_slots, dtype=torch.float64)
+    factor = 0.03 * torch.cos(slot_index * 0.7)
+    plain = engine.prepare_compressed_plaintext(factor)
+    assert isinstance(plain, fh.Plaintext)
+
+    message = 0.01 * torch.sin(slot_index * 0.013)
+    ciphertext = engine.coefficient_domain_to_ntt_domain(
+        engine.encrypt_message(message)
+    )
+    product = engine.multiply_plaintext(ciphertext, plain)
+    decoded = engine.decrypt_message(
+        engine.ntt_domain_to_coefficient_domain(product), is_real=True
+    ).cpu()
+    max_error = torch.max(torch.abs(decoded - (message * factor).cpu())).item()
+    assert max_error < 4e-5
+
+
 @pytest.mark.gpu
 def test_strided_add_consumes_exact_nonzero_implicit_values(
     engine: Engine,

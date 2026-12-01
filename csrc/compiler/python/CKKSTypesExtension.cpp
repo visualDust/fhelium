@@ -25,8 +25,7 @@ NB_MODULE(_fhelium_ckks_types, m) {
          const Integers& basisIds,
          const std::vector<double>& scales,
          const std::vector<double>& divisors,
-         int64_t ringDimension,
-         int64_t galoisGenerator) {
+         int64_t ringDimension) {
         return fheliumChainGet(context,
                                qModuli.size(),
                                qModuli.data(),
@@ -38,8 +37,7 @@ NB_MODULE(_fhelium_ckks_types, m) {
                                basisIds.data(),
                                scales.data(),
                                divisors.data(),
-                               ringDimension,
-                               galoisGenerator);
+                               ringDimension);
       },
       nb::arg("context"),
       nb::arg("q_moduli"),
@@ -48,8 +46,7 @@ NB_MODULE(_fhelium_ckks_types, m) {
       nb::arg("basis_ids"),
       nb::arg("scales"),
       nb::arg("rescale_divisors"),
-      nb::arg("ring_dimension"),
-      nb::arg("galois_generator"));
+      nb::arg("ring_dimension"));
   m.def(
       "ciphertext_type",
       [](MlirAttribute chain,

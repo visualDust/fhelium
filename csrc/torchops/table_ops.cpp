@@ -136,17 +136,17 @@ TORCH_LIBRARY_IMPL(fhelium_ntt_ops, CompositeImplicitAutograd, m) {
 }
 
 TORCH_LIBRARY_FRAGMENT(fhelium_ckks_ops, m) {
-  m.def("rotation_galois_element(int log_n, int step, int generator) -> int",
+  m.def("rotation_galois_element(int log_n, int step) -> int",
         {at::Tag::cudagraph_unsafe});
   m.def(
       "coefficient_galois_indices(int log_n, int galois_element) -> (Tensor, "
       "Tensor)",
       {at::Tag::cudagraph_unsafe});
-  m.def("slot_permutations(int log_n, int generator) -> (Tensor, Tensor)",
+  m.def("slot_permutations(int log_n) -> (Tensor, Tensor)",
         {at::Tag::cudagraph_unsafe});
-  m.def("periodic_extent(int period, int log_n, int generator) -> int",
+  m.def("periodic_extent(int period, int log_n) -> int",
         {at::Tag::cudagraph_unsafe});
-  m.def("periodic_slot_positions(int extent, int generator) -> Tensor",
+  m.def("periodic_slot_positions(int extent) -> Tensor",
         {at::Tag::cudagraph_unsafe});
   m.def("slot_twist(int length, bool inverse, Device device) -> Tensor",
         {at::Tag::cudagraph_unsafe});

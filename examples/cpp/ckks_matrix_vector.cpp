@@ -30,7 +30,6 @@
 
 namespace {
 
-constexpr int64_t kGenerator = 5;
 constexpr int64_t kDimension = 8;
 constexpr double kTolerance = 1e-4;
 const char* const kPreset = "slots8192-scale40-depth7";
@@ -207,16 +206,16 @@ bool check_matrix_vector(const torch::Device& device) {
   // seed, halving key memory; the key products generate k_1 from the seed.
   std::vector<fhelium::ckks::KeySwitchKey> galois_keys;
   for (int64_t i = 1; i < kDimension; ++i) {
-    galois_keys.push_back(fhelium::ckks::compact_key_switch_key(
-        fhelium::ckks::create_galois_key(secret_key,
-                                         fhelium::ckks::rotation_galois_element(
-                                             parameters.log_n, -i, kGenerator),
-                                         key_tables,
-                                         seed,
-                                         cdt,
-                                         layout,
-                                         std::nullopt,
-                                         std::nullopt)));
+    galois_keys.push_back(
+        fhelium::ckks::compact_key_switch_key(fhelium::ckks::create_galois_key(
+            secret_key,
+            fhelium::ckks::rotation_galois_element(parameters.log_n, -i),
+            key_tables,
+            seed,
+            cdt,
+            layout,
+            std::nullopt,
+            std::nullopt)));
     advance(seed, 1 + static_cast<int64_t>(layout.digit_sizes.size()));
   }
 
@@ -231,8 +230,7 @@ bool check_matrix_vector(const torch::Device& device) {
   for (auto& value : vector) {
     value = uniform(rng);
   }
-  auto [pre, post] =
-      fhelium::ckks::slot_permutations(parameters.log_n, kGenerator);
+  auto [pre, post] = fhelium::ckks::slot_permutations(parameters.log_n);
   pre = pre.to(device);
   post = post.to(device);
   const auto twist = fhelium::ckks::slot_twist(n, false, device);
@@ -313,13 +311,12 @@ bool check_matrix_vector(const torch::Device& device) {
                        product(select(tables.moduli(), restored_ids));
   const double plaintext_scale = parameters.scales[1] * ratio / input_scale;
   const auto& q_parameters = rotation_tables.q_parameters;
-  // Rotation by -i applies the automorphism of Galois element g^i.
+  // Rotation by -i applies the automorphism of Galois element 5^i.
   const auto galois = [&](int64_t step) {
-    const auto slots =
-        fhelium::ckks::galois_table_set(parameters.log_n,
-                                        fhelium::ckks::rotation_galois_element(
-                                            parameters.log_n, step, kGenerator),
-                                        device);
+    const auto slots = fhelium::ckks::galois_table_set(
+        parameters.log_n,
+        fhelium::ckks::rotation_galois_element(parameters.log_n, step),
+        device);
     return fhelium::GaloisTables{slots[0], slots[1], slots[2]};
   };
 
@@ -348,8 +345,8 @@ bool check_matrix_vector(const torch::Device& device) {
                                                 kNttBackend,
                                                 "forward_to_montgomery"));
   }
-  auto sum =
-      fhelium::rns::montgomery_weighted_sum(rotated, diagonals, q_parameters);
+  auto sum = fhelium::rns::montgomery_weighted_sum(
+      rotated, diagonals, {}, {}, q_parameters);
   fhelium::ntt::transform_(
       sum, rotation_tables.q_inverse, kNttBackend, "inverse_to_standard");
 

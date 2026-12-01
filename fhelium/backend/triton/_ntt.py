@@ -484,7 +484,11 @@ def _source_at(
 ) -> _Kernel:
     rows, n = graph.anchors[0].source.shape[-2:]
     batches = prod(graph.anchors[0].source.batch_shape)
-    names = KernelArguments(graph.layouts)
+    # Programs enumerate the common transform batch; operands read their
+    # broadcast elements of it.
+    names = KernelArguments(
+        graph.layouts, {"batch": tuple(graph.anchors[0].source.batch_shape)}
+    )
     rows_name = names.scalar("rows", rows)
     leaves = _prior_leaves(graph, step, stores)
     prior_ids = tuple(sorted({expr.data[0] for expr in leaves}))
@@ -540,7 +544,12 @@ def _source_at(
         indices = stage.indices()
         segment_index = stage.segment_index
         lines.extend(stage.lines)
+        # A radix-2 program covers one contiguous block of coefficients.
+        # Outputs that read no transform result use it in coefficient order,
+        # so their operand loads and stores span whole sectors.
+        block = stage.slots << stage.bits if stage.radix == 2 else None
     else:
+        block = None
         segment_index = True
         # Whole transforms own every butterfly and representation transition.
         # Their generated ends evaluate only coefficient-wise expressions.
@@ -567,6 +576,7 @@ def _source_at(
             )
             overrides[lane][expr] = name
 
+    flat_defined = False
     for position, endpoint in enumerate(step.endpoints):
         ordinal = endpoint.anchor
         anchor = graph.anchors[ordinal]
@@ -651,6 +661,50 @@ def _source_at(
                 stage.lines.clear()
         if stage is not None:
             lines[preload:preload] = stage.preloads
+        # Rows that a forward transform reuses skip its passes; its last pass
+        # reads them from the reused value at the positions it stores.
+        reused = None
+        if anchor.reuse is not None:
+            start, count = cast(tuple[int, int], anchor.reuse_rows)
+            begin = preload + (len(stage.preloads) if stage is not None else 0)
+            body = lines[begin:]
+            del lines[begin:]
+            first_row = names.scalar(f"reuse_start{position}", start)
+            end_row = names.scalar(f"reuse_end{position}", start + count)
+            reused = f"reused{position}"
+            lines.append(f"{reused} = (row >= {first_row}) & (row < {end_row})")
+            if endpoint.epilogue:
+                reader = Emitter(
+                    graph.layouts,
+                    names,
+                    prefix=f"reuse{position}_",
+                    segment_index=segment_index,
+                )
+                selected = []
+                lines.append(f"if {reused}:")
+                for component, expression in enumerate(anchor.reuse.components):
+                    names_ = []
+                    for lane, index in enumerate(indices):
+                        mark = len(reader.lines)
+                        value = reader.emit(expression, index, "row", "batch")
+                        lines.extend(
+                            "    " + line for line in reader.lines[mark:]
+                        )
+                        name = f"a{position}_reused_{component}_{lane}"
+                        lines.append(f"    {name} = {value}")
+                        names_.append(name)
+                    selected.append(tuple(names_))
+                lines.append("else:")
+                lines.extend("    " + line for line in body)
+                for component, values in enumerate(transformed):
+                    for lane, value in enumerate(values):
+                        lines.append(
+                            f"    {selected[component][lane]} = {value}"
+                        )
+                transformed = selected
+            else:
+                lines.extend(body)
+                begin = len(lines) - len(body)
         for lane, index in enumerate(indices):
             for component, values in enumerate(transformed):
                 value = values[lane]
@@ -678,17 +732,54 @@ def _source_at(
                     lines.append(
                         f"tl.store({scratch_names[ordinal]} + {planar(ordinal, component, batches, index)}, {value}, mask=mask)"
                     )
+        if reused is not None and not endpoint.epilogue:
+            body = lines[begin:]
+            del lines[begin:]
+            lines.append(f"if {reused} == 0:")
+            lines.extend("    " + line for line in body)
         if endpoint.epilogue:
             # Rebuild the cache after the transform, so its input expressions do
             # not bypass a completed anchor when an output shares a subexpression.
             emitter = Emitter(graph.layouts, names, segment_index=segment_index)
             cursor = 0
+            contiguous = [
+                output
+                for output in stores[ordinal]
+                if block is not None and not _anchor_leaves(output.components)
+            ]
             for lane, index in enumerate(indices):
                 for output in stores[ordinal]:
+                    if any(output is c for c in contiguous):
+                        continue
                     for component, expression in enumerate(output.components):
                         value = emit(expression, lane)
                         lines.append(
                             f"tl.store({output_names[output.root]} + {planar(ordinal, component, batches, index)}, {value}, mask=mask)"
+                        )
+            if contiguous:
+                if not flat_defined:
+                    flat_defined = True
+                    lines.extend(
+                        (
+                            f"flat = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block})",
+                            "flat_mask = flat < N",
+                        )
+                    )
+                flat = Emitter(graph.layouts, names, segment_index=True)
+                for output in contiguous:
+                    for component, expression in enumerate(output.components):
+                        start = len(flat.lines)
+                        value = flat.emit(
+                            expression,
+                            "flat",
+                            "row",
+                            "batch",
+                            None,
+                            "flat_mask",
+                        )
+                        lines.extend(flat.lines[start:])
+                        lines.append(
+                            f"tl.store({output_names[output.root]} + {planar(ordinal, component, batches, 'flat')}, {value}, mask=flat_mask)"
                         )
     if prior_loads:
         pattern = re.compile(r"\bprior_\w+")

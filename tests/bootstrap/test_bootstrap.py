@@ -1,4 +1,4 @@
-"""Full-slot bootstrap depth placement and message recovery on a small ring."""
+"""Bootstrap depth placement and message recovery on a small ring."""
 
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ def _small_engine() -> Engine:
         scale_bits=40,
         depth=20,
         p_count=4,
-        galois_generator=5,
         enforce_security_budget=False,
     )
     return Engine(config, allow_automatic_key_generation=False)
@@ -56,6 +55,43 @@ def test_encapsulated_bootstrap_refreshes_message() -> None:
         assert value.depth == plan.output_depth == 16
         error = (engine.decrypt_message(value, secret_key) - values).abs().max()
         assert error < 2e-4
+
+
+def test_sparse_slot_bootstrap_refreshes_periodic_message() -> None:
+    engine = _small_engine()
+    secret_key = engine.create_secret_key()
+    public_key = engine.create_public_key(secret_key)
+    keys = None
+    for period in (512, 64):
+        plan = bootstrap.plan(engine, intermediate_weight=16, slots=period)
+        keys = bootstrap.create_evaluation_keys(
+            engine, plan, secret_key, into=keys
+        )
+        values = _message(engine)[:period].repeat(engine.num_slots // period)
+        ciphertext = engine.encrypt_message(
+            values, public_key, depth=plan.source_depth
+        )
+
+        refreshed = bootstrap.bootstrap(engine, ciphertext, plan, keys=keys)
+
+        assert refreshed.depth == plan.output_depth == 16
+        error = (engine.decrypt_message(refreshed, secret_key) - values).abs()
+        assert error.max() < 2e-4
+    assert len(keys.encapsulation_keys) == 2
+
+
+def test_default_plan_generates_missing_engine_keys() -> None:
+    engine = _small_engine()
+    engine.allow_automatic_key_generation = True
+    plan = bootstrap.plan(engine)
+    values = _message(engine)
+    ciphertext = engine.encrypt_message(values, depth=plan.source_depth)
+
+    refreshed = bootstrap.bootstrap(engine, ciphertext, plan)
+
+    assert refreshed.depth == plan.output_depth
+    error = (engine.decrypt_message(refreshed) - values).abs().max()
+    assert error < 2e-4
 
 
 class _SeedAndDoubleAngle:
@@ -139,5 +175,34 @@ def test_custom_eval_mod_replaces_builtin_component() -> None:
         == eval_mod.required_depths
     )
     assert refreshed.depth == plan.output_depth
+    error = (engine.decrypt_message(refreshed, secret_key) - values).abs().max()
+    assert error < 2e-4
+
+
+def test_batched_bootstrap_matches_items_and_prepared_accepts_any_batch() -> (
+    None
+):
+    engine = _small_engine()
+    secret_key = engine.create_secret_key()
+    public_key = engine.create_public_key(secret_key)
+    plan = bootstrap.plan(engine, intermediate_weight=16)
+    keys = bootstrap.create_evaluation_keys(engine, plan, secret_key)
+    values = torch.stack((_message(engine), _message(engine).conj()))
+    batch = engine.encrypt_message(values, public_key, depth=plan.source_depth)
+    items = [batch.select_batch(index) for index in range(2)]
+
+    refreshed = bootstrap.bootstrap(engine, batch, plan, keys=keys)
+    prepared = bootstrap.prepare(engine, plan, items[0], keys=keys)
+    try:
+        # One set of encoded materials refreshes each batch element as it
+        # refreshes that element alone.
+        repeated = prepared(batch)
+        for index, item in enumerate(items):
+            assert torch.equal(
+                repeated.select_batch(index).data, prepared(item).data
+            )
+    finally:
+        prepared.close()
+
     error = (engine.decrypt_message(refreshed, secret_key) - values).abs().max()
     assert error < 2e-4

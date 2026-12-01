@@ -8,6 +8,8 @@ from enum import Enum
 from functools import cached_property
 from typing import Any, cast
 
+import torch
+
 from fhelium._version import __version__
 from fhelium.config.security import (
     SecurityAssessment,
@@ -34,8 +36,7 @@ class Preset(Enum):
     refresh. Its Q primes outside the application chain have about 25, 28 and
     30 bits, and the P directory holds every remaining prime below $2^{30}$
     that fits the security budget; key layouts take their auxiliary primes
-    from P and from Q primes inactive at the source depth. These presets use
-    Galois generator 5, which full-slot bootstrapping requires. All presets select
+    from P and from Q primes inactive at the source depth. All presets select
     the 128-bit classical security
     category, Gaussian error standard deviation 3.19, and uniform-ternary
     secret sampling. :meth:`CkksConfig.parse` accepts keyword overrides when an
@@ -130,7 +131,6 @@ def _preset_parameters(preset: Preset) -> dict[str, object]:
         "scales": tuple(scales),
         "p_moduli": tuple(p_moduli),
         "logN": log_n,
-        **({"galois_generator": 5} if "-boot" in preset.value else {}),
     }
 
 
@@ -152,7 +152,7 @@ class KeyLayout:
 class CkksConfig:
     r"""Immutable CKKS mathematical and security parameters.
 
-    The configuration defines CKKS over $R=\mathbb{Z}[X]/(X^N+1)$, where $N=2^{\mathtt{logN}}$, together with an ordered Q prime list, the active basis and default scale of every public depth, and the hybrid key-switch modulus P.
+    The configuration defines CKKS over $R=\mathbb{Z}[X]/(X^N+1)$, where $N=2^{\mathtt{logN}}$, together with an ordered Q prime list, the active basis and default scale of every public depth, and the hybrid key-switch modulus P. The $N/2$ slots follow the powers of the Galois generator 5 modulo $2N$.
 
     ``q_bases[d]`` lists, in increasing order, the ids of the Q primes
     $B_d$ active at depth ``d``; ``max_depth == len(q_bases) - 1``. Tensor
@@ -189,7 +189,6 @@ class CkksConfig:
         sigma: float = 3.19,
         security_bits: int = 128,
         enforce_security_budget: bool = True,
-        galois_generator: int = 3,
     ) -> None:
         if type(logN) is not int or logN < 1:
             raise ValueError("logN must be a positive integer")
@@ -241,8 +240,6 @@ class CkksConfig:
             raise ValueError("security_bits must be a positive integer")
         if type(enforce_security_budget) is not bool:
             raise TypeError("enforce_security_budget must be a boolean")
-        if galois_generator not in {3, 5}:
-            raise ValueError("galois_generator must be 3 or 5")
 
         self.q_moduli = q
         self.q_bases = bases_tuple
@@ -252,7 +249,6 @@ class CkksConfig:
         self.sigma = sigma
         self.security_bits = security_bits
         self.enforce_security_budget = enforce_security_budget
-        self.galois_generator = galois_generator
         self._initialized = True
 
     @classmethod
@@ -383,7 +379,6 @@ class CkksConfig:
             "sigma",
             "security_bits",
             "enforce_security_budget",
-            "galois_generator",
         }
         unexpected = parameters.keys() - expected
         if unexpected:
@@ -403,7 +398,6 @@ class CkksConfig:
             enforce_security_budget=cast(
                 bool, parameters.get("enforce_security_budget", True)
             ),
-            galois_generator=cast(int, parameters.get("galois_generator", 3)),
         )
 
     def dumps(self) -> dict[str, object]:
@@ -419,8 +413,33 @@ class CkksConfig:
             "sigma": self.sigma,
             "security_bits": self.security_bits,
             "enforce_security_budget": self.enforce_security_budget,
-            "galois_generator": self.galois_generator,
         }
+
+    def parameter_digest(self, rns_dtype: torch.dtype | None = None) -> str:
+        r"""Return a digest of the parameters needed to interpret stored residues.
+
+        The digest is ``"sha256:"`` followed by the SHA-256 of a JSON record of the ring degree $N$, every configured prime $q_i$ in prime-ID order (Q followed by P), the primitive $2N$-th root of unity $\psi_i$ that the NTT evaluates at for each prime, and the residue dtype and Montgomery radix $R=2^r$ that an Engine with ``rns_dtype`` selects (the default selection for ``None``). Two configurations with the same digest give every prime ID, polynomial domain, residue representation and rotation step the same meaning; default scales, depth bases and the secret distribution do not enter the digest. :func:`fhelium.serialization.dumps` records it and :func:`fhelium.serialization.loads` compares it.
+        """
+
+        import hashlib
+        import json
+
+        from fhelium.backend.rns.format import RnsExecutionFormat
+        from fhelium.native.wrapper import ntt_ops
+
+        residue = RnsExecutionFormat.select(self.moduli, rns_dtype)
+        record = {
+            "ring_degree": self.N,
+            "moduli": list(self.moduli),
+            "ntt_roots": [
+                ntt_ops.negacyclic_root(modulus, self.logN)
+                for modulus in self.moduli
+            ],
+            "residue_dtype": str(residue.dtype).removeprefix("torch."),
+            "montgomery_radix_bits": residue.radix_bits,
+        }
+        text = json.dumps(record, sort_keys=True, separators=(",", ":"))
+        return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
 
     @cached_property
     def N(self) -> int:
@@ -448,7 +467,9 @@ class CkksConfig:
         r"""Return the default key layout for consumers with basis $B_d$.
 
         The auxiliary primes are the largest configured primes outside
-        $B_d$, which may include Q primes inactive at depth ``d``. With
+        $B_d\cup B_{d+1}$, which may include Q primes inactive at depths
+        ``d`` and ``d+1``; excluding $B_{d+1}$ keeps $P_d$ invertible modulo
+        the primes a fused rescale restores. With
         $q=|B_d|$ auxiliary prime count $p$ and digit count $k$, one key
         switch lifts and multiplies $k(q+p)$ rows and divides $q+p$ rows by
         $P_d$; the layout minimizes the row work $(k+1)(q+p)$, then the key
@@ -462,7 +483,10 @@ class CkksConfig:
         if depth in cache:
             return cache[depth]
         q_ids = self.q_bases[depth]
-        p_ids, sizes = ckks_ops.plan_key_layout(list(self.moduli), list(q_ids))
+        following = self.q_bases[depth + 1] if depth < self.max_depth else ()
+        p_ids, sizes = ckks_ops.plan_key_layout(
+            list(self.moduli), list(q_ids), list(following)
+        )
         digits, start = [], 0
         for size in sizes:
             digits.append(tuple(q_ids[start : start + size]))
@@ -648,8 +672,7 @@ class CkksConfig:
             f"p_moduli={self.p_moduli!r}, "
             f"logN={self.logN}, sigma={self.sigma!r}, "
             f"security_bits={self.security_bits}, "
-            f"enforce_security_budget={self.enforce_security_budget}, "
-            f"galois_generator={self.galois_generator})"
+            f"enforce_security_budget={self.enforce_security_budget})"
         )
 
     def __str__(self) -> str:
@@ -668,6 +691,5 @@ class CkksConfig:
             f"total_modulus_bits={self.total_modulus_bits}, "
             f"maximum_modulus_bits={maximum}, sigma={self.sigma}, "
             f"security_bits={self.security_bits}, "
-            f"enforce_security_budget={self.enforce_security_budget}, "
-            f"galois_generator={self.galois_generator})"
+            f"enforce_security_budget={self.enforce_security_budget})"
         )

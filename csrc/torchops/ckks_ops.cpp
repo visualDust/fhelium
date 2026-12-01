@@ -80,8 +80,8 @@ TORCH_LIBRARY_FRAGMENT(fhelium_ckks_ops, m) {
   m.def(
       "keyswitch_moddown_qp_to_q_out(Tensor q_residues, Tensor p_residues, "
       "Tensor moddown_p_drop_inverses_montgomery, Tensor rns_params, Tensor? "
-      "moddown_half, str rounding, Tensor(a!) out, Tensor(b!)? p_scratch=None) "
-      "-> ()");
+      "moddown_half, str rounding, Tensor(a!) out, Tensor(b!)? p_scratch=None, "
+      "Tensor? addend=None) -> ()");
   m.def(
       "keyswitch_accumulate_digit_products_(Tensor(a!) accumulator0_qp, "
       "Tensor(b!) accumulator1_qp, Tensor extended_digit_ntt_qp, Tensor "

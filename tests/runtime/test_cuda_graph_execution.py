@@ -249,3 +249,26 @@ def test_shared_pool_preserves_outputs_across_programs_and_streams():
         )
     with pytest.raises(ExecutionError, match="closed"):
         second.replay(x)
+
+
+@pytest.mark.gpu
+def test_integer_scalar_graph_with_noncontiguous_prime_rows(engine):
+    instance = Engine(Preset.slots32768_scale40_depth29_boot13)
+    message = _message(3)
+    value = instance.encrypt_message(message, depth=21, device="cuda:0")
+
+    def multiply(x):
+        return instance.multiply_integer_scalar(x, 3)
+
+    expected = multiply(value)
+    program = CudaGraphProgram.capture(
+        multiply, example_inputs=(value,), warmup=1
+    )
+    actual = program.replay(value, synchronize=True)
+    assert torch.equal(actual.data, expected.data)
+    torch.testing.assert_close(
+        instance.decrypt_message(actual, is_real=True)[: message.numel()].cpu(),
+        3 * message,
+        atol=1e-5,
+        rtol=0,
+    )

@@ -78,7 +78,7 @@ def _persistence_demo(
         )
     )
     decoded = engine.decrypt_message(result).cpu()[: message.numel()]
-    expected = (message * 1.25).to(decoded.dtype)
+    expected = (message * 1.25).to(device=decoded.device, dtype=decoded.dtype)
     torch.testing.assert_close(decoded, expected, atol=3e-5, rtol=0)
 
     print("\nValue movement and file roundtrip:")

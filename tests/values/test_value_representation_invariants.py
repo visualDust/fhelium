@@ -148,13 +148,13 @@ def test_imported_engine_values_cannot_use_private_structural_depths(
         engine.encrypt(imported_plaintext)
 
 
-def test_integer_coefficients_require_integral_tensor_storage() -> None:
-    with pytest.raises(TypeError, match="integral"):
+def test_integer_coefficients_require_float64_storage() -> None:
+    with pytest.raises(TypeError, match="float64"):
         Plaintext(
             message=None,
             depth=0,
             scale=2.0**40,
-            data=torch.arange(8, dtype=torch.float64),
+            data=torch.arange(8, dtype=torch.int64),
             representation="integer_coefficients",
             polynomial_domain="coefficient",
         )

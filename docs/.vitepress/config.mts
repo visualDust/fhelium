@@ -105,6 +105,35 @@ function installApiReferences(md: any) {
   })
 }
 
+function installTables(md: any) {
+  // Tables scroll inside a wrapper only when their narrowest layout exceeds
+  // the content width. Code longer than 12 characters in cells may break
+  // after `_`, `.`, `(`, `,`, `=` or `/`, so a column narrows at identifier
+  // separators instead of inside a word.
+  md.core.ruler.push('fhelium-table-code', (state: any) => {
+    let depth = 0
+    for (const token of state.tokens) {
+      if (token.type === 'table_open') depth += 1
+      else if (token.type === 'table_close') depth -= 1
+      else if (depth > 0 && token.type === 'inline') {
+        for (const child of token.children ?? []) {
+          if (child.type !== 'code_inline') continue
+          if (child.content.length <= 12) continue
+          const text = md.utils.escapeHtml(child.content)
+          child.type = 'html_inline'
+          child.content = `<code>${text.replace(/([_(,=/]|\.(?!\.))/gu, '$1<wbr>')}</code>`
+        }
+      }
+    }
+  })
+  const renderOpen = md.renderer.rules.table_open ?? ((tokens: any[], index: number, options: any, env: any, self: any) => self.renderToken(tokens, index, options))
+  const renderClose = md.renderer.rules.table_close ?? ((tokens: any[], index: number, options: any, env: any, self: any) => self.renderToken(tokens, index, options))
+  md.renderer.rules.table_open = (tokens: any[], index: number, options: any, env: any, self: any) =>
+    `<div class="table-wrap">${renderOpen(tokens, index, options, env, self)}`
+  md.renderer.rules.table_close = (tokens: any[], index: number, options: any, env: any, self: any) =>
+    `${renderClose(tokens, index, options, env, self)}</div>`
+}
+
 function installMermaid(md: any) {
   const renderFence = md.renderer.rules.fence.bind(md.renderer.rules)
 
@@ -196,13 +225,6 @@ const learningSidebar = [
       { text: '23 - Compiled ciphertext all-reduce', link: '/tutorial/rank-local-collective-ir' },
     ],
   },
-  {
-    text: 'Experimental',
-    collapsed: false,
-    items: [
-      { text: '24 - Experimental multiparty CKKS', link: '/tutorial/multiparty-ckks' },
-    ],
-  },
 ]
 
 const howToSidebar = [
@@ -277,6 +299,7 @@ const howToSidebar = [
   {
     text: 'Experimental',
     items: [
+      { text: 'Translate HEIR programs', link: '/how-to/translate-heir-programs' },
       { text: 'Use multiparty CKKS', link: '/how-to/use-multiparty-ckks' },
     ],
   },
@@ -310,6 +333,25 @@ const developerSidebar = [
     items: [
       { text: 'Dialects, capture, and passes', link: '/developer/ir-capture-and-passes' },
       { text: 'Materials and preparation functions', link: '/developer/materials-and-preparation' },
+    ],
+  },
+  {
+    text: 'Built-in passes',
+    collapsed: true,
+    items: [
+      { text: 'Pass index', link: '/developer/passes/' },
+      { text: 'fhelium-assign-ckks-depths', link: '/developer/passes/assign-ckks-depths' },
+      { text: 'fhelium-assign-ckks-scales', link: '/developer/passes/assign-ckks-scales' },
+      { text: 'fhelium-factor-rotations', link: '/developer/passes/factor-rotations' },
+      { text: 'fhelium-place-ckks-management', link: '/developer/passes/place-ckks-management' },
+      { text: 'fhelium-lower-logical-to-ckks', link: '/developer/passes/lower-logical-to-ckks' },
+      { text: 'fhelium-sink-mod-switch', link: '/developer/passes/sink-mod-switch' },
+      { text: 'fhelium-outline-preparation', link: '/developer/passes/outline-preparation' },
+      { text: 'fhelium-recover-structured-sums', link: '/developer/passes/recover-structured-sums' },
+      { text: 'fhelium-group-plaintext-operands', link: '/developer/passes/group-plaintext-operands' },
+      { text: 'fhelium-hoist-rotations', link: '/developer/passes/hoist-rotations' },
+      { text: 'fhelium-lower-ckks-to-rns', link: '/developer/passes/lower-ckks-to-rns' },
+      { text: 'fhelium-fuse-rns', link: '/developer/passes/fuse-rns' },
     ],
   },
   {
@@ -403,6 +445,7 @@ export default defineConfig({
     config(md) {
       installApiReferences(md)
       installMermaid(md)
+      installTables(md)
       md.use(mathjax3)
     },
   },

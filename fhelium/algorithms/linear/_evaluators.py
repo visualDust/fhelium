@@ -94,34 +94,41 @@ class DirectPlan:
         if not isinstance(transform, LinearTransform):
             raise TypeError('DirectPlan requires diagonal stages')
         del rotation_paths
-        if transform.slots != engine.num_slots:
-            raise ValueError('linear transform has the wrong slot count')
+        if engine.num_slots % transform.slots:
+            raise ValueError(
+                'linear transform slots must divide the slot count'
+            )
         ciphertext.assert_state(
             polynomial_domain='coefficient',
             residue_representation='standard',
             modulus_basis='Q',
             components=2,
         )
-        result: Ciphertext | None = None
+        rotated: list[Ciphertext] = []
+        plaintexts: list[Plaintext | CompressedPlaintext] = []
         for offset, diagonal in sorted(
             transform.normalized_diagonals().items()
         ):
-            rotated = ciphertext if offset == 0 else rotate(ciphertext, offset)
-            plaintext = encode_diagonal(
-                transform=transform,
-                offset=offset,
-                giant=0,
-                depth=ciphertext.depth,
-                diagonal=diagonal,
+            rotated.append(
+                engine.coefficient_domain_to_ntt_domain(
+                    ciphertext if offset == 0 else rotate(ciphertext, offset)
+                )
             )
-            term = engine.multiply_plaintext(
-                engine.coefficient_domain_to_ntt_domain(rotated), plaintext
+            plaintexts.append(
+                encode_diagonal(
+                    transform=transform,
+                    offset=offset,
+                    giant=0,
+                    depth=ciphertext.depth,
+                    diagonal=diagonal,
+                )
             )
-            result = term if result is None else engine.add(result, term)
-        if result is None:
+        if not rotated:
             raise ValueError('linear transform has no terms')
         return engine.rescale_to_next_depth(
-            engine.ntt_domain_to_coefficient_domain(result)
+            engine.ntt_domain_to_coefficient_domain(
+                engine.sum_plaintext_products(rotated, plaintexts)
+            )
         )
 
 
@@ -147,15 +154,19 @@ class BsgsPlan:
     default batch size is sixteen, and one selects immediate single-group completion.
 
     ``product_implementation`` and ``product_chunk_size`` select the weighted
-    product consumer. ``None`` retains native selection. Group-major traversal
+    product consumer. ``None`` selects the native kernel; ``product_chunk_size``
+    sets the terms per launch of the Triton implementation. Group-major traversal
     exposes multi-term rows; baby-major traversal honors the same request with
-    one-term calls and preserves its live set. ``"auto"`` resolves by operand
-    representation, device and registered Backend capabilities.
+    one-term calls and preserves its live set.
 
     ``giant_step_reduction="aggregate"`` streams giant key products into one
     QP accumulator, then divides once by $P M_d$. ``"independent"`` rescales
     and key-switches each giant separately before summing its Q result. These
-    schedules differ in rounding and temporary storage. At depth $d$, diagonal
+    schedules differ in rounding and temporary storage. Under Compile, the
+    default lowering stage recovers the independent giant rotations and
+    their sum as one ``rotation_sum``, which divides the summed key products
+    by $P$ once; a lowering stage without ``fhelium-recover-structured-sums``
+    keeps one quotient per giant. At depth $d$, diagonal
     scale $\Delta_p$ and Q-group product $M_d$, the coefficient/
     standard Q output has two components, depth $d+1$ and actual scale
     $\Delta_{out}=\Delta_{in}\Delta_p/M_d$. Input batch axes and ring extent
@@ -274,15 +285,17 @@ class BsgsPlan:
         steps: list[int],
         rotation_paths: Mapping[int, tuple[RotationKey, ...]],
         rotate: Callable[[Ciphertext, int], Ciphertext],
+        ring_dimension: int,
     ) -> Iterator[tuple[int, Ciphertext]]:
-        """Yield one NTT baby result while reusing available direct-key hoisting."""
+        """Yield one NTT baby result while reusing available direct-key hoisting.
+
+        Steps are reduced with ``ring_dimension``, twice the transform period.
+        """
         engine = arithmetic.engine
         nonzero = [step for step in steps if step]
         paths = [
             rotation_paths[
-                RotationKey.normalize_step(
-                    step, ring_dimension=engine.ring_dimension
-                )
+                RotationKey.normalize_step(step, ring_dimension=ring_dimension)
             ]
             for step in nonzero
         ]
@@ -304,7 +317,7 @@ class BsgsPlan:
                     [
                         rotation_paths[
                             RotationKey.normalize_step(
-                                step, ring_dimension=engine.ring_dimension
+                                step, ring_dimension=ring_dimension
                             )
                         ][0]
                         if step
@@ -349,8 +362,10 @@ class BsgsPlan:
         engine = arithmetic.engine
         if not isinstance(transform, LinearTransform):
             raise TypeError('BsgsPlan requires diagonal stages')
-        if transform.slots != engine.num_slots:
-            raise ValueError('linear transform has the wrong slot count')
+        if engine.num_slots % transform.slots:
+            raise ValueError(
+                'linear transform slots must divide the slot count'
+            )
         ciphertext.assert_state(
             polynomial_domain='coefficient',
             residue_representation="standard",
@@ -375,7 +390,9 @@ class BsgsPlan:
         )
         if self.giant_step_reduction == "aggregate":
             return engine.sum_rotations(
-                self._rotation_terms(arithmetic, products, rotation_paths),
+                self._rotation_terms(
+                    arithmetic, products, rotation_paths, 2 * transform.slots
+                ),
                 rescale=True,
                 basis_conversion=self.basis_conversion
                 or arithmetic.basis_conversion,
@@ -397,12 +414,13 @@ class BsgsPlan:
         arithmetic: Arithmetic,
         products: Iterator[tuple[int, Ciphertext]],
         rotation_paths: Mapping[int, tuple[RotationKey, ...]],
+        ring_dimension: int,
     ) -> Iterator[tuple[Ciphertext, RotationKey | None]]:
         """Resolve giant paths and leave the final key switch for the sum."""
         engine = arithmetic.engine
         for giant, inner in products:
             step = RotationKey.normalize_step(
-                giant, ring_dimension=engine.ring_dimension
+                giant, ring_dimension=ring_dimension
             )
             if not step:
                 yield inner, None
@@ -468,7 +486,12 @@ class BsgsPlan:
         if self._schedule(groups) == "group_major":
             babies = dict(
                 self._babies(
-                    arithmetic, ciphertext, used_babies, rotation_paths, rotate
+                    arithmetic,
+                    ciphertext,
+                    used_babies,
+                    rotation_paths,
+                    rotate,
+                    2 * transform.slots,
                 )
             )
             last_group = {
@@ -531,7 +554,12 @@ class BsgsPlan:
                     )
             partials: dict[int, Ciphertext] = {}
             for baby, rotated in self._babies(
-                arithmetic, ciphertext, used_babies, rotation_paths, rotate
+                arithmetic,
+                ciphertext,
+                used_babies,
+                rotation_paths,
+                rotate,
+                2 * transform.slots,
             ):
                 for giant, offset, diagonal in by_baby[baby]:
                     plaintext = encode(giant, offset, diagonal)

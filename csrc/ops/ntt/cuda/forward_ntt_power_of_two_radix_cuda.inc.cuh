@@ -62,7 +62,7 @@ void launch_forward_ntt_to_montgomery_power_of_two_radix_compact_inplace_cuda(
 
   const int rows = static_cast<int>(a.size(1));
   const int N = static_cast<int>(a.size(2));
-  const dim3 grid(rows, N / kCudaBlockSize, a.size(0));
+  const dim3 grid(a.size(0), N / kCudaBlockSize, rows);
   auto a_acc = FHELIUM_CUDA_ACCESSOR32(a, scalar_t, 3);
   ntt_to_montgomery_inplace_kernel<scalar_t>
       <<<grid, kCudaBlockSize, 0, stream>>>(a_acc, params_acc);
@@ -92,7 +92,7 @@ void launch_forward_ntt_to_montgomery_power_of_two_radix_compact_out_cuda(
 
   const int rows = static_cast<int>(a.size(1));
   const int N = static_cast<int>(a.size(2));
-  const dim3 grid(rows, N / kCudaBlockSize, a.size(0));
+  const dim3 grid(a.size(0), N / kCudaBlockSize, rows);
   const auto a_acc = FHELIUM_CUDA_ACCESSOR32(a, scalar_t, 3);
   auto out_acc = FHELIUM_CUDA_ACCESSOR32(out, scalar_t, 3);
   ntt_to_montgomery_out_kernel<scalar_t>

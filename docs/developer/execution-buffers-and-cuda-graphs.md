@@ -73,7 +73,7 @@ sequenceDiagram
     App->>Eval: call with buffer.value
 ```
 
-Buffer construction rejects ambiguous multi-device examples without an indexed target, unsupported leaves, and aliased representative storage. `pin_memory` requires a CPU target and creates pinned host staging suitable for non-blocking host-to-device copies.
+Buffer construction rejects ambiguous multi-device examples without an indexed target, unsupported leaves, and aliased representative storage. `pin_memory` requires a CPU target and creates pinned host staging suitable for non-blocking host-to-device copies. On CUDA builds, `ReusableValueBuffer.like(..., pin_memory=True)` and `pin_value_tree` allocate by tensor storage extent; their last storage release calls `cudaFreeHost` and synchronizes device work. These allocations serve buffers retained for repeated transfers. `TensorResident.pin_memory` and Residency placement at `PINNED_HOST` use PyTorch's caching host allocator for values pinned and released frequently.
 
 A `ReusableValueBuffer` owns fixed storage identified by a value signature. Deployment code associates buffers with models and requests and chooses tile order, prefetch, and eviction policy. Double buffering uses two independent buffers.
 

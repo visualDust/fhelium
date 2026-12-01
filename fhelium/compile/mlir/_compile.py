@@ -11,11 +11,13 @@ import functools
 import json
 import re
 import time
+import weakref
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from fhelium._mlir import ir
 from fhelium.backend.assembly import create_builtin_operation_registry
@@ -28,7 +30,7 @@ from fhelium.eager import Engine
 from fhelium.values import (
     Ciphertext,
     ConjugationKey,
-    KeySwitchKey,
+    EvaluationKeyRequirements,
     RelinearizationKey,
     RotationKey,
 )
@@ -36,6 +38,7 @@ from fhelium.values import (
 from . import _cache
 from ._capture import CapturedFunction, capture
 from ._ir import ValueState, create_context, key_type
+from ._nested import Derived
 from ._link import (
     LinkedFunction,
     _payload,
@@ -43,9 +46,17 @@ from ._link import (
     constant_tensors,
     first_call,
     link,
+    plaintext_table,
     register_backend,
 )
-from ._pipeline import Pipeline, Placement, default_pipeline
+from ._pipeline import (
+    KEY_SYMBOL,
+    Pipeline,
+    check_key_coverage,
+    default_pipeline,
+    key_uses,
+    required_keys,
+)
 from ._prepare import MaterialGuard, Preparation, _layout, _resolve
 
 
@@ -55,7 +66,7 @@ def default_lowering(
 ) -> Pipeline:
     """The lowering stage that :func:`compile_function` and :func:`fhelium.compile.compile` run on the entry and its callees after preparation outlining, for the call ``call`` (a :class:`~fhelium.compile.CallSignature` or the call arguments) and the operation implementations ``registry``.
 
-    ``fhelium-hoist-rotations`` groups rotations of one ciphertext into hoisted ``rotate_many`` operations; its ``residue-bytes`` is the residue size of the Ciphertext arguments and, when they lie on one CUDA device, its ``memory-limit`` is 90% of that device's total memory, so the limit depends on the device rather than on its allocations at compile time. ``fhelium-lower-ckks-to-rns`` lowers CKKS operations, including key switches, to RNS/NTT operations, ``cse`` merges equal RNS operations and tables, and ``fhelium-fuse-rns`` groups those into generated-kernel regions. The stage contains ``fhelium-fuse-rns`` only when ``registry`` holds a ``fhelium_rns.fused`` implementation whose ``device_types`` include the type of a Ciphertext argument's device; ``None`` selects the built-in implementations, which fuse with Triton on CUDA devices.
+    ``fhelium-recover-structured-sums`` turns addition trees of plaintext products and of rotations written term by term into ``sum_plaintext_products`` and ``rotation_sum`` operations; lowering omits it when the capture recorded no such terms. ``fhelium-hoist-rotations`` groups rotations of one ciphertext into hoisted ``rotate_many`` operations; its ``residue-bytes`` is the residue size of the Ciphertext arguments and, when they lie on one CUDA device, its ``memory-limit`` is 90% of that device's total memory, so the limit depends on the device rather than on its allocations at compile time. ``fhelium-lower-ckks-to-rns`` lowers CKKS operations, including key switches, to RNS/NTT operations, ``cse`` merges equal RNS operations and tables, and ``fhelium-fuse-rns`` groups those into generated-kernel regions. The stage contains ``fhelium-fuse-rns`` only when ``registry`` holds a ``fhelium_rns.fused`` implementation whose ``device_types`` include the type of a Ciphertext argument's device; ``None`` selects the built-in implementations, which fuse with Triton on CUDA devices.
     """
     if isinstance(call, CallSignature):
         found = [
@@ -91,6 +102,8 @@ def default_lowering(
     fuse = any(device.type in fused_devices for device in devices)
     return Pipeline(
         (
+            _RECOVER,
+            _GROUP,
             f"func.func(fhelium-hoist-rotations{{{options}}})",
             "func.func(fhelium-lower-ckks-to-rns{key-switches=true})",
             "func.func(cse)",
@@ -104,8 +117,27 @@ def _builtin_registry() -> OperationImplementationRegistry:
     return create_builtin_operation_registry()
 
 
+_RECOVER = "func.func(fhelium-recover-structured-sums)"
+_GROUP = "func.func(fhelium-group-plaintext-operands)"
+
+
 def _lower(captured: CapturedFunction, lowering: Pipeline) -> None:
-    """Run ``lowering`` on the module without its preparation function, which the Eager interpreter runs at the CKKS level."""
+    """Run ``lowering`` on the module without its preparation function, which the Eager interpreter runs at the CKKS level.
+
+    A capture without term-wise sums skips ``fhelium-recover-structured-sums``, and one that also has no weighted sum of several plaintexts skips ``fhelium-group-plaintext-operands``.
+    """
+    omitted = set()
+    if not captured.termwise:
+        omitted.add(_RECOVER)
+        if not captured.plaintext_sums:
+            omitted.add(_GROUP)
+    if not omitted.isdisjoint(lowering.passes):
+        lowering = replace(
+            lowering,
+            passes=tuple(
+                entry for entry in lowering.passes if entry not in omitted
+            ),
+        )
     preparation = captured.preparation
     if preparation is not None:
         preparation.operation.detach_from_parent()
@@ -144,11 +176,10 @@ def compile_function(
     lowering: Pipeline | None = None,
     registry: Any = None,
     names: Mapping[int, str] | None = None,
-    placement: Placement = "managed",
 ) -> tuple[CompiledFunction, Any]:
     """Compile ``function`` for ``arguments`` and return it with the outputs of its first execution.
 
-    ``pipeline`` replaces the CKKS pipeline that precedes preparation outlining (:func:`default_pipeline` with ``placement``) and ``lowering`` the pipeline that follows it on the entry and its callees (:func:`default_lowering` of ``arguments``). With ``schedule``, the linked program is also instantiated as one ``exec`` function and translated to a Runner schedule. ``registry`` selects the operation implementations (the Engine Backend's by default) and ``names`` gives material symbols by object id.
+    ``pipeline`` replaces the CKKS pipeline that precedes preparation outlining (:func:`default_pipeline`) and ``lowering`` the pipeline that follows it on the entry and its callees (:func:`default_lowering` of ``arguments``). With ``schedule``, the linked program is also instantiated as one ``exec`` function and translated to a Runner schedule. ``registry`` selects the operation implementations (the Engine Backend's by default) and ``names`` gives material symbols by object id.
     """
 
     start = time.perf_counter()
@@ -163,30 +194,23 @@ def compile_function(
         schedule=schedule,
         lowering=lowering,
         registry=registry,
-        placement=placement,
     )
 
 
 def _run_pipeline(
     captured: CapturedFunction,
     pipeline: Pipeline | None,
-    placement: Placement = "managed",
     engine: Engine | None = None,
     device: torch.device | None = None,
 ) -> None:
     Pipeline(
         (
-            *(pipeline or default_pipeline(placement=placement)).passes,
+            *(pipeline or default_pipeline()).passes,
             "fhelium-outline-preparation",
         )
     ).run(captured)
     if engine is not None and device is not None:
         _bind_keys(captured, engine, device)
-
-
-_KEY_SYMBOL = re.compile(
-    r"(relinearization_key|conjugation_key|rotation_key_(-?\d+))"
-)
 
 
 _ROLES = {
@@ -199,60 +223,53 @@ _ROLES = {
 def _bind_keys(
     captured: CapturedFunction, engine: Engine, device: torch.device
 ) -> None:
-    """Bind the key materials that placement introduced for Ciphertext operators to ``engine.keys``.
+    """Bind the key materials that placement introduced for Ciphertext operators to keys selected from ``engine.keys``.
 
     Placement names them ``relinearization_key``, ``conjugation_key`` and
     ``rotation_key_<step>`` and types them by role alone; each receives the
-    key an Eager operation at depth 0 on ``device`` selects, generated into
-    ``engine.keys`` when the Engine generates keys, so the source cache
-    locates it among the Engine's selected keys. The material then takes the
-    row and digit layout of that key, which key-switch lowering requires.
+    key that an Eager operation on ``device`` at the smallest depth among the
+    material's uses (:func:`key_uses`) selects, generated into ``engine.keys``
+    when the Engine generates keys, so the source cache locates it among the
+    Engine's selected keys. The material then takes the row and digit layout
+    of that key, which key-switch lowering requires.
     """
 
-    rows = engine.config.q_bases[0]
     materials = captured.materials
-    placed: set[str] = set()
+    placed: dict[str, list[Any]] = {}
 
-    def visit(op: Any) -> None:
-        for region in op.regions:
-            for block in region.blocks:
-                for inner in block.operations:
-                    if inner.operation.name == "fhelium_ckks.material":
-                        symbol = ir.StringAttr(inner.attributes["symbol"]).value
-                        found = _KEY_SYMBOL.fullmatch(symbol)
-                        if found is not None and (
-                            symbol not in materials or symbol in placed
-                        ):
-                            role, step = (
-                                (RotationKey, int(found.group(2)))
-                                if found.group(2) is not None
-                                else (
-                                    RelinearizationKey
-                                    if found.group(1)[0] == "r"
-                                    else ConjugationKey,
-                                    None,
-                                )
-                            )
-                            key = (
-                                cast(KeySwitchKey, materials[symbol])
-                                if symbol in placed
-                                else engine._evaluation_key(
-                                    role, step, rows, device
-                                )
-                            )
-                            materials[symbol] = key
-                            placed.add(symbol)
-                            inner.results[0].set_type(
-                                key_type(
-                                    captured.context,
-                                    _ROLES[role],
-                                    key.prime_ids,
-                                    key.digit_prime_ids,
-                                )
-                            )
-                    visit(inner.operation)
+    def visit(op: Any) -> ir.WalkResult:
+        if op.name == "fhelium_ckks.material":
+            symbol = ir.StringAttr(op.attributes["symbol"]).value
+            if symbol not in materials and KEY_SYMBOL.fullmatch(symbol):
+                placed.setdefault(symbol, []).append(op)
+        return ir.WalkResult.ADVANCE
 
-    visit(captured.module.operation)
+    captured.module.operation.walk(visit)
+    if not placed:
+        return
+    uses = key_uses(captured)
+    for symbol, ops in placed.items():
+        found = cast(re.Match, KEY_SYMBOL.fullmatch(symbol))
+        role, step = (
+            (RotationKey, int(found.group(2)))
+            if found.group(2) is not None
+            else (
+                RelinearizationKey
+                if found.group(1)[0] == "r"
+                else ConjugationKey,
+                None,
+            )
+        )
+        depth = min(uses.get(symbol, (0,)))
+        key = engine._evaluation_key(
+            role, step, engine.config.q_bases[depth], device
+        )
+        materials[symbol] = key
+        type_ = key_type(
+            captured.context, _ROLES[role], key.prime_ids, key.digit_prime_ids
+        )
+        for op in ops:
+            op.results[0].set_type(type_)
 
 
 def _prepared_materials(
@@ -284,15 +301,14 @@ def _compile_captured(
     pipelined: list[bytes] | None = None,
     execute: bool = True,
     graph: bool | str = False,
-    placement: Placement = "managed",
     placed: bool = False,
+    lowered: bool = False,
 ) -> tuple[CompiledFunction, Any]:
     start = time.perf_counter()
     if not placed:
         _run_pipeline(
             captured,
             pipeline,
-            placement,
             engine,
             next(
                 (a.data.device for a in arguments if isinstance(a, Ciphertext)),
@@ -300,7 +316,7 @@ def _compile_captured(
             ),
         )
         timings["pipeline"] = time.perf_counter() - start
-    if pipelined is not None:
+    if pipelined is not None and not pipelined:
         pipelined.append(_cache.bytecode(captured.module))
 
     start = time.perf_counter()
@@ -308,15 +324,17 @@ def _compile_captured(
     timings["prepare"] = time.perf_counter() - start
 
     start = time.perf_counter()
-    if lowering is None:
-        device = next(
-            a.data.device for a in arguments if isinstance(a, Ciphertext)
-        )
-        lowering = default_lowering(
-            arguments,
-            registry or engine._dispatcher_for(device).backend.registry,
-        )
-    _lower(captured, lowering)
+    if not lowered:
+        if lowering is None:
+            device = next(
+                a.data.device for a in arguments if isinstance(a, Ciphertext)
+            )
+            lowering = default_lowering(
+                arguments,
+                registry or engine._dispatcher_for(device).backend.registry,
+            )
+        _lower(captured, lowering)
+    check_key_coverage(captured, key_uses(captured))
     timings["lower"] = time.perf_counter() - start
 
     start = time.perf_counter()
@@ -417,29 +435,60 @@ def _copy_into(old: object, new: object, shared: set[int]) -> bool:
     return True
 
 
+def _expired(
+    owner: weakref.ref, symbols: dict[int, str], reference: weakref.ref
+) -> None:
+    symbol = symbols.pop(id(reference), None)
+    specialization = owner()
+    if symbol is not None and specialization is not None:
+        specialization._release(symbol)
+
+
 class Specialization:
     """One compiled call signature.
 
     ``function`` is the schedule function that runs; it reads the payloads of the Ciphertext arguments at ``positions`` followed by ``constants``, which ``recipes`` derive from the Backend resources and ``materials``. ``path`` records how it was obtained: ``"compiled"``, ``"trace"`` (disk entry found by trace key) or ``"source"`` (disk entry found by source key, without capture). ``guard`` checks that a call reaches the bound materials and ``compiled`` holds the captured and linked function when the call compiled it. ``timings`` holds the host seconds of its stages; ``calls``, ``rebinds`` and ``refreshes`` count executions, material rebindings and preparation reruns.
+
+    Materials that the guard locates in the call arguments are held through weak references, so the specialization does not extend their lifetime. When such a material is released, the specialization drops its payloads from ``constants`` and, when the preparation function reads it, the prepared materials, which the specialization owns; the next call rebinds the material it passes and reruns preparation before the schedule executes. Materials read from the function's closure, defaults, globals or bound objects, keys selected from the Engine, materials that are not located and prepared materials stay held until they are rebound or the specialization is released.
     """
 
     def __init__(
         self,
         function: Any,
-        constants: tuple[object, ...],
+        constants: Sequence[object],
         recipes: tuple[tuple[str, object, int], ...],
-        materials: dict[str, Any],
+        materials: Mapping[str, Any],
         preparation: Preparation | None,
         guard: MaterialGuard,
         results: _Results,
         path: str,
         positions: tuple[int, ...],
         timings: dict[str, float],
+        derived: Sequence[Derived] = (),
+        compiled: CompiledFunction | None = None,
+        kernel_provenance: dict[str, Any] | None = None,
     ) -> None:
         self.function = function
-        self.constants = constants
+        # Mutable so that releasing or rebinding a material replaces only its
+        # own entries.
+        self.constants = list(constants)
         self.recipes = recipes
-        self.materials = materials
+        # The constant indices of each material symbol and plaintext table.
+        self._indices: dict[str, list[int]] = {}
+        # The plaintext tables by symbol (:func:`._link.plaintext_group`),
+        # which keep their addresses when their members are rebound.
+        self._groups: dict[str, Mapping[str, Any]] = {}
+        self._tables: dict[str, torch.Tensor] = {}
+        for index, (kind, item, _) in enumerate(recipes):
+            if kind == "material":
+                self._indices.setdefault(cast(str, item), []).append(index)
+            elif kind == "plaintexts":
+                group = cast(Mapping[str, Any], item)
+                self._indices.setdefault(group["symbol"], []).append(index)
+                self._groups[group["symbol"]] = group
+                self._tables[group["symbol"]] = cast(
+                    torch.Tensor, self.constants[index]
+                )
         self.preparation = preparation
         self.guard = guard
         self.results = results
@@ -449,23 +498,134 @@ class Specialization:
         self.calls = 0
         self.rebinds = 0
         self.refreshes = 0
-        # The captured and linked function when the call compiled it.
-        self.compiled: CompiledFunction | None = None
-        self._inputs = (
-            ()
-            if preparation is None
-            else tuple(sorted(preparation.inputs & materials.keys()))
+        arguments = frozenset(
+            symbol
+            for symbol, (root, _) in guard.locations.items()
+            if root == "arguments"
         )
+        self._arguments = arguments
+        # The symbols of the argument material references by reference
+        # identity, read by their one shared release callback.
+        self._symbols: dict[int, str] = {}
+        self._expired = functools.partial(
+            _expired, weakref.ref(self), self._symbols
+        )
+        self._held = {
+            symbol: value
+            for symbol, value in materials.items()
+            if symbol not in arguments
+        }
+        self._weak = {
+            symbol: self._reference(symbol, materials[symbol])
+            for symbol in arguments
+        }
+        # The captured and linked function when the call compiled it. Its
+        # bindings follow the specialization's, so it holds argument
+        # materials no longer than the specialization does.
+        self.compiled = compiled
+        self._kernel_provenance = kernel_provenance
+        if compiled is not None:
+            # The linked function's constants are the schedule's constant
+            # arguments in slot order.
+            self._slots = sorted(compiled.linked.initial)
+            compiled.linked.constants = self.constants
+            compiled.materials = self._held
+            for symbol in arguments:
+                compiled.captured.materials.pop(symbol, None)
+        # Prepared materials of called specializations that call sites derive from their arguments; the specialization owns them like its own prepared materials.
+        self.derived = tuple(derived)
+        # Whether every instruction of the schedule may run in a captured Graph segment, for a specialization loaded from the cache.
+        self.capture_safe = False
+        read = set() if preparation is None else set(preparation.inputs)
+        for item in self.derived:
+            read.update(item.sources.values())
+        self._inputs = tuple(sorted(read & materials.keys()))
         self._versions = self._input_versions()
         self._declared = _declared(constants)
 
+    @property
+    def kernel_provenance(self) -> dict[str, Any]:
+        """Source operations and direct device launches of this specialization.
+
+        ``entries`` lists program entries in execution order, each with its
+        operation and ordered members (operation name and MLIR location).
+        ``kernels`` maps a device kernel symbol to all its ``entry`` and
+        ``launch`` indices. Entry indices are local to this specialization;
+        launch indices count the entry's direct kernel launches. Native
+        operators retain their source entries; a profiler observes their
+        internal kernels. The table also survives disk-cache loads.
+        """
+        if self._kernel_provenance is None:
+            self._kernel_provenance = cast(
+                CompiledFunction, self.compiled
+            ).linked.kernel_provenance
+        return self._kernel_provenance
+
+    @property
+    def materials(self) -> dict[str, Any]:
+        """The bound materials by symbol, including the prepared materials."""
+        return {
+            **self._held,
+            **{symbol: ref() for symbol, ref in self._weak.items()},
+        }
+
+    def _reference(self, symbol: str, value: object) -> weakref.ref:
+        reference = weakref.ref(value, self._expired)
+        self._symbols[id(reference)] = symbol
+        return reference
+
     def _input_versions(self) -> tuple[int | None, ...]:
-        materials = self.materials
+        held, weak = self._held, self._weak
         return tuple(
             _version(tensor)
             for symbol in self._inputs
-            for tensor in _payload(materials[symbol])
+            for tensor in _payload(
+                held[symbol] if symbol in held else weak[symbol]()
+            )
         )
+
+    def _release(self, symbol: str) -> None:
+        """Drop the payloads of the released argument material ``symbol`` and the prepared materials derived from it."""
+        del self._weak[symbol]
+        released = {symbol}
+        preparation = self.preparation
+        if preparation is not None and symbol in preparation.inputs:
+            released.update(preparation.symbols)
+        for item in self.derived:
+            if symbol in item.sources.values():
+                released.update(item.outputs.values())
+        # Tables that list released materials hold their freed addresses.
+        released.update(
+            name
+            for name, group in self._groups.items()
+            if not released.isdisjoint(group["members"])
+        )
+        for item in released:
+            self._held.pop(item, None)
+        if self.compiled is not None:
+            for item in released:
+                self.compiled.captured.materials.pop(item, None)
+        self._assign({item: None for item in released})
+        if self._declared:
+            self._declared = _declared(self.constants)
+
+    def _assign(
+        self, payloads: Mapping[str, tuple[object, ...] | None]
+    ) -> None:
+        """Set the constants of each material in ``payloads`` to its payload Tensors, or to None.
+
+        The cost is proportional to the constants of these materials, so a layer that releases or rebinds its materials one by one does not rewrite the constants of the others.
+        """
+        constants, recipes = self.constants, self.recipes
+        initial = (
+            None if self.compiled is None else self.compiled.linked.initial
+        )
+        for symbol, payload in payloads.items():
+            for index in self._indices.get(symbol, ()):
+                value = None if payload is None else payload[recipes[index][2]]
+                constants[index] = value
+                if initial is not None:
+                    initial[self._slots[index]] = value
 
     def update(
         self,
@@ -476,13 +636,23 @@ class Specialization:
     ) -> None:
         """Bind the replaced materials ``changed`` and rerun preparation when it reads a replaced or modified material, or with ``force``.
 
-        Prepared results of the previous layouts are written into the storage of the bound prepared materials, so the schedule reads them at unchanged addresses; prepared materials that share storage with input materials are rebound instead.
+        Prepared results of the previous layouts are written into the storage of the bound prepared materials, so the schedule reads them at unchanged addresses; prepared materials that share storage with input materials, and prepared materials released with their inputs, are rebound instead.
         """
-        materials = self.materials
-        materials.update(changed)
+        held, weak, symbols = self._held, self._weak, self._symbols
+        previous: list[object] = []
         touched = set(changed)
         if changed:
             self.rebinds += 1
+            for symbol, value in changed.items():
+                if symbol in self._arguments:
+                    old = weak.get(symbol)
+                    if old is not None:
+                        symbols.pop(id(old), None)
+                        previous.append(old())
+                    weak[symbol] = self._reference(symbol, value)
+                else:
+                    previous.append(held.get(symbol))
+                    held[symbol] = value
             if self.compiled is not None:
                 # The captured bindings report the bound materials, so replaced ones are released.
                 captured = self.compiled.captured.materials
@@ -492,15 +662,44 @@ class Specialization:
                     if symbol in captured
                 )
         preparation = self.preparation
-        if preparation is not None:
-            versions = self._input_versions()
+        versions = self._input_versions()
+        if self.derived and (versions != self._versions or force):
+            rerun = self.derived
+        else:
+            rerun = tuple(
+                item
+                for item in self.derived
+                if not touched.isdisjoint(item.sources.values())
+            )
+        if rerun:
+            materials = self.materials
+        for item in rerun:
+            fresh = item.run(engine, materials)
+            shared = _storages(previous) | {
+                tensor.untyped_storage().data_ptr()
+                for symbol in item.sources.values()
+                for tensor in _payload(materials[symbol])
+                if isinstance(tensor, torch.Tensor)
+            }
+            for symbol, value in fresh.items():
+                old = held.get(symbol)
+                if old is None or not _copy_into(old, value, shared):
+                    held[symbol] = value
+                    materials[symbol] = value
+                    touched.add(symbol)
+        if rerun:
+            self.refreshes += 1
+        if preparation is None:
+            self._versions = versions
+        else:
             if (
                 force
                 or versions != self._versions
                 or not preparation.inputs.isdisjoint(changed)
             ):
+                materials = self.materials
                 fresh = preparation.run(engine, materials)
-                shared = {
+                shared = _storages(previous) | {
                     tensor.untyped_storage().data_ptr()
                     for symbol, value in materials.items()
                     if symbol not in fresh
@@ -508,22 +707,37 @@ class Specialization:
                     if isinstance(tensor, torch.Tensor)
                 }
                 for symbol, value in fresh.items():
-                    old = materials.get(symbol)
+                    old = held.get(symbol)
                     if old is None or not _copy_into(old, value, shared):
-                        materials[symbol] = value
+                        held[symbol] = value
                         touched.add(symbol)
                 self.refreshes += 1
             self._versions = versions
+        if self._groups:
+            # Tables of rebound members, or released with one, are rewritten
+            # at their addresses, which captured Graphs keep reading.
+            constants, indices = self.constants, self._indices
+            materials = self.materials
+            for name, group in self._groups.items():
+                if touched.isdisjoint(group["members"]) and (
+                    constants[indices[name][0]] is not None
+                ):
+                    continue
+                plaintext_table(group, materials, out=self._tables[name])
+                touched.add(name)
         if touched:
-            constants = list(self.constants)
-            found: dict[str, tuple[object, ...]] = {}
-            for index, (kind, item, position) in enumerate(self.recipes):
-                if kind == "material" and item in touched:
-                    symbol = cast(str, item)
-                    if symbol not in found:
-                        found[symbol] = _payload(materials[symbol])
-                    constants[index] = found[symbol][position]
-            self.constants = tuple(constants)
+            tables = self._tables
+            self._assign(
+                {
+                    symbol: (tables[symbol],)
+                    if symbol in tables
+                    else _payload(
+                        held[symbol] if symbol in held else self._weak[symbol]()
+                    )
+                    for symbol in touched
+                    if symbol in self._indices
+                }
+            )
             self._declared = _declared(self.constants)
 
     def run(self, arguments: Sequence[object]) -> Any:
@@ -552,6 +766,17 @@ def ready_categories(timings: Mapping[str, float]) -> dict[str, float]:
         "guard": timings.get("guard", 0.0),
     }
     return {"ready": ready, "compile": ready - sum(parts.values()), **parts}
+
+
+def _storages(values: Sequence[object]) -> set[int]:
+    """The storage addresses of the payloads of ``values``, which prepared views such as batch items may share."""
+    return {
+        tensor.untyped_storage().data_ptr()
+        for value in values
+        if value is not None
+        for tensor in _payload(value)
+        if isinstance(tensor, torch.Tensor)
+    }
 
 
 def _declared(constants: Sequence[object]) -> bool:
@@ -603,7 +828,6 @@ class Options:
     cache: _cache.DiskCache | None
     lowering: Pipeline | None = None
     extra: dict[str, object] = field(default_factory=dict)
-    placement: Placement = "managed"
 
     @property
     def key(self) -> dict[str, object]:
@@ -621,7 +845,6 @@ class Options:
                 for entry in self.lowering.passes
             ],
             **self.extra,
-            "placement": self.placement,
             "graph": self.graph,
             "names": sorted(self.names.values()),
         }
@@ -633,6 +856,63 @@ def _graphed(function: Any, graph: bool | str, device: torch.device) -> Any:
     return function.graphed(None, adaptive=graph == "auto")
 
 
+@dataclass
+class Lowered:
+    """A call's program after the pass pipeline and lowering, before linking.
+
+    ``program`` is the bytecode of the module after placement, which :func:`specialize` compares with that of a later call; ``requirements`` are the evaluation keys of its key switches (:func:`required_keys`) and ``timings`` the host seconds of its stages.
+    """
+
+    captured: CapturedFunction
+    program: bytes
+    requirements: EvaluationKeyRequirements
+    timings: dict[str, float]
+
+
+def lower(
+    function: Callable[..., object],
+    engine: Engine,
+    arguments: Sequence[object],
+    options: Options,
+    *,
+    nested: bool = True,
+) -> Lowered:
+    """Capture ``function`` for ``arguments``, run the pass pipeline and the lowering of :func:`specialize` and read the evaluation keys of the lowered program.
+
+    With ``nested=False`` the compiled callables that ``function`` calls are captured inline (:func:`capture`), so their key switches are part of the lowered program.
+
+    Keys missing from ``engine.keys`` are declared without data at the depth of the operation that selects them (:meth:`fhelium.eager.Engine.declare_key`), the layout that :meth:`fhelium.eager.Engine.create_keys` generates for that depth; nothing is generated or executed.
+    """
+    timings: dict[str, float] = {}
+    device = next(a.data.device for a in arguments if isinstance(a, Ciphertext))
+    with engine._declaring_keys():
+        start = time.perf_counter()
+        captured = capture(
+            function, engine, arguments, names=options.names, nested=nested
+        )
+        timings["capture"] = time.perf_counter() - start
+        start = time.perf_counter()
+        _run_pipeline(captured, options.pipeline, engine, device)
+        program = _cache.bytecode(captured.module)
+        timings["pipeline"] = time.perf_counter() - start
+    start = time.perf_counter()
+    _lower(
+        captured,
+        options.lowering
+        or default_lowering(
+            arguments,
+            options.registry or engine._dispatcher_for(device).backend.registry,
+        ),
+    )
+    timings["lower"] = time.perf_counter() - start
+    start = time.perf_counter()
+    requirements = required_keys(captured)
+    timings["requirements"] = time.perf_counter() - start
+    # The lowered module is reused by a later compilation, which binds its own materials.
+    captured.materials.clear()
+    return Lowered(captured, program, requirements, timings)
+
+
 def specialize(
     function: Callable[..., object],
     engine: Engine,
@@ -641,10 +921,11 @@ def specialize(
     *,
     source: str | None = None,
     execute: bool = True,
+    lowered: Lowered | None = None,
 ) -> tuple[Specialization, Any]:
     """Return the specialization of ``function`` for ``arguments`` and, with ``execute``, the outputs of its first execution (otherwise None).
 
-    ``source`` is the source key of the call (:func:`._cache.source_key`), or None when the source is not identified before capture. Keys declared without data (:meth:`fhelium.eager.Engine.declare_key`) compile only without ``execute``; a later call binds keys of their layouts.
+    ``source`` is the source key of the call (:func:`._cache.source_key`), or None when the source is not identified before capture. Keys declared without data (:meth:`fhelium.eager.Engine.declare_key`) compile only without ``execute``; a later call binds keys of their layouts. ``lowered`` is a lowering of an earlier call (:func:`lower`); when this call's program after placement equals the one it lowered, its lowered module replaces the lowering stage.
     """
     timings: dict[str, float] = {}
     positions = _ciphertexts(arguments)
@@ -676,23 +957,29 @@ def specialize(
             "a call cannot run on declared keys; prepare or export it, then bind keys of the same layouts"
         )
     trace_key = None
-    placed = False
+    placed = reused = False
+    pipelined: list[bytes] = []
     lowering = options.lowering or default_lowering(
         arguments,
         options.registry or engine._dispatcher_for(device).backend.registry,
     )
-    if cache is not None:
+    if cache is not None or lowered is not None:
         # The trace key reads the module after placement, whose key materials
         # carry the layouts of the keys bound to them.
         start = time.perf_counter()
-        _run_pipeline(
-            captured, options.pipeline, options.placement, engine, device
-        )
+        _run_pipeline(captured, options.pipeline, engine, device)
         placed = True
+        pipelined.append(_cache.bytecode(captured.module))
         timings["pipeline"] = time.perf_counter() - start
+        if lowered is not None and lowered.program == pipelined[0]:
+            # Equal programs bind materials of equal symbols and layouts.
+            captured.context = lowered.captured.context
+            captured.module = lowered.captured.module
+            reused = True
+    if cache is not None:
         start = time.perf_counter()
         trace_key = _cache.trace_key(
-            _cache.bytecode(captured.module),
+            pipelined[0],
             arguments,
             captured.materials,
             # The lowering, including the default hoisting memory limit of the device, selects the entry.
@@ -714,7 +1001,11 @@ def specialize(
             materials, preparation = _prepared_materials(captured, engine)
             timings["prepare"] = time.perf_counter() - start
             guard = _guard(captured, options, engine, device, timings)
-            if source is not None and not guard.unlocated:
+            if (
+                source is not None
+                and not guard.unlocated
+                and not captured.calls
+            ):
                 cache.alias(source, trace_key)
             return _loaded(
                 entry,
@@ -728,16 +1019,15 @@ def specialize(
                 timings,
                 "trace",
                 execute,
+                captured,
             )
 
-    pipelined: list[bytes] = []
     compiled, outputs = _compile_captured(
         captured,
         engine,
         arguments,
         timings,
         pipeline=options.pipeline,
-        placement=options.placement,
         schedule=True,
         lowering=lowering,
         registry=options.registry,
@@ -745,8 +1035,11 @@ def specialize(
         execute=execute,
         graph=_graph_mode(options, device),
         placed=placed,
+        lowered=reused,
     )
     linked = compiled.linked
+    # Later schedules read only the layouts of the first call's arguments.
+    linked.samples = _layouts(linked.samples)
     scheduled = _graphed(compiled.schedule, options.graph, device)
     guard = _guard(compiled.captured, options, engine, device, timings)
     materials = compiled.materials
@@ -761,8 +1054,9 @@ def specialize(
         "compiled",
         positions,
         timings,
+        derived=compiled.captured.derived,
+        compiled=compiled,
     )
-    specialization.compiled = compiled
     if cache is not None and trace_key is not None:
         start = time.perf_counter()
         locations = _locations(guard, materials, device)
@@ -775,11 +1069,32 @@ def specialize(
             states=[state for _, state in linked.outputs],
             structure=linked.structure,
             locations=locations,
+            kernel_provenance=specialization.kernel_provenance,
         )
-        if source is not None and locations is not None:
+        # A caller of other compiled functions is found by its trace key, so
+        # their specializations are selected and bound on each load.
+        if (
+            source is not None
+            and locations is not None
+            and not compiled.captured.calls
+        ):
             cache.alias(source, trace_key)
         timings["store"] = time.perf_counter() - start
     return specialization, outputs
+
+
+def _layouts(tensors: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+    """Fake Tensors with the layouts and devices of ``tensors``, which hold no storage."""
+    with FakeTensorMode():
+        return tuple(
+            torch.empty_strided(
+                tuple(tensor.shape),
+                tuple(tensor.stride()),
+                dtype=tensor.dtype,
+                device=tensor.device,
+            )
+            for tensor in tensors
+        )
 
 
 def _graph_mode(options: Options, device: torch.device) -> bool | str:
@@ -811,6 +1126,7 @@ def _loaded(
     timings: dict[str, float],
     path: str,
     execute: bool = True,
+    captured: CapturedFunction | None = None,
 ) -> tuple[Specialization, Any]:
     start = time.perf_counter()
     constants = constant_tensors(
@@ -830,6 +1146,10 @@ def _loaded(
     }:
         # The captured group material; None binds the default group.
         loaded.bind_group(symbol, group_name(materials.get(symbol)))
+    calls = {} if captured is None else captured.calls
+    for call in calls.values():
+        # The entry calls the called specializations by their declared names.
+        loaded.artifact.bind_callee(f"extern:{call.symbol}", call.runner())
     specialization = Specialization(
         entry.function,
         constants,
@@ -845,7 +1165,10 @@ def _loaded(
         path,
         positions,
         timings,
+        () if captured is None else captured.derived,
+        kernel_provenance=entry.kernel_provenance,
     )
+    specialization.capture_safe = entry.capture_safe
     if not execute:
         return specialization, None
     start = time.perf_counter()
@@ -957,9 +1280,11 @@ def _from_source(
 
 __all__ = [
     "CompiledFunction",
+    "Lowered",
     "Options",
     "Specialization",
     "compile_function",
+    "lower",
     "ready_categories",
     "specialize",
 ]

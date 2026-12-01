@@ -7,6 +7,7 @@ from copy import copy
 from threading import RLock
 from typing import cast
 
+import math
 import torch
 
 from fhelium.backend.ckks import (
@@ -220,12 +221,12 @@ class _EagerOperationDispatcher:
             start = ids[0]
             if ids != tuple(range(start, start + len(ids))):
                 # Gather the key rows of a basis that is not a row interval.
-                key = inputs[1]
-                rows = torch.tensor(ids, device=key.device)
+                key_data = inputs[1]
+                rows = torch.tensor(ids, device=key_data.device)
                 dimension = 1 if operation == "fhelium_ckks.encrypt" else 0
                 inputs = (
                     inputs[0],
-                    key.index_select(dimension, rows),
+                    key_data.index_select(dimension, rows),
                     *inputs[2:],
                 )
                 start = 0
@@ -262,13 +263,28 @@ class _EagerOperationDispatcher:
             )
             inputs = (*inputs, *tables)
             prepared_resources = ()
-        elif operation in {"fhelium_ckks.encode", "fhelium_ckks.decode"}:
-            tables = (
-                self.device_resources.encode_operands()
-                if operation == "fhelium_ckks.encode"
-                else self.device_resources.decode_operands()
+        elif operation == "fhelium_ckks.encode":
+            inputs = (*inputs, *self.device_resources.encode_operands())
+            modulus = math.prod(
+                self.rns_context.moduli_for_basis(
+                    int(cast(int, invocation.attributes["depth"]))
+                )
             )
-            inputs = (*inputs, *tables)
+            # Rounded coefficients are determined by their Q_d residues below Q_d / 2.
+            invocation = OperationInvocation._from_eager(
+                operation,
+                len(inputs),
+                result_count,
+                {
+                    **invocation.attributes,
+                    "coefficient_bound": float(modulus >> 1)
+                    if modulus.bit_length() <= 1024
+                    else math.inf,
+                },
+            )
+            prepared_resources = ()
+        elif operation == "fhelium_ckks.decode":
+            inputs = (*inputs, *self.device_resources.decode_operands())
             prepared_resources = ()
         elif operation in {
             "fhelium_ckks.add_scalar",
@@ -397,6 +413,7 @@ class _EagerOperationDispatcher:
             "fhelium_rns.montgomery_multiply",
             "fhelium_rns.montgomery_weighted_sum",
             "fhelium_rns.montgomery_weighted_sums",
+            "fhelium_rns.sum_integer_scalar_products",
             "fhelium_rns.add_montgomery_lazy",
             "fhelium_rns.standard_to_montgomery",
             "fhelium_rns.montgomery_to_standard",

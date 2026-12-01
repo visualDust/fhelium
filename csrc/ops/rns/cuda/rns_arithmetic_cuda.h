@@ -6,16 +6,6 @@ torch::Tensor rns_montgomery_mul_cuda(const torch::Tensor lhs,
                                       const torch::Tensor rhs,
                                       const torch::Tensor rns_params);
 
-torch::Tensor rns_montgomery_weighted_sum_cuda(at::TensorList ciphertexts,
-                                               at::TensorList plaintexts,
-                                               const torch::Tensor rns_params);
-
-void rns_montgomery_weighted_sums_cuda(at::TensorList ciphertexts,
-                                       at::TensorList plaintexts,
-                                       int64_t group_count,
-                                       const torch::Tensor rns_params,
-                                       torch::Tensor& out);
-
 void rns_montgomery_mul_cyclic_compressed_out_cuda(
     const torch::Tensor lhs,
     const torch::Tensor compressed_rhs,
@@ -60,11 +50,6 @@ void rns_shift_residues_positive_inplace_cuda(torch::Tensor centered_residues,
 
 torch::Tensor rns_lift_integer_coefficients_cuda(
     const torch::Tensor coefficients, const torch::Tensor twice_modulus);
-
-void rns_montgomery_weighted_sum_out_cuda(at::TensorList ciphertexts,
-                                          at::TensorList plaintexts,
-                                          const torch::Tensor rns_params,
-                                          torch::Tensor out);
 
 void rns_add_lazy_with_twice_modulus_out_cuda(const torch::Tensor lhs,
                                               const torch::Tensor rhs,

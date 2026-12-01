@@ -30,7 +30,7 @@ print(sorted(engine.keys.rotation_steps()))
 
 ## 2. Provision keys ahead of time
 
-`EvaluationKeyRequirements` names the roles and rotation steps a computation uses. A compiled function reports the requirements of a call without running it, and `engine.create_keys` generates them at the depth-0 layout:
+`EvaluationKeyRequirements` maps each role a computation uses (relinearization, conjugation and each rotation step) to the depths of the ciphertexts whose key switches use it. A compiled function reports the requirements of a call without running it, and `engine.create_keys` generates one key per role for the Q basis of its smallest depth:
 
 ```python
 from fhelium import compile as fc
@@ -41,7 +41,9 @@ keys = engine.create_keys(requirements, device="cuda:0")
 engine.keys.update(keys)
 ```
 
-`required_keys` captures the source for the arguments' signature: products contribute the relinearization key, rotations, rolls and sums contribute their normalized steps, and conjugations contribute the conjugation key. The arguments only need the state and layout of real inputs. Requirements can also be written directly, `EvaluationKeyRequirements(rotation_steps=frozenset({1, 2, 4}), requires_relinearization=True)`, or obtained from algorithm plans such as `plan.key_requirements(strategy)` of a bootstrap.
+`required_keys` captures the source for the arguments' signature and runs the call's pass pipeline and lowering without executing anything; the requirements are read from the key switches of the lowered program, including those inside bootstrapping, so a custom pipeline changes them accordingly. The next compilation of the same signature reuses that lowering when the installed keys have the layouts `create_keys` generated. The arguments only need the state and layout of real inputs. Requirements can also be written directly, `EvaluationKeyRequirements(rotations={1: frozenset({0}), 2: frozenset({3})}, relinearization=frozenset({0, 1}))`, or obtained from algorithm plans such as `plan.key_requirements(strategy)` of a bootstrap, and `|` unites the requirements of several computations.
+
+A key generated at depth $d$ stores the Q rows of depth $d$ and covers every depth whose Q rows it contains. `create_keys` generates each key at the largest depth, up to the role's smallest use depth, whose Q basis contains the rows of all its use depths; on a chain that drops primes from one end, this is the smallest use depth. `create_keys(requirements, depth=0)` generates every key with the full-basis layout, which covers all depths, and `create_rotation_key(step, secret_key, source_depth=..., digit_prime_ids=...)` selects other layouts. Compilation checks that each key bound to a program covers every depth at which the program uses it, and Eager key switches apply the same rule; a key that does not raises `ValueError` naming the role or step, the depth and the key's layout.
 
 An Engine that must not generate keys at run time is created with `allow_automatic_key_generation=False`; a missing key then raises `KeyError` at the operation that needs it.
 
@@ -56,6 +58,8 @@ y = (x * x).roll(1)
 ```
 
 `attach` validates a ciphertext against the Engine's configuration and binds it, so its operators run on this Engine. Values that an Engine produces are bound to it already, and an operator that combines values of two Engines raises. A bound value keeps its Engine, and with it the Engine's keys and tables, allocated for as long as the value is alive. Serialization, call signatures and compile cache keys exclude the binding.
+
+Keys of several parties can share their uniform components through a common seed: `engine.create_public_key(secret, uniform_seed=seed)` and the `create_*_key` methods with `uniform_seed=seed` give every party the same $k_1$, which `engine.expand_seed(seed, prime_ids=key.prime_ids)` reproduces without a secret key.
 
 `engine.set_secret_key(key)` installs a secret key and removes the public key. When the Engine created its own `keys`, that set is cleared, because its generated keys belong to the previous secret; an application-owned set keeps its entries, and the Engine stops selecting the keys it generated under the previous secret.
 
@@ -264,6 +268,15 @@ Compare the decoded result with `message.conj()` under the selected packing conv
 ## 14. Persist values and report key cost
 
 Save individual key values with `fh.save_value` or a `ValueStore`. Stored metadata preserves the actual prime rows, digit supports and operation specialization. After loading, reconstruct the application's inventory and restore its parameter and secret-relation associations. Saving a key leaves its live placement unchanged.
+
+To send keys or ciphertexts over a connection, encode them as bytes and check the receiver's parameters on load:
+
+```python
+payload = fh.dumps(key, parameters=client)            # records client.parameter_digest
+key = fh.loads(payload, parameters=server, device="cuda:0")
+```
+
+`loads` raises `ParameterDigestMismatchError` when the payload was produced under other parameters. A client can also encrypt under its secret key with `engine.encrypt(plaintext, secret_key=secret)`; the ciphertext is transmitted as $c_0$ and a seed, about half the size of a public-key encryption, and arrives as an ordinary ciphertext.
 
 Before writing sensitive material, verify the destination's access controls, encryption and deletion policy. Typed secret serialization requires an opt-in. Sensitivity labels classify stored data; the storage system supplies confidentiality and access control. Keep key payloads out of logs and benchmark metadata.
 

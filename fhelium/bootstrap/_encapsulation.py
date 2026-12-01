@@ -13,6 +13,7 @@ import math
 from typing import TypedDict
 
 import torch
+from torch.utils._python_dispatch import _disable_current_modes
 
 from fhelium.values import Ciphertext, EncapsulationKey, EvaluationKeySet
 
@@ -60,13 +61,8 @@ def _add_encapsulation_keys(
     inventory.update(keys)
 
 
-def _select_keys(
-    engine, plan, keys, device
-) -> tuple[EncapsulationKey, EncapsulationKey]:
-    if not isinstance(keys, EvaluationKeySet):
-        raise TypeError(
-            "Encapsulated modulus raise requires an EvaluationKeySet"
-        )
+def _matching_keys(engine, plan, keys, device) -> dict[str, list]:
+    """Encapsulation keys of each direction whose layout serves ``plan`` on ``device``."""
     config = engine.config
     auxiliary = _auxiliary_moduli(config, plan.source_depth)
     rows = {
@@ -76,16 +72,53 @@ def _select_keys(
         + 1
         + len(auxiliary["return_p_moduli"]),
     }
-    selected = []
-    for direction, count in rows.items():
-        matches = [
+    return {
+        direction: [
             key
             for key in keys.encapsulation_keys
             if key.direction == direction
-            and key.device == torch.device(device)
+            and key.device == device
             and key.data.size(-2) == count
             and key.data.size(-1) == engine.ring_dimension
         ]
+        for direction, count in rows.items()
+    }
+
+
+def _select_keys(
+    engine, plan, keys, device
+) -> tuple[EncapsulationKey, EncapsulationKey]:
+    """Select the plan's key pair; an Engine-held set lacking both keys receives a generated pair.
+
+    Generation follows ``engine.allow_automatic_key_generation`` and uses the
+    Engine's secret key, so both directions share one intermediate secret.
+    """
+    if not isinstance(keys, EvaluationKeySet):
+        raise TypeError(
+            "Encapsulated modulus raise requires an EvaluationKeySet"
+        )
+    if (
+        keys is engine.keys
+        and engine.allow_automatic_key_generation
+        and not any(
+            key.device == torch.device(device)
+            for key in keys.encapsulation_keys
+        )
+    ):
+        # Key data is provisioned outside an active dispatch mode, as for
+        # the Engine's other generated keys.
+        with _disable_current_modes():
+            _add_encapsulation_keys(
+                engine,
+                plan,
+                engine._secret_for(torch.device(device)),
+                keys,
+                device=device,
+            )
+    selected = []
+    for direction, matches in _matching_keys(
+        engine, plan, keys, torch.device(device)
+    ).items():
         if len(matches) != 1:
             raise ValueError(
                 f"expected one {direction} encapsulation key for this plan on "

@@ -94,7 +94,7 @@ def CKKS_ChainAttr : AttrDef<CKKS_Dialect, "Chain"> {
     `rescale_divisors[d]` is the binary64 value of the rescale ratio
     $\rho_d = D_d/R_d$ from depth `d` to `d + 1`. The ring is
     $\mathbb{Z}[X]/(X^N+1)$ with $N$ = `ring_dimension`; slot rotations use
-    powers of `galois_generator`.
+    powers of the Galois generator 5.
   }];
   let parameters = (ins
     "::mlir::DenseI64ArrayAttr":$q_moduli,
@@ -103,8 +103,7 @@ def CKKS_ChainAttr : AttrDef<CKKS_Dialect, "Chain"> {
     "::mlir::DenseI64ArrayAttr":$basis_ids,
     CKKS_F64ArrayParameter:$scales,
     CKKS_F64ArrayParameter:$rescale_divisors,
-    "int64_t":$ring_dimension,
-    "int64_t":$galois_generator
+    "int64_t":$ring_dimension
   );
   let assemblyFormat = "`<` struct(params) `>`";
   let extraClassDeclaration = [{

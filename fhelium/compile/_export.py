@@ -21,7 +21,7 @@ from fhelium.values import (
     SecretKey,
 )
 
-from ._callable import _flatten
+from ._callable import _Fields, _flatten
 from ._specialization import (
     ArgumentSignature,
     CallSignature,
@@ -134,6 +134,8 @@ def _argument_type(kind: str) -> type:
 
     if kind == "Tensor":
         return torch.Tensor
+    if kind.startswith(("list[", "tuple[")):
+        return list if kind.startswith("list") else tuple
     return _SCALARS.get(kind) or cast(type, getattr(values, kind))
 
 
@@ -160,6 +162,11 @@ def _encode_arguments(structure: object) -> object:
     if structure is None or type(structure) is int:
         return structure
     kind, *parts = cast(tuple, structure)
+    if kind is _Fields:
+        raise ExportError(
+            "Artifacts take tuples, lists and dictionaries of arguments; "
+            f"{parts[0].__name__} arguments are not exported"
+        )
     if kind is dict:
         keys, items = parts
         return {
@@ -195,7 +202,8 @@ def export(
     - keys are ``caller`` materials with their role and prime and digit layout; the loader binds supplied keys that match them;
     - NTT, RNS and key-switching tables are ``built`` outputs of the ``tables`` entry, the registered builder operator calls that produce them on fresh Backend resources, which the loader runs once on its device; a table those calls do not reproduce is ``embedded``;
     - when the preparation function (plaintext encoding and public Tensor work) reads materials located in the call arguments, such as a weight or mask Tensor argument, it is stored as the per-call entry ``call<i>.prepare``: its inputs are those argument payloads and the other materials it reads, which are ``embedded``, and its outputs are the prepared materials of the entry, with binding ``prepare``; the loaded function runs it on calls whose argument Tensors changed, rounding with the artifact's rounding state;
-    - other materials, including the prepared plaintexts of a preparation function that reads no call argument and the Plaintexts and Tensors located in the call arguments or read by the function, are ``embedded`` under their material symbols (``material_names``); the loaded function binds those located in the call arguments on each call, and :meth:`LoadedFunction.bind` replaces the others.
+    - other materials, including the prepared plaintexts of a preparation function that reads no call argument and the Plaintexts and Tensors located in the call arguments or read by the function, are ``embedded`` under their material symbols (``material_names``); the loaded function binds those located in the call arguments on each call, and :meth:`LoadedFunction.bind` replaces the others;
+    - a weighted sum that reads its plaintexts through a table of their addresses (``fhelium-group-plaintext-operands``) reads a ``table`` material of the ``plaintext_tables`` section, which lists its member materials and batch items; the loader writes it when the members are bound and rewrites it at the same address when one is bound again.
 
     ``targets`` adds kernel images compiled for further CUDA architectures, for example ``("sm_90",)``. Raises :class:`ExportError` when a schedule calls Python, when the examples use Engines of different CKKS configurations, or when a key is compact (expand it with ``KeySwitchKey.expand`` first).
     """
@@ -210,12 +218,35 @@ def export(
         save_artifact,
     )
 
-    writer = ArtifactWriter(targets=tuple(targets))
+    def external_inputs(callee: Any) -> list[tuple[int, str]]:
+        # The constants that a called specialization's entry reads on every
+        # call are materials of the artifact, recorded like the caller's.
+        inner = callee.specialization
+        recipes = [inner.recipes[index] for _, index in callee.fixed]
+        return [
+            (
+                position,
+                constant_symbol(
+                    kind,
+                    item,
+                    part,
+                    cast(torch.Tensor, inner.constants[index]),
+                    inner.materials,
+                    "function",
+                ),
+            )
+            for (position, index), (kind, item, part) in zip(
+                callee.fixed, recipes, strict=True
+            )
+        ]
+
+    writer = ArtifactWriter(targets=tuple(targets), externals=external_inputs)
     records: dict[str, dict[str, dict[str, object]]] = {
         "keys": {},
         "rounding": {},
         "tables": {},
         "weights": {},
+        "plaintext_tables": {},
     }
     tensors: dict[str, torch.Tensor] = {}
     tables: dict[str, tuple[Mapping[str, object], torch.Tensor]] = {}
@@ -226,6 +257,103 @@ def export(
     signature_records = []
     engine = None
     execution: torch.device | None = None
+
+    def material_symbol(
+        material: str,
+        position: int,
+        tensor: torch.Tensor,
+        value: object,
+        entry: str,
+    ) -> str:
+        symbol = (
+            material if len(_payload(value)) == 1 else f"{material}.{position}"
+        )
+        if owners.get(symbol, tensor) is not tensor:
+            symbol = f"{entry}.{symbol}"
+        owners[symbol] = tensor
+        return symbol
+
+    def constant_symbol(
+        kind: str,
+        item: object,
+        position: int,
+        tensor: torch.Tensor,
+        materials: Mapping[str, object],
+        entry: str,
+        member: Callable[[str, int], str] | None = None,
+    ) -> str:
+        """The artifact symbol of a constant that the recipe ``(kind, item, position)`` describes, recording the material, key, table or rounding state it binds.
+
+        ``member`` returns the symbol of payload ``position`` of a member material of a plaintext table; by default it records the material as a constant.
+        """
+        if kind == "plaintexts":
+            group = cast(Mapping[str, Any], item)
+
+            def recorded(material: str, position: int) -> str:
+                return constant_symbol(
+                    "material",
+                    material,
+                    position,
+                    cast(
+                        torch.Tensor,
+                        _payload(materials[material])[position],
+                    ),
+                    materials,
+                    entry,
+                )
+
+            symbols = member or recorded
+            symbol = f"{entry}.{group['symbol']}"
+            records["plaintext_tables"][symbol] = {
+                **material_record(symbol, tensor, "table"),
+                "members": [symbols(m, 0) for m in group["members"]],
+                "implicit": [symbols(m, 1) for m in group["members"]]
+                if group["layout"] == "strided_sparse"
+                else [],
+                "items": list(group["items"]),
+                "layout": group["layout"],
+                "groups": group["groups"],
+            }
+            return symbol
+        if kind == "rounding" or (
+            kind == "device"
+            and cast(Mapping[str, object], item)["kind"] == "rounding"
+        ):
+            # The loader seeds one rounding stream per device.
+            symbol = f"rounding.{tensor.device}"
+            records["rounding"][symbol] = {
+                **material_record(symbol, tensor),
+                "kind": "rounding_state",
+            }
+            return symbol
+        if kind != "material":
+            symbol = _table_symbol(kind, item, position)
+            tables.setdefault(
+                symbol,
+                ({"kind": kind, "item": item, "position": position}, tensor),
+            )
+            return symbol
+        material = cast(str, item)
+        value = materials[material]
+        symbol = material_symbol(material, position, tensor, value, entry)
+        if isinstance(value, _KEYS):
+            if position:
+                raise ExportError(
+                    f"material {material} is a compact key; export expanded keys"
+                )
+            records["keys"][symbol] = {
+                # A declared key binds on the execution device.
+                **material_record(symbol, tensor),
+                "device": str(execution),
+                "role": type(value).__name__,
+                "layout": key_layout(value),
+            }
+        else:
+            records["weights"].setdefault(
+                symbol, embedded_record(symbol, tensor, tensors)
+            )
+        return symbol
+
     for index, example in enumerate(signatures):
         args, kwargs = (
             ((), dict(example))
@@ -259,20 +387,26 @@ def export(
             for symbol, (root, path) in locations.items()
             if root == "arguments"
         }
+        if any(
+            not arguments.keys().isdisjoint(item.sources.values())
+            for item in specialization.derived
+        ):
+            raise ExportError(
+                "a called compiled function prepares materials from the call "
+                "arguments, which the artifact cannot prepare again; compile "
+                "that function with inline=True to export the caller"
+            )
 
         def artifact_symbol(
             material: str, position: int, tensor: torch.Tensor
         ) -> str:
-            value = specialization.materials[material]
-            symbol = (
-                material
-                if len(_payload(value)) == 1
-                else f"{material}.{position}"
+            return material_symbol(
+                material,
+                position,
+                tensor,
+                specialization.materials[material],
+                entry,
             )
-            if owners.get(symbol, tensor) is not tensor:
-                symbol = f"{entry}.{symbol}"
-            owners[symbol] = tensor
-            return symbol
 
         preparation = specialization.preparation
         prepared: dict[tuple[str, int], str] = {}
@@ -295,52 +429,46 @@ def export(
         symbols: list[str] = []
         bound: dict[str, torch.Tensor] = {}
         located: dict[str, list[object]] = {}
+
+        def member_symbol(material: str, position: int) -> str:
+            tensor = cast(
+                torch.Tensor,
+                _payload(specialization.materials[material])[position],
+            )
+            symbol = prepared.get((material, position)) or constant_symbol(
+                "material",
+                material,
+                position,
+                tensor,
+                specialization.materials,
+                entry,
+            )
+            if material in arguments:
+                located[symbol] = [_plain(arguments[material]), position]
+            return symbol
+
         for (kind, item, position), tensor in zip(
             specialization.recipes, specialization.constants, strict=True
         ):
             tensor = cast(torch.Tensor, tensor)
-            if kind == "rounding" or (
-                kind == "device"
-                and cast(Mapping[str, object], item)["kind"] == "rounding"
-            ):
-                # The loader seeds one rounding stream per device.
-                symbol = f"rounding.{tensor.device}"
-                records["rounding"][symbol] = {
-                    **material_record(symbol, tensor),
-                    "kind": "rounding_state",
-                }
-            elif kind != "material":
-                symbol = _table_symbol(kind, item, position)
-                tables.setdefault(
-                    symbol,
-                    (
-                        {"kind": kind, "item": item, "position": position},
-                        tensor,
-                    ),
+            # Outputs of the per-call preparation entry have their records.
+            symbol = (
+                prepared.get((cast(str, item), position))
+                if kind == "material"
+                else None
+            )
+            if symbol is None:
+                symbol = constant_symbol(
+                    kind,
+                    item,
+                    position,
+                    tensor,
+                    specialization.materials,
+                    entry,
+                    member_symbol,
                 )
-            else:
+            if kind == "material":
                 material = cast(str, item)
-                value = specialization.materials[material]
-                # Outputs of the per-call preparation entry have their records.
-                symbol = prepared.get((material, position))
-                if symbol is None:
-                    symbol = artifact_symbol(material, position, tensor)
-                    if isinstance(value, _KEYS):
-                        if position:
-                            raise ExportError(
-                                f"material {material} is a compact key; export expanded keys"
-                            )
-                        records["keys"][symbol] = {
-                            # A declared key binds on the execution device.
-                            **material_record(symbol, tensor),
-                            "device": str(device),
-                            "role": type(value).__name__,
-                            "layout": key_layout(value),
-                        }
-                    else:
-                        records["weights"].setdefault(
-                            symbol, embedded_record(symbol, tensor, tensors)
-                        )
                 if material in arguments:
                     located[symbol] = [
                         _plain(arguments[material]),
@@ -611,7 +739,7 @@ def _bind_groups(
 class ArtifactMaterial:
     """The manifest record of a material an artifact declares.
 
-    ``kind`` names the manifest section (``keys``, ``rounding``, ``tables`` or ``weights``); ``role`` is the value type of a key. ``binding`` states who supplies the Tensor: ``caller``, ``embedded`` (stored in the artifact), ``built`` (computed by the ``tables`` entry while loading) or ``prepare`` (computed from call arguments by a per-call preparation entry). ``layout`` holds the prime and digit layout fields of a key. ``bound`` reports whether a Tensor is bound when the record is read.
+    ``kind`` names the manifest section (``keys``, ``rounding``, ``tables``, ``weights`` or ``plaintext_tables``); ``role`` is the value type of a key. ``binding`` states who supplies the Tensor: ``caller``, ``embedded`` (stored in the artifact), ``built`` (computed by the ``tables`` entry while loading), ``prepare`` (computed from call arguments by a per-call preparation entry) or ``table`` (the addresses of the plaintext items of bound members, written by the loader). ``layout`` holds the prime and digit layout fields of a key. ``bound`` reports whether a Tensor is bound when the record is read.
     """
 
     symbol: str
@@ -656,6 +784,34 @@ class _Materials(Mapping[str, ArtifactMaterial]):
 
     def __len__(self) -> int:
         return len(self._loaded.materials)
+
+
+def _mismatches(
+    loaded: LoadedArtifact, symbols: Iterable[str], keys: Iterable[object]
+) -> list[str]:
+    """The layout fields in which each supplied key differs from a key material in ``symbols`` of its role and rotation step."""
+    wanted = set(symbols)
+    found = []
+    for record in loaded.manifest["materials"].get("keys", ()):
+        exported = record["layout"]
+        if record["symbol"] not in wanted:
+            continue
+        for key in keys:
+            if (
+                isinstance(key, KeySwitchKey)
+                and type(key).__name__ == record["role"]
+                and getattr(key, "rotation_step", None)
+                == exported.get("rotation_step")
+            ):
+                fields = "; ".join(
+                    f"{name}: exported {exported.get(name)}, supplied {value}"
+                    for name, value in key_layout(key).items()
+                    if exported.get(name) != value
+                )
+                found.append(
+                    f"Key material {record['symbol']} has another layout ({fields})."
+                )
+    return found
 
 
 def _bind_key(loaded: LoadedArtifact, key: object) -> tuple[str, ...]:
@@ -763,8 +919,22 @@ class LoadedFunction:
             self.artifact.artifact.bind(symbol, value)
 
     def bind_key(self, key: object) -> tuple[str, ...]:
-        """Bind ``key`` to every key material whose role and layout it matches and return their symbols."""
-        return _bind_key(self.artifact, key)
+        """Bind ``key`` to every key material whose role and layout it matches and return their symbols.
+
+        The artifact's key switches are built for the layouts of the exported keys, so a key binds only to materials with the same prime rows and digit partition. A key that matches no material but has the role and rotation step of one raises :class:`ValueError` listing the layout fields that differ.
+        """
+        bound = _bind_key(self.artifact, key)
+        if not bound:
+            symbols = [
+                record["symbol"]
+                for record in self.artifact.manifest["materials"].get(
+                    "keys", ()
+                )
+            ]
+            mismatched = _mismatches(self.artifact, symbols, (key,))
+            if mismatched:
+                raise ValueError(" ".join(mismatched))
+        return bound
 
     def __call__(self, *args: object, **kwargs: object) -> Any:
         values = list(args)
@@ -814,7 +984,7 @@ def load(
 ) -> LoadedFunction:
     """Load an artifact written by :func:`export` and return its callable.
 
-    ``keys`` supplies the keys the artifact declares, as a mapping from material symbol or as key objects matched to the recorded roles and layouts. ``device`` places the artifact's CUDA devices. A single CUDA device, such as ``"cuda:1"``, places the execution device, the device the Ciphertext arguments lay on in the example calls, on that device. A mapping from artifact CUDA devices to CUDA devices, such as ``{"cuda:0": "cuda:2", "cuda:1": "cuda:3"}``, places each device it names as ``torch.load(map_location=...)`` maps storage devices. Devices that ``device`` does not name keep their index, so an artifact of a function that also placed Tensors on ``cuda:1`` uses ``cuda:1`` again; without ``device``, the execution device is placed on the current CUDA device. An artifact that uses a CUDA device this process does not have, for example a two-GPU artifact loaded on a one-GPU machine, raises a ValueError that names the device to map. :attr:`LoadedFunction.devices` reports the placement. ``graph`` selects Graph execution as in :func:`fhelium.compile.compile`. ``groups`` maps the process-group symbols of the artifact's collectives to ``torch.distributed`` process groups; a group captured as the default process group binds the default group unless ``groups`` supplies one. An artifact captured from a source that reads the process rank runs only on the rank that exported it. Plaintext encoding and scalar arithmetic in the artifact round with one random stream per device, derived from ``seed`` as ``Engine(rng_seed=seed)`` derives it, or seeded from the operating system. The artifact's ``tables`` entry runs once while loading.
+    ``keys`` supplies the keys the artifact declares, as a mapping from material symbol or as key objects matched to the recorded roles and layouts. The artifact's key switches are built for the exported layouts, so a key object binds only to materials with the same prime rows and digit partition; when a key material stays unbound, the ValueError lists the layout fields in which the supplied keys of its role and step differ. ``device`` places the artifact's CUDA devices. A single CUDA device, such as ``"cuda:1"``, places the execution device, the device the Ciphertext arguments lay on in the example calls, on that device. A mapping from artifact CUDA devices to CUDA devices, such as ``{"cuda:0": "cuda:2", "cuda:1": "cuda:3"}``, places each device it names as ``torch.load(map_location=...)`` maps storage devices. Devices that ``device`` does not name keep their index, so an artifact of a function that also placed Tensors on ``cuda:1`` uses ``cuda:1`` again; without ``device``, the execution device is placed on the current CUDA device. An artifact that uses a CUDA device this process does not have, for example a two-GPU artifact loaded on a one-GPU machine, raises a ValueError that names the device to map. :attr:`LoadedFunction.devices` reports the placement. ``graph`` selects Graph execution as in :func:`fhelium.compile.compile`. ``groups`` maps the process-group symbols of the artifact's collectives to ``torch.distributed`` process groups; a group captured as the default process group binds the default group unless ``groups`` supplies one. An artifact captured from a source that reads the process rank runs only on the rank that exported it. Plaintext encoding and scalar arithmetic in the artifact round with one random stream per device, derived from ``seed`` as ``Engine(rng_seed=seed)`` derives it, or seeded from the operating system. The artifact's ``tables`` entry runs once while loading.
     """
     from fhelium.backend.runner import ArtifactFunction, LoadedArtifact
     from fhelium.config import CkksConfig
@@ -852,14 +1022,23 @@ def load(
     for key in objects:
         _bind_key(loaded, key)
     unbound = set(loaded.artifact.unbound())
-    missing = [
-        f"{record['symbol']} ({record['role']})"
+    records = [
+        record
         for record in loaded.manifest["materials"].get("keys", ())
         if record["symbol"] in unbound
     ]
-    if missing:
+    if records:
+        missing = ", ".join(f"{r['symbol']} ({r['role']})" for r in records)
+        mismatched = _mismatches(
+            loaded, (r["symbol"] for r in records), objects
+        )
         raise ValueError(
-            f"No supplied key matches artifact keys {', '.join(missing)}"
+            " ".join(
+                [
+                    f"No supplied key matches artifact keys {missing}.",
+                    *mismatched,
+                ]
+            )
         )
     if seed is not None:
         loaded.artifact.seed_rounding(seed)

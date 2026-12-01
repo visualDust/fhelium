@@ -69,7 +69,7 @@ compiled = fc.compile(model)
 result = compiled(ct_x, ct_y)
 ```
 
-Capture records operators as `fhelium_logical` operations, and the default pipeline places relinearization, rescaling and alignment by the Eager rules. `fc.compile(..., placement="all")` also lets placement move relinearizations, rescales and rotations written with Engine methods; this can change ciphertext residues. Supplying `pipeline=` replaces the default pipeline and the placement option. The default pipeline also merges $\operatorname{roll}(a,k) \pm \operatorname{roll}(b,k)$ into $\operatorname{roll}(a \pm b,k)$; a merged result uses one key switch fewer and differs from the Eager ciphertext, usually with lower noise, so compare decrypted values rather than residues.
+Capture records operators as `fhelium_logical` operations, and the default pipeline places relinearization, rescaling and alignment by the Eager rules. `fc.compile(..., pipeline=fc.default_pipeline(placement="all"))` also lets placement move relinearizations, rescales and rotations written with Engine methods; this can change ciphertext residues. The default pipeline also merges $\operatorname{roll}(a,k) \pm \operatorname{roll}(b,k)$ into $\operatorname{roll}(a \pm b,k)$; a merged result uses one key switch fewer and differs from the Eager ciphertext, usually with lower noise, so compare decrypted values rather than residues.
 
 ## Verify the outcome
 

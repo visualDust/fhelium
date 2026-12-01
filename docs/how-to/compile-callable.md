@@ -22,6 +22,37 @@ result = rotated_square(x)
 
 A compiled function takes at least one Ciphertext argument and returns ciphertexts or plaintexts, alone or in tuples and lists. Ciphertext arguments become the arguments of the compiled function. Keys, Tensors, and fixed values that the function reads, from its arguments or from its closure, globals, defaults, and bound instance, become its materials. Python scalars and Python control flow are evaluated during capture. Create keys and run randomized encryption outside the compiled function.
 
+### Dataclass arguments
+
+A layer's parameters can be passed as one dataclass argument:
+
+```python
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Layer:
+    index: int
+    weight: Plaintext
+    bias: Plaintext
+    key: RotationKey
+    gain: int
+
+@fc.compile
+def apply(x, layer):
+    rotated = engine.rotate_with_key(x, layer.key)
+    mixed = engine.multiply_plaintext(engine.multiply_integer_scalar(rotated, layer.gain), layer.weight)
+    return engine.add_plaintext(mixed, layer.bias)
+
+for layer in layers:
+    x = apply(x, layer)
+```
+
+Compile decomposes a dataclass argument into its fields. Plaintext, Ciphertext, key, and Tensor fields are leaves of the call like other arguments of those types: their states and layouts enter the call signature, and materials among them are rebound when a later call passes other objects. Tuples, lists, dictionaries, and nested dataclasses are decomposed in turn, and the remaining fields, such as integers, floats, strings, and enumerations, are constants that enter the call signature by value.
+
+The call signature records only the fields that the function reads through attribute chains on the parameter, such as `layer.weight` or `layer.norm.scale`. In the example, `apply` reads `layer.weight`, `layer.bias`, `layer.key`, and `layer.gain`, so layers that differ only in `index`, or in plaintext and key contents of the same layout, share one specialization, and a layer with another `gain` prepares another. Fields that the function does not read are omitted, including plaintext and key fields. A use of the argument or of one of its fields other than an attribute read anywhere in the function, including nested functions and comprehensions, such as passing it to a function, subscripting or iterating over it, or reading a property, records every field below it; this is decided for each parameter separately. When the function's source definition is unavailable, as for a lambda, every field of every argument is recorded. Dataclasses inside tuples, lists, and dictionaries record every field.
+
+Capture builds a new instance from the recorded fields without calling `__init__` or `__post_init__`, setting the fields of frozen dataclasses directly, and leaves the other fields unset. `fc.register_argument_type(cls, flatten, unflatten)` accepts a class that is not a dataclass, or replaces the decomposition of a dataclass: `flatten` returns its fields by attribute name and `unflatten` builds an instance from the recorded fields. Exported artifacts take tuples, lists, and dictionaries of arguments only.
+
 `@fc.compile` uses default options, and `@fc.compile(graph=False, cache=False)` configures the decorator. `fc.compile(function, ...)` wraps an existing function; `compiled.reference` returns the original Python callable. As a method decorator, `@fc.compile` compiles the bound method of each instance separately.
 
 ## 2. Options
@@ -62,6 +93,21 @@ strict(x)  # a ciphertext at another depth raises SpecializationMiss
 Each call locates the materials of its specialization again: by path in the call arguments, among the keys the Engine selects from `engine.keys`, or in the objects reachable from the source. An object that replaced a material and has the same layout is rebound before the call runs. An object of another layout, such as a key with another digit partition, prepares a new specialization.
 
 A function that encodes plaintexts from Tensors has a preparation function, which runs the encoding and the Tensor arithmetic that precedes it. It runs once per specialization and runs again when a Tensor it reads is replaced or modified in place, as PyTorch version counters report; lowering, linking, and kernel compilation are not repeated. `refresh_materials(*args, **kwargs)` reruns it after changes that version counters do not record. `stats()["specializations"][i]["unlocated"]` lists materials that cannot be located, which stay bound as captured.
+
+Materials passed as arguments keep the lifetime the caller gives them. Several layers can share one specialization and pass their own plaintexts, encoding them before the call and releasing them after it:
+
+```python
+@fc.compile
+def layer(x, plaintexts):
+    ...
+
+for weights in model_weights:
+    plaintexts = encode_layer(weights)
+    x = layer(x, plaintexts)
+    del plaintexts  # frees the plaintexts and the materials prepared from them
+```
+
+The specialization refers to argument materials weakly. Releasing them frees their device memory and the memory of the prepared materials derived from them, and the next call binds the materials it passes and reruns the preparation function before execution. Repeated calls with the same objects skip rebinding. Materials read from the function's closure, defaults, globals, or bound instance, keys selected from `engine.keys`, and unlocated materials stay held by the specialization until they are replaced or `clear()` releases it.
 
 ## 5. Reuse across processes
 

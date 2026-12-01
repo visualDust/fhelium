@@ -138,7 +138,9 @@ class TensorResident(ABC):
         return self.to("cpu", copy=copy or self.is_pinned)
 
     def pin_memory(self, *, copy: bool = False) -> Self:
-        """Return this value backed by pinned CPU tensor storage.
+        """Return this value in pinned CPU storage from PyTorch's caching host allocator.
+
+        Released allocations can serve later pinning requests, as with ``torch.Tensor.pin_memory``. Use this path for values pinned and released frequently, including Residency host copies. For host material held across many calls, ``fhelium.runtime.pin_value_tree`` allocates by tensor extent on CUDA builds.
 
         Args:
             copy: Create independent pinned storage even when every source
@@ -158,20 +160,32 @@ class TensorResident(ABC):
         return self._with_resident_tensors(pinned)
 
 
-def _pin_tensor(tensor: torch.Tensor) -> torch.Tensor:
-    """Clone one tensor into independent pinned CPU storage."""
+def _pin_tensor(tensor: torch.Tensor, *, cache: bool = True) -> torch.Tensor:
+    """Clone one tensor into pinned CPU storage, using the host cache for transient values."""
 
     with torch.no_grad():
         try:
-            pinned = torch.empty_strided(
-                tensor.size(),
-                tensor.stride(),
-                dtype=tensor.dtype,
-                device="cpu",
-                pin_memory=True,
-            )
+            from fhelium.native import native_backend_available
+
+            if (
+                not cache
+                and torch.version.cuda
+                and native_backend_available("cuda")
+            ):
+                torch.cuda.init()
+                pinned = torch.ops.fhelium.empty_pinned_like(tensor)
+            else:
+                pinned = torch.empty_strided(
+                    tensor.size(),
+                    tensor.stride(),
+                    dtype=tensor.dtype,
+                    device="cpu",
+                    pin_memory=True,
+                )
             if pinned.device.type != "cpu" or not pinned.is_pinned():
-                raise RuntimeError("PyTorch did not create pinned CPU storage")
+                raise RuntimeError(
+                    "Allocation did not produce pinned CPU storage"
+                )
         except RuntimeError as error:
             raise RuntimeError(
                 "Pinned host storage is unavailable in the current PyTorch "

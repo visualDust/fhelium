@@ -7,18 +7,19 @@
 
 namespace fhelium::ckks {
 
+// Component rows share one batch; repeated batch axes have stride zero.
 struct TwoComponentMultiplyInputs {
-  torch::Tensor lhs0;
-  torch::Tensor lhs1;
-  torch::Tensor rhs0;
-  torch::Tensor rhs1;
+  RnsRows lhs0;
+  RnsRows lhs1;
+  RnsRows rhs0;
+  RnsRows rhs1;
 };
 
 struct ThreeComponentMultiplyOutput {
   torch::Tensor packed;
-  torch::Tensor d0;
-  torch::Tensor d1;
-  torch::Tensor d2;
+  RnsRows d0;
+  RnsRows d1;
+  RnsRows d2;
 };
 
 inline TwoComponentMultiplyInputs check_two_component_multiply_inputs(
@@ -50,14 +51,11 @@ inline TwoComponentMultiplyInputs check_two_component_multiply_inputs(
               " requires RNS parameters with the operand dtype and device");
 
   TwoComponentMultiplyInputs inputs{
-      view_rns_batch_3d(lhs.select(0, 0), "lhs_components[0]"),
-      view_rns_batch_3d(lhs.select(0, 1), "lhs_components[1]"),
-      view_rns_batch_3d(rhs.select(0, 0), "rhs_components[0]"),
-      view_rns_batch_3d(rhs.select(0, 1), "rhs_components[1]")};
-  check_rns_binary_3d(inputs.lhs0, inputs.lhs1, operation, false);
-  check_rns_binary_3d(inputs.lhs0, inputs.rhs0, operation, false);
-  check_rns_binary_3d(inputs.lhs0, inputs.rhs1, operation, false);
-  check_rns_parameter_rows(inputs.lhs0, params, operation);
+      view_rns_rows(lhs.select(0, 0), "lhs_components[0]"),
+      view_rns_rows(lhs.select(0, 1), "lhs_components[1]"),
+      view_rns_rows(rhs.select(0, 0), "rhs_components[0]"),
+      view_rns_rows(rhs.select(0, 1), "rhs_components[1]")};
+  check_rns_rows_parameters(inputs.lhs0, params, operation);
   return inputs;
 }
 
@@ -65,9 +63,9 @@ inline ThreeComponentMultiplyOutput three_component_output(
     const torch::Tensor& packed) {
   return ThreeComponentMultiplyOutput{
       packed,
-      view_rns_batch_3d(packed.select(0, 0), "out[0]"),
-      view_rns_batch_3d(packed.select(0, 1), "out[1]"),
-      view_rns_batch_3d(packed.select(0, 2), "out[2]")};
+      view_rns_rows(packed.select(0, 0), "out[0]"),
+      view_rns_rows(packed.select(0, 1), "out[1]"),
+      view_rns_rows(packed.select(0, 2), "out[2]")};
 }
 
 }  // namespace fhelium::ckks

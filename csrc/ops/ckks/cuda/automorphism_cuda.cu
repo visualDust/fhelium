@@ -23,9 +23,9 @@ __global__ void coefficient_galois_automorphism_kernel(
     const CudaTensorAccessor32<int32_t, 1> source_indices,
     const CudaTensorAccessor32<int8_t, 1> source_sign,
     const CudaTensorAccessor32<scalar_t, 1> twice_modulus) {
-  const int row = blockIdx.x;
+  const int row = blockIdx.z;
   const int destination = blockIdx.y * blockDim.x + threadIdx.x;
-  const int batch = blockIdx.z;
+  const int batch = blockIdx.x;
   if (destination >= residues.size(2)) return;
   scalar_t value = residues[batch][row][source_indices[destination]];
   if (source_sign[destination] == static_cast<int8_t>(-1)) value = -value;
@@ -38,9 +38,9 @@ __global__ void ntt_galois_automorphism_kernel(
     CudaTensorAccessor32<scalar_t, 3> out,
     const CudaTensorAccessor32<scalar_t, 3> residues,
     const CudaTensorAccessor32<int32_t, 1> source_indices) {
-  const int row = blockIdx.x;
+  const int row = blockIdx.z;
   const int destination = blockIdx.y * blockDim.x + threadIdx.x;
-  const int batch = blockIdx.z;
+  const int batch = blockIdx.x;
   if (destination >= residues.size(2)) return;
   const int source = source_indices[destination];
   CUDA_KERNEL_ASSERT(source >= 0 && source < residues.size(2));
@@ -53,9 +53,9 @@ __global__ void add_ntt_galois_automorphism_kernel(
     const CudaTensorAccessor32<scalar_t, 3> residues,
     const CudaTensorAccessor32<int32_t, 1> source_indices,
     const CudaTensorAccessor32<scalar_t, 2> params) {
-  const int row = blockIdx.x;
+  const int row = blockIdx.z;
   const int destination = blockIdx.y * blockDim.x + threadIdx.x;
-  const int batch = blockIdx.z;
+  const int batch = blockIdx.x;
   if (destination >= residues.size(2)) return;
   const int source = source_indices[destination];
   target[batch][row][destination] =
@@ -93,9 +93,9 @@ void apply_coefficient_galois_automorphism_cuda(
   const int device = residues.device().index();
   cudaSetDevice(device);
   auto stream = at::cuda::getCurrentCUDAStream(device);
-  dim3 grid(input.size(1),
+  dim3 grid(input.size(0),
             (input.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-            input.size(0));
+            input.size(1));
   AT_DISPATCH_INTEGRAL_TYPES(
       residues.scalar_type(), "apply_coefficient_galois_automorphism", [&] {
         coefficient_galois_automorphism_kernel<scalar_t>
@@ -121,9 +121,9 @@ void apply_ntt_galois_automorphism_cuda(const torch::Tensor residues_ntt,
   const int device = residues_ntt.device().index();
   cudaSetDevice(device);
   auto stream = at::cuda::getCurrentCUDAStream(device);
-  dim3 grid(input.size(1),
+  dim3 grid(input.size(0),
             (input.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-            input.size(0));
+            input.size(1));
   AT_DISPATCH_INTEGRAL_TYPES(
       residues_ntt.scalar_type(), "apply_ntt_galois_automorphism", [&] {
         ntt_galois_automorphism_kernel<scalar_t>
@@ -153,9 +153,9 @@ void add_ntt_galois_automorphism_cuda(torch::Tensor& target,
   const int device = residues_ntt.device().index();
   cudaSetDevice(device);
   auto stream = at::cuda::getCurrentCUDAStream(device);
-  dim3 grid(input.size(1),
+  dim3 grid(input.size(0),
             (input.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-            input.size(0));
+            input.size(1));
   AT_DISPATCH_INTEGRAL_TYPES(
       residues_ntt.scalar_type(), "add_ntt_galois_automorphism_", [&] {
         add_ntt_galois_automorphism_kernel<scalar_t>

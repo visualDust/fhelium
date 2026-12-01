@@ -179,18 +179,14 @@ class CkksDeviceResources:
         """Return the inverse-embedding permutation, twister, and live rounding state."""
         from .codec import _embedding
 
-        tables = _embedding.embedding_tables(
-            self.config.N, self.config.galois_generator, str(self.device)
-        )
+        tables = _embedding.embedding_tables(self.config.N, str(self.device))
         return tables["pre"], tables["twister"], self.rng.seed
 
     def decode_operands(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the coefficient-embedding permutation and skewer."""
         from .codec import _embedding
 
-        tables = _embedding.embedding_tables(
-            self.config.N, self.config.galois_generator, str(self.device)
-        )
+        tables = _embedding.embedding_tables(self.config.N, str(self.device))
         return tables["post"], tables["skewer"]
 
     def galois_tables(
@@ -209,16 +205,14 @@ class CkksDeviceResources:
     def rotation_galois_tables(
         self, steps: Iterable[int]
     ) -> list[torch.Tensor]:
-        """Return the Galois tables of rotation ``steps`` under the configured generator, three per step."""
-        from .rotation._galois import rotation_galois_element
+        """Return the Galois tables of rotation ``steps``, three per step."""
+        from fhelium.utils.rotation import rotation_galois_element
 
         return [
             table
             for step in steps
             for table in self.galois_tables(
-                rotation_galois_element(
-                    self.config.N, int(step), self.config.galois_generator
-                )
+                rotation_galois_element(self.config.N, int(step))
             )
         ]
 
@@ -237,11 +231,7 @@ class CkksDeviceResources:
         """Prepare Tensor views and digit ranges for a hybrid key switch."""
         tables = self._key_switch
         if tables is None:
-            tables = KeySwitchTables(
-                self.rns_context,
-                self.ntt_context,
-                self.config.galois_generator,
-            )
+            tables = KeySwitchTables(self.rns_context, self.ntt_context)
             self._key_switch = tables
         return tables.tensor_operands(
             depth,

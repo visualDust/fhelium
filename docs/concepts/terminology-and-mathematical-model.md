@@ -37,7 +37,7 @@ A **slot** is one packed complex message position. Applications decide how vecto
 | Term | Definition |
 | --- | --- |
 | `Preset` | A reviewed named recipe that resolves to a `CkksConfig` containing prime values. Its name records slot capacity, default-scale target, maximum public depth, and the default Engine residue dtype selected by its primes. |
-| `CkksConfig` | The immutable CKKS parameter set: ring, ordered Q primes, per-depth active Q bases and default scales, P special primes, Galois generator, Gaussian error standard deviation, security category, and budget-enforcement policy. |
+| `CkksConfig` | The immutable CKKS parameter set: ring, ordered Q primes, per-depth active Q bases and default scales, P special primes, Gaussian error standard deviation, security category, and budget-enforcement policy. |
 | `RnsExecutionFormat` | The device-local residue dtype and Montgomery radix selected from the configured prime values, optionally constrained by an expert Engine override. |
 | `fhelium.eager.Engine` | The process-local eager evaluator. It selects an RNS execution format, lazily creates device resources, selects evaluation keys from its key set `engine.keys`, and invokes registered implementations. |
 
@@ -69,7 +69,7 @@ Each coordinate identifies a different property: QP names a modulus basis; depth
 | Representation | Payload and use | Dense layout |
 | --- | --- | --- |
 | `slots` | Real or complex CKKS message before encoding | Scalar or `[*batch, slot]` |
-| `integer_coefficients` | Signed `int64` coefficients after encoding and before modular reduction | `[*batch, coefficient]` |
+| `integer_coefficients` | Integer-valued float64 coefficients after encoding and before modular reduction | `[*batch, coefficient]` |
 | `approximate_coefficients` | Binary64 centered reconstruction of the active-Q phase for decoding | `[*batch, coefficient]` |
 | `rns` | Operation-ready residues with complete RNS state | `[*batch, limb, coefficient_or_ntt_index]` |
 
@@ -261,7 +261,7 @@ c'_j=c_ja_{\rm pt},
 \Delta(c')=\Delta(c)\Delta(a_{\rm pt}).
 $$
 
-An unbatched operation-ready plaintext may broadcast over a homogeneous ciphertext batch in plaintext addition and multiplication; a batched plaintext has the ciphertext batch shape. Neither arithmetic primitive implicitly rescales.
+In plaintext addition and multiplication, the plaintext batch shape and the ciphertext batch shape broadcast as in `torch.broadcast_shapes`, and the result has the broadcast batch shape. Neither arithmetic primitive implicitly rescales.
 
 ### Rescale and modulus switch
 
@@ -296,7 +296,7 @@ $$
 \operatorname{Rot}_r(m)_j=m_{(j-r)\bmod S},
 $$
 
-matching `torch.roll(m, shifts=r)`. The backend maps $r$ to a distinct odd **Galois element** $g$, applies $\sigma_g$, and key-switches the transformed secret dependency. `rotation_step` is a user-visible slot displacement; `galois_element` is a polynomial automorphism exponent.
+matching `torch.roll(m, shifts=r)`. Slot $j$ holds the evaluation at $\zeta^{5^j}$ with $\zeta=e^{i\pi/N}$, so the backend maps $r$ to the odd **Galois element** $g=5^{-r}\bmod 2N$, applies $\sigma_g$, and key-switches the transformed secret dependency. `rotation_step` is a user-visible slot displacement; `galois_element` is a polynomial automorphism exponent.
 
 **Rotation hoisting** reuses decomposition, ModUp, and NTT preparation shared by several direct rotations of one component. Each output still performs its step-specific automorphism, key products, ModDown, and output construction. Conjugation applies $\sigma_{-1}$ and computes $m'_j=\overline{m_j}$ with a matching key switch.
 
@@ -465,11 +465,11 @@ $$
 
 Direct and BSGS schedules therefore implement the same linear map while using different rotation grouping and intermediate accumulation orders. See [Composable CKKS bootstrapping](ckks/composable-bootstrapping.md) for the full normalization, depth, scale, key, and error model.
 
-## Distributed and multiparty terminology
+## Distributed terminology
 
 FHElium's distributed model is **Single Program, Multiple Data (SPMD)**: each process runs the same worker function over process-local data and a local device, with application-defined ownership and collective ordering. A **process group** is an ordered set of participating processes; **world size** is the number of processes in that group.
 
-A **collective** is a communication operation that every participating process enters in compatible order. It is distinct from a collective cryptographic key or decryption protocol. **Descriptor/payload separation** exchanges typed value metadata first so a receiver can validate and allocate before transferring dense tensor payloads.
+A **collective** is a communication operation that every participating process enters in compatible order. **Descriptor/payload separation** exchanges typed value metadata first so a receiver can validate and allocate before transferring dense tensor payloads.
 
 ### Mathematical relationships among process-local values
 
@@ -493,13 +493,6 @@ disjoint RNS rows    -> reconstruct by ordered concatenation
 
 See [Communication semantics](distributed/communication-semantics.md) for the collective selection model.
 
-### Cryptographic parties and processes
-
-A **cryptographic party** is an independent trust-domain participant. A **process rank** is an execution identity. The application maps each party to its processes, devices, and transport endpoints.
-
-**Collective key generation (CKG)** constructs collective public-key material. **Relinearization-key generation (RKG)** constructs the evaluation key for three-to-two-component relinearization. Applications supply coordination, authenticated membership, and transport around these arithmetic phases.
-
-Collective-decryption shares fuse into an output under the experimental module's documented unsafe arithmetic scope. Public-key-switch shares fuse into a ciphertext under a destination public key. These output operations are limited to synthetic-data arithmetic studies; privacy and production security require a reviewed protocol and parameterization.
 
 ## Execution, storage, and lifecycle terms
 
@@ -574,6 +567,5 @@ The model distinguishes the following pairs and groups:
 - local `digit_index` and stable `key_digit_index`;
 - process rank, device index, tensor `ndim`, slot index, and limb index;
 - gather, additive ciphertext reduction, and limb reconstruction;
-- cryptographic party and process rank;
 - hold and lease;
 - target, provider, NTT backend, communication backend, compiler backend, and Python build backend.

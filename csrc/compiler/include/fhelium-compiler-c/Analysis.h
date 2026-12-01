@@ -1,5 +1,4 @@
-// C API of the FHElium program analyses: evaluation-key requirements and link
-// plans.
+// C API of the FHElium program analyses: key-material uses and link plans.
 #ifndef FHELIUM_COMPILER_C_ANALYSIS_H
 #define FHELIUM_COMPILER_C_ANALYSIS_H
 
@@ -9,13 +8,14 @@
 extern "C" {
 #endif
 
-// Key requirements of the operations nested in `op`, one `callback` per
-// requirement: "relinearization", "conjugation", "rotation:<step>" for each
-// normalized rotation step in ascending order, and "role:<role>" for each
-// other key role.
-MLIR_CAPI_EXPORTED void fheliumRequiredKeys(MlirOperation op,
-                                            MlirStringCallback callback,
-                                            void* userData);
+// Depths at which the operations nested in `op` use its key materials, one
+// `callback` per (material symbol, depth) pair in ascending order (see
+// `fhelium::keyUses`).
+MLIR_CAPI_EXPORTED void fheliumKeyUses(MlirOperation op,
+                                       void (*callback)(MlirStringRef symbol,
+                                                        int64_t depth,
+                                                        void* userData),
+                                       void* userData);
 
 typedef struct {
   void* ptr;

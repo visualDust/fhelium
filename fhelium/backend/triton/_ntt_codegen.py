@@ -26,7 +26,10 @@ def compile_endpoint(source: str) -> Any:
         seeded_key_residue8,
     )
 
-    filename = f"<fhelium-ntt-{hashlib.sha256(source.encode()).hexdigest()}>"
+    digest = hashlib.sha256(source.encode()).hexdigest()
+    name = f"fhelium_endpoint_{digest[:12]}"
+    source = source.replace("def endpoint(", f"def {name}(", 1)
+    filename = f"<fhelium-ntt-{digest}>"
     linecache.cache[filename] = (
         len(source),
         None,
@@ -48,7 +51,7 @@ def compile_endpoint(source: str) -> Any:
         "seeded_key_residue8": seeded_key_residue8,
     }
     exec(compile(source, filename, "exec", dont_inherit=True), namespace)
-    function = namespace.pop("endpoint")
+    function = namespace.pop(name)
     alignment_independent, scalars = _parameter_policy(function)
     if knobs.runtime.interpret:
         return triton.jit(

@@ -1,9 +1,24 @@
-"""Rotation-step decomposition helpers."""
+"""Slot-rotation helpers: Galois elements of rotation steps and decompositions of steps into installed keys."""
 
 from __future__ import annotations
 
 from collections import deque
 from collections.abc import Mapping
+from functools import cache
+
+
+@cache
+def rotation_galois_element(ring_dimension: int, rotation_step: int) -> int:
+    r"""Return the Galois element $g$ of the automorphism that rotates slots by ``rotation_step``.
+
+    The slot convention is ``torch.roll(slots, shifts=rotation_step)``. Slot $i$ holds the evaluation at $\zeta^{5^i}$ with $\zeta=e^{i\pi/N}$, so the element is $g=5^{-r}\bmod 2N$ for $r=$ ``rotation_step``, and $\sigma_g:X\mapsto X^g$ acts on $\mathbb{Z}[X]/(X^N+1)$. Rotation keys, key-free rotations and prepared plaintext diagonals use this element.
+    """
+
+    from fhelium.native.wrapper import ckks_ops
+
+    return ckks_ops.rotation_galois_element(
+        ring_dimension.bit_length() - 1, int(rotation_step)
+    )
 
 
 def decompose_power_of_two_rotation(

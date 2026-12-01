@@ -162,7 +162,7 @@ def source_key(
 class Entry:
     """A loaded cache entry.
 
-    ``function`` runs the stored schedule on the call payloads followed by the constants that ``recipes`` describe (:func:`~._link.constant_tensors`), with their devices placed as the entry is loaded. ``execution`` is the device the entry was compiled for, whose device literals the stored module holds. ``locations`` maps material symbols to their ``(root, path)`` locations, or is None for an entry without them. :meth:`program` reads the pipelined module's bytecode.
+    ``function`` runs the stored schedule on the call payloads followed by the constants that ``recipes`` describe (:func:`~._link.constant_tensors`), with their devices placed as the entry is loaded. ``execution`` is the device the entry was compiled for, whose device literals the stored module holds. ``locations`` maps material symbols to their ``(root, path)`` locations, or is None for an entry without them. ``capture_safe`` records whether every instruction of the schedule may run in a captured Graph segment, so that a caller's Graph can cover its calls. :meth:`program` reads the pipelined module's bytecode.
     """
 
     key: str
@@ -173,6 +173,8 @@ class Entry:
     structure: Any
     locations: dict[str, tuple[str, list[tuple]]] | None
     execution: torch.device
+    kernel_provenance: dict[str, Any]
+    capture_safe: bool = False
 
     def program(self) -> bytes:
         return self.path.with_suffix(".mlirbc").read_bytes()
@@ -281,6 +283,8 @@ class DiskCache:
                 for symbol, (root, path) in locations.items()
             },
             torch.device(loaded.manifest["devices"]["execution"]),
+            record["kernel_provenance"],
+            bool(record.get("capture_safe", False)),
         )
 
     def store(
@@ -294,6 +298,7 @@ class DiskCache:
         states: Sequence[ValueState],
         structure: Any,
         locations: Mapping[str, tuple[str, Sequence[tuple]]] | None,
+        kernel_provenance: dict[str, Any],
     ) -> None:
         """Write the entry of ``function``, a planned schedule function whose Ciphertext payloads lie on ``device``; a schedule the artifact format does not accept is not stored."""
         from fhelium.native.artifact import (
@@ -309,6 +314,10 @@ class DiskCache:
         except ExportError:
             return
         parts, tensors = writer.build(device)
+        module = getattr(function, "_module", None)
+        capture_safe = module is not None and bool(
+            module.native.capture_safe(function._key[0])
+        )
         path = self._entry_path(key)
         path.parent.mkdir(parents=True, exist_ok=True)
         bytecode_path = path.with_suffix(".mlirbc")
@@ -324,6 +333,8 @@ class DiskCache:
                     "schema": SCHEMA,
                     "key": key,
                     "entry": name,
+                    "capture_safe": capture_safe,
+                    "kernel_provenance": kernel_provenance,
                     "recipes": [list(r) for r in recipes],
                     "states": [list(s) for s in states],
                     "structure": _encode_structure(structure),

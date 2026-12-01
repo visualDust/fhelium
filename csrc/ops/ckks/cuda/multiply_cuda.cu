@@ -29,17 +29,17 @@ void check_cuda_status(const cudaError_t status,
 
 template <typename scalar_t>
 __global__ void fused_scalar_kernel(
-    CudaTensorAccessor32<scalar_t, 3> d0,
-    CudaTensorAccessor32<scalar_t, 3> d1,
-    CudaTensorAccessor32<scalar_t, 3> d2,
-    const CudaTensorAccessor32<scalar_t, 3> lhs0,
-    const CudaTensorAccessor32<scalar_t, 3> lhs1,
-    const CudaTensorAccessor32<scalar_t, 3> rhs0,
-    const CudaTensorAccessor32<scalar_t, 3> rhs1,
+    RnsRowsAccessor32<scalar_t> d0,
+    RnsRowsAccessor32<scalar_t> d1,
+    RnsRowsAccessor32<scalar_t> d2,
+    const RnsRowsAccessor32<scalar_t> lhs0,
+    const RnsRowsAccessor32<scalar_t> lhs1,
+    const RnsRowsAccessor32<scalar_t> rhs0,
+    const RnsRowsAccessor32<scalar_t> rhs1,
     const CudaTensorAccessor32<scalar_t, 2> params) {
-  const int row = blockIdx.x;
+  const int row = blockIdx.z;
   const int coefficient = blockIdx.y * blockDim.x + threadIdx.x;
-  const int batch = blockIdx.z;
+  const int batch = blockIdx.x;
   if (coefficient >= lhs0.size(2)) return;
 
   const scalar_t modulus_lo = params[RNS_PARAM_MODULUS_LO][row];
@@ -70,17 +70,17 @@ void launch(const TwoComponentMultiplyInputs& inputs,
   check_cuda_status(
       cudaSetDevice(device), kOperation, "select the input CUDA device");
   auto stream = at::cuda::getCurrentCUDAStream(device);
-  const dim3 grid(inputs.lhs0.size(1),
+  const dim3 grid(inputs.lhs0.size(0),
                   (inputs.lhs0.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-                  inputs.lhs0.size(0));
+                  inputs.lhs0.size(1));
   fused_scalar_kernel<scalar_t><<<grid, kCudaBlockSize, 0, stream>>>(
-      FHELIUM_CUDA_ACCESSOR32(output.d0, scalar_t, 3),
-      FHELIUM_CUDA_ACCESSOR32(output.d1, scalar_t, 3),
-      FHELIUM_CUDA_ACCESSOR32(output.d2, scalar_t, 3),
-      FHELIUM_CUDA_ACCESSOR32(inputs.lhs0, scalar_t, 3),
-      FHELIUM_CUDA_ACCESSOR32(inputs.lhs1, scalar_t, 3),
-      FHELIUM_CUDA_ACCESSOR32(inputs.rhs0, scalar_t, 3),
-      FHELIUM_CUDA_ACCESSOR32(inputs.rhs1, scalar_t, 3),
+      FHELIUM_RNS_ROWS32(output.d0, scalar_t),
+      FHELIUM_RNS_ROWS32(output.d1, scalar_t),
+      FHELIUM_RNS_ROWS32(output.d2, scalar_t),
+      FHELIUM_RNS_ROWS32(inputs.lhs0, scalar_t),
+      FHELIUM_RNS_ROWS32(inputs.lhs1, scalar_t),
+      FHELIUM_RNS_ROWS32(inputs.rhs0, scalar_t),
+      FHELIUM_RNS_ROWS32(inputs.rhs1, scalar_t),
       FHELIUM_CUDA_ACCESSOR32(params, scalar_t, 2));
 }
 

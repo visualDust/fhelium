@@ -31,8 +31,8 @@ void launch_inverse_ntt_to_standard_indexed_cuda(
 
   int dim_block = kCudaBlockSize;
   const int ntt_block = std::min<int64_t>(kCudaBlockSize, N_half);
-  dim3 dim_grid_ntt(C, (N_half + kCudaBlockSize - 1) / kCudaBlockSize, B);
-  dim3 to_montgomery_grid(C, N / kCudaBlockSize, B);
+  dim3 dim_grid_ntt(B, (N_half + kCudaBlockSize - 1) / kCudaBlockSize, C);
+  dim3 to_montgomery_grid(B, N / kCudaBlockSize, C);
 
   // make the packed accessors.
   auto a_acc = FHELIUM_CUDA_ACCESSOR32(a, scalar_t, 3);

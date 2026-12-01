@@ -17,5 +17,7 @@ void fheliumRegisterCompilerPasses(void) {
 void fheliumRegisterBackendPasses(void) {
   fhelium::registerLowerCkksToRns();
   fhelium::registerHoistRotations();
+  fhelium::registerRecoverStructuredSums();
+  fhelium::registerGroupPlaintextOperands();
   fhelium::registerFHEliumRNSPasses();
 }

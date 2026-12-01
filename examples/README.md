@@ -46,6 +46,6 @@ build/cpp-example/ckks_matrix_vector
 
 See [Call the native library from C++](../docs/how-to/call-native-library-from-cpp.md) and [Deploy a compiled callable](../docs/how-to/deploy-compiled-callable.md).
 
-## Experimental scope
+## Bootstrapping input range
 
-Example 24 remains last and opt-in. The bootstrap example 09 does not establish an application's encrypted input range. The multiparty example uses synthetic data and throwaway keys; its output protocols have no supported privacy or production security guarantee. Read the linked tutorials before running them.
+The bootstrap example 09 does not establish an application's encrypted input range. Read the linked tutorial before running it.

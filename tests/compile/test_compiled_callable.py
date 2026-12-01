@@ -10,6 +10,7 @@ import textwrap
 import weakref
 from pathlib import Path
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
@@ -192,6 +193,32 @@ def _cache_source(root: Path) -> Path:
     return module
 
 
+def test_loaded_artifact_binds_keys_of_the_exported_layout(setup, tmp_path):
+    engine, secret, public, *_ = setup
+    exported = engine.create_rotation_key(1, secret, device=DEVICE)
+    x = engine.encrypt_message(
+        _message(engine, 1, DEVICE), public, depth=1, device=DEVICE
+    )
+
+    def rotate(value):
+        return engine.rotate_with_key(value, exported)
+
+    path = tmp_path / "rotate.fhelium"
+    fc.export(fc.compile(rotate, cache=False), path, signatures=[(x,)])
+    covering = engine.create_rotation_key(
+        1, secret, source_depth=1, device=DEVICE
+    )
+    with pytest.raises(ValueError, match="prime_ids: exported"):
+        fc.load(path, keys=[covering], device=DEVICE)
+    loaded = fc.load(path, keys=[exported], device=DEVICE)
+    shallow = engine.create_rotation_key(
+        1, secret, source_depth=2, device=DEVICE
+    )
+    with pytest.raises(ValueError, match="prime_ids: exported"):
+        loaded.bind_key(shallow)
+    _same(loaded(x), rotate(x))
+
+
 def test_source_cache_identity(setup, tmp_path):
     _cache_source(tmp_path)
     sys.path.insert(0, str(tmp_path))
@@ -345,7 +372,7 @@ def test_clear_recaptures_changed_constants(setup):
     _same(compiled(x), repeat(x))
 
 
-def test_rebinding_releases_replaced_materials_without_collection(
+def test_specializations_release_argument_materials_without_collection(
     setup, monkeypatch
 ):
     import gc
@@ -388,13 +415,101 @@ def test_rebinding_releases_replaced_materials_without_collection(
             weights.append(weakref.ref(replaced))
             del replaced, actual
         (specialization,) = compiled.specializations
-        bound = {id(value) for value in specialization.materials.values()}
-        assert [ref() is None for ref in weights] == [True, True, True, False]
+        assert all(ref() is None for ref in weights)
         assert prepared
-        assert all(ref() is None or id(ref()) in bound for ref in prepared)
+        assert all(ref() is None for ref in prepared)
     finally:
         if was_enabled:
             gc.enable()
+
+
+def test_released_argument_materials_free_memory_and_rebind(setup):
+    engine, _, _, rotation, x = setup
+    compiled = fc.compile(
+        lambda value, plain: _weighted(engine, rotation, value, plain),
+        cache=False,
+    )
+    plain = _plaintext(engine, _message(engine, 3), x.depth)
+    compiled(x, plain)
+    torch.cuda.synchronize()
+    held = torch.cuda.memory_allocated()
+    size = plain.data.untyped_storage().nbytes()
+    del plain
+    assert torch.cuda.memory_allocated() <= held - size
+
+    plain = _plaintext(engine, _message(engine, 4), x.depth)
+    _same(compiled(x, plain), _weighted(engine, rotation, x, plain))
+    (specialization,) = compiled.specializations
+    assert specialization.rebinds == 1
+
+
+@dataclass(frozen=True)
+class _Gain:
+    factor: int
+    label: str
+
+
+@dataclass(frozen=True)
+class _Layer:
+    index: int
+    weight: Any
+    gain: _Gain
+
+    def __post_init__(self):
+        _Layer.constructed += 1
+
+
+_Layer.constructed = 0
+
+
+def test_dataclass_arguments_key_only_read_fields(setup):
+    engine, _, _, _, x = setup
+
+    def layer_step(value, layer):
+        weighted = engine.multiply_plaintext(
+            engine.coefficient_domain_to_ntt_domain(value), layer.weight
+        )
+        return engine.multiply_integer_scalar(weighted, layer.gain.factor)
+
+    def listed_step(value, layer):
+        # A comprehension lies outside the cache's checked subset; the field
+        # reads are still attribute chains.
+        (weighted,) = [
+            engine.multiply_plaintext(
+                engine.coefficient_domain_to_ntt_domain(v), layer.weight
+            )
+            for v in (value,)
+        ]
+        return engine.multiply_integer_scalar(weighted, layer.gain.factor)
+
+    def whole_step(value, layer):
+        # Placing the argument in a container reads every field.
+        (item,) = [layer]
+        return layer_step(value, item)
+
+    compiled = fc.compile(layer_step, cache=False)
+    listed = fc.compile(listed_step, cache=False)
+    fallback = fc.compile(whole_step, cache=False)
+    layers = [
+        _Layer(
+            index,
+            _plaintext(engine, _message(engine, 10 + index), x.depth),
+            _Gain(factor, f"layer{index}"),
+        )
+        for index, factor in ((0, 2), (1, 2), (2, 3))
+    ]
+    constructed = _Layer.constructed
+    for layer in layers:
+        _same(compiled(x, layer), layer_step(x, layer))
+        _same(listed(x, layer), layer_step(x, layer))
+        fallback(x, layer)
+    assert _Layer.constructed == constructed
+    # Layers 0 and 1 differ in the unread index and label and in the
+    # weight contents; layer 2 changes the read factor.
+    first, second = compiled.specializations
+    assert first.rebinds == 1
+    assert len(listed.specializations) == 2
+    assert len(fallback.specializations) == 3
 
 
 def test_gradient_inputs_and_chained_graph_callables(setup):
@@ -473,10 +588,25 @@ def test_compile_threads_sizes_the_compilation_pool(monkeypatch):
         _warm._executor.cache_clear()
 
 
+def test_first_compiled_call_generates_missing_keys():
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    engine = Engine(Preset.slots8192_scale40_depth7, rng_seed=12)
+    a = engine.encrypt_message(_message(engine, 2))
+    b = engine.encrypt_message(_message(engine, 3))
+
+    def model(x, y):
+        return (x * y).roll(3)
+
+    result = fc.compile(model, cache=False)(a, b)
+
+    assert len(engine.keys) == 2
+    assert torch.equal(result.data, model(a, b).data)
+
+
 def test_operators_compile_to_eager_ciphertexts_and_report_keys():
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
-    from fhelium.values import EvaluationKeyRequirements
 
     engine = Engine(
         Preset.slots8192_scale40_depth7,
@@ -499,10 +629,26 @@ def test_operators_compile_to_eager_ciphertexts_and_report_keys():
         RotationKey.normalize_step(1 << i, ring_dimension=engine.ring_dimension)
         for i in range(slots.bit_length() - 1)
     }
-    assert requirements == EvaluationKeyRequirements(
-        rotation_steps=frozenset(steps), requires_relinearization=True
+    assert requirements.rotation_steps == steps
+    assert requirements.relinearization and not requirements.conjugation
+    # Each key is generated for the smallest depth at which the program uses
+    # it, whose Q basis on this chain contains those of the later uses.
+    keys = engine.create_keys(requirements, device=DEVICE)
+    for key in keys:
+        depths = (
+            requirements.rotations[key.rotation_step]
+            if isinstance(key, RotationKey)
+            else requirements.relinearization
+        )
+        rows = tuple(i for digit in key.digit_prime_ids for i in digit)
+        assert rows == engine.config.q_bases[min(depths)]
+    assert requirements.rotations[3] == {0}
+    assert all(
+        depths == {1}
+        for step, depths in requirements.rotations.items()
+        if step != 3
     )
-    engine.keys.update(engine.create_keys(requirements, device=DEVICE))
+    engine.keys.update(keys)
     for eager, result in zip(model(a, b), compiled(a, b), strict=True):
         assert (result.depth, result.scale) == (eager.depth, eager.scale)
         assert torch.equal(result.data, eager.data)
@@ -517,3 +663,135 @@ def test_operators_compile_to_eager_ciphertexts_and_report_keys():
     (specialization,) = compiled.specializations
     specialization.compiled.captured.module.operation.walk(visit)
     assert not names & {"fhelium_ckks.rotate", "fhelium_ckks.relinearize"}
+
+
+def _coefficients(engine, rotation, value, plain):
+    return engine.ntt_domain_to_coefficient_domain(
+        _weighted(engine, rotation, value, plain)
+    )
+
+
+def _layers(engine, rotation, inline):
+    @fc.compile(cache=False, inline=inline)
+    def layer(value, plain):
+        return _coefficients(engine, rotation, value, plain)
+
+    @fc.compile(cache=False)
+    def two_layers(value, first, second):
+        return layer(layer(value, first), second)
+
+    @fc.compile(cache=False)
+    def one_layer(value, plain):
+        return engine.add(layer(value, plain), layer(value, plain))
+
+    return layer, two_layers, one_layer
+
+
+def test_compiled_functions_share_a_called_specialization(setup, tmp_path):
+    engine, _, _, rotation, x = setup
+    weights = [
+        _plaintext(engine, _message(engine, seed), x.depth + level)
+        for seed, level in ((11, 0), (12, 1), (13, 0))
+    ]
+    once = _coefficients(engine, rotation, x, weights[0])
+    expected_two = _coefficients(engine, rotation, once, weights[1])
+    single = _coefficients(engine, rotation, x, weights[2])
+    expected_one = engine.add(single, single)
+    for inline, called in ((False, 2), (True, 0)):
+        layer, two_layers, one_layer = _layers(engine, rotation, inline)
+        for _ in range(2):
+            _same(two_layers(x, weights[0], weights[1]), expected_two)
+            _same(one_layer(x, weights[2]), expected_one)
+        # One specialization per input depth, shared by both callers.
+        assert len(layer.specializations) == called
+
+    _, _, one_layer = _layers(engine, rotation, False)
+    path = tmp_path / "outer.fhelium"
+    fc.export(one_layer, path, signatures=[(x, weights[2])])
+    loaded = fc.load(path, keys=[rotation], device=DEVICE)
+    _same(loaded(x, weights[2]), expected_one)
+
+
+def _batched_rows(engine, value, seed, groups=2, terms=3):
+    generator = torch.Generator().manual_seed(seed)
+    scale = (
+        engine.config.scale_at(value.depth + 1)
+        * float(engine.config.rescale_divisor(value.depth))
+        / value.scale
+    )
+    return [
+        engine.prepare_compressed_plaintext(
+            0.01
+            * torch.randn(
+                terms, 256, generator=generator, dtype=torch.float64
+            ).to(DEVICE),
+            depth=value.depth,
+            scale=scale,
+            polynomial_domain="ntt",
+            device=DEVICE,
+        )
+        for _ in range(groups)
+    ]
+
+
+def _terms(engine, public, seed, count=3):
+    return [
+        engine.coefficient_domain_to_ntt_domain(
+            engine.encrypt_message(
+                _message(engine, seed + t), public, device=DEVICE
+            )
+        )
+        for t in range(count)
+    ]
+
+
+def test_batched_plaintext_rows_match_eager(setup):
+    engine, _, public, _, _ = setup
+    terms = _terms(engine, public, 20)
+    rows = _batched_rows(engine, terms[0], 21)
+
+    def products(values):
+        return engine.sum_plaintext_product_groups(values, rows).unbind_batch()
+
+    compiled = fc.compile(products, cache=False)
+    for actual, expected in zip(compiled(terms), products(terms), strict=True):
+        _same(actual, expected)
+
+
+def test_unbound_batched_arguments_follow_each_call(setup):
+    engine, _, public, _, _ = setup
+    terms = _terms(engine, public, 30)
+    sets = [_batched_rows(engine, terms[0], seed) for seed in (31, 32)]
+
+    def products(values, rows):
+        return engine.sum_plaintext_product_groups(
+            values, [list(row.unbind_batch()) for row in rows]
+        )
+
+    compiled = fc.compile(products, cache=False)
+    for index in (0, 1, 0):
+        _same(compiled(terms, sets[index]), products(terms, sets[index]))
+    assert len(compiled.specializations) == 1
+
+
+def test_keys_that_do_not_cover_the_use_depth_are_rejected():
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    engine = Engine(
+        Preset.slots8192_scale40_depth7,
+        rng_seed=12,
+        allow_automatic_key_generation=False,
+    )
+    secret = engine.create_secret_key(device=DEVICE)
+    engine.set_secret_key(secret)
+    a = engine.encrypt_message(_message(engine, 2))
+    key = engine.create_rotation_key(1, secret, source_depth=2, device=DEVICE)
+    message = "rotation key for step 1 is used at depth 0"
+    with pytest.raises(ValueError, match=message):
+        engine.rotate_with_key(a, key)
+
+    def rotate(x, k):
+        return engine.rotate_with_key(x, k)
+
+    with pytest.raises(ValueError, match=message):
+        fc.compile(rotate, cache=False)(a, key)

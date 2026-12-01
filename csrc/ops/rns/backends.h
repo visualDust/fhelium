@@ -2,14 +2,17 @@
 
 #include <fhelium/rns.h>
 
+#include "weighted_sums.h"
+
 // Backend entry points behind the public functions of the same name.
 // The cpu namespace is compiled from cpu/ sources; the gpu namespace is
 // compiled from either cuda/ or hip/ sources.
 
 namespace fhelium::rns::cpu {
 decltype(::fhelium::rns::montgomery_mul) montgomery_mul;
-decltype(::fhelium::rns::montgomery_weighted_sums_out)
-    montgomery_weighted_sums_out;
+void montgomery_weighted_sums_out(const WeightedSumOperands& sums,
+                                  const at::Tensor& rns_params,
+                                  at::Tensor& out);
 decltype(::fhelium::rns::montgomery_mul_cyclic_compressed_out)
     montgomery_mul_cyclic_compressed_out;
 decltype(::fhelium::rns::montgomery_mul_contiguous_compressed_out)
@@ -20,8 +23,6 @@ decltype(::fhelium::rns::to_montgomery_) to_montgomery_;
 decltype(::fhelium::rns::from_montgomery_) from_montgomery_;
 decltype(::fhelium::rns::add_lazy_out) add_lazy_out;
 decltype(::fhelium::rns::montgomery_mul_out) montgomery_mul_out;
-decltype(::fhelium::rns::montgomery_weighted_sum_out)
-    montgomery_weighted_sum_out;
 decltype(::fhelium::rns::add_lazy_with_twice_modulus_out)
     add_lazy_with_twice_modulus_out;
 decltype(::fhelium::rns::sub_lazy_out) sub_lazy_out;
@@ -31,6 +32,8 @@ decltype(::fhelium::rns::negate_standard_out) negate_standard_out;
 decltype(::fhelium::rns::sum_standard_batch_out) sum_standard_batch_out;
 decltype(::fhelium::rns::montgomery_mul_row_scalars_standard_out)
     montgomery_mul_row_scalars_standard_out;
+decltype(::fhelium::rns::moddown_rescale_numerator_out)
+    moddown_rescale_numerator_out;
 decltype(::fhelium::rns::reduce_to_standard_) reduce_to_standard_;
 decltype(::fhelium::rns::center_residues_) center_residues_;
 decltype(::fhelium::rns::shift_residues_positive_) shift_residues_positive_;
@@ -45,8 +48,9 @@ decltype(::fhelium::rns::mixed_radix_basis_extend_to_montgomery_out)
 
 namespace fhelium::rns::gpu {
 decltype(::fhelium::rns::montgomery_mul) montgomery_mul;
-decltype(::fhelium::rns::montgomery_weighted_sums_out)
-    montgomery_weighted_sums_out;
+void montgomery_weighted_sums_out(const WeightedSumOperands& sums,
+                                  const at::Tensor& rns_params,
+                                  at::Tensor& out);
 decltype(::fhelium::rns::montgomery_mul_cyclic_compressed_out)
     montgomery_mul_cyclic_compressed_out;
 decltype(::fhelium::rns::montgomery_mul_contiguous_compressed_out)
@@ -57,8 +61,6 @@ decltype(::fhelium::rns::to_montgomery_) to_montgomery_;
 decltype(::fhelium::rns::from_montgomery_) from_montgomery_;
 decltype(::fhelium::rns::add_lazy_out) add_lazy_out;
 decltype(::fhelium::rns::montgomery_mul_out) montgomery_mul_out;
-decltype(::fhelium::rns::montgomery_weighted_sum_out)
-    montgomery_weighted_sum_out;
 decltype(::fhelium::rns::add_lazy_with_twice_modulus_out)
     add_lazy_with_twice_modulus_out;
 decltype(::fhelium::rns::sub_lazy_out) sub_lazy_out;
@@ -68,6 +70,8 @@ decltype(::fhelium::rns::negate_standard_out) negate_standard_out;
 decltype(::fhelium::rns::sum_standard_batch_out) sum_standard_batch_out;
 decltype(::fhelium::rns::montgomery_mul_row_scalars_standard_out)
     montgomery_mul_row_scalars_standard_out;
+decltype(::fhelium::rns::moddown_rescale_numerator_out)
+    moddown_rescale_numerator_out;
 decltype(::fhelium::rns::reduce_to_standard_) reduce_to_standard_;
 decltype(::fhelium::rns::center_residues_) center_residues_;
 decltype(::fhelium::rns::shift_residues_positive_) shift_residues_positive_;

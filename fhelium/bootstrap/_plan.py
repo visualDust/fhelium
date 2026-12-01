@@ -16,7 +16,7 @@ from fhelium.algorithms.polynomial import (
     EvenChebyshevPlan,
     RecursiveChebyshevPlan,
 )
-from fhelium.bootstrap._modulus_raise import Centered, Encapsulated
+from fhelium.bootstrap._modulus_raise import Encapsulated
 from fhelium.bootstrap.periodic import CosineDoubleAngle, CosineExpansion
 from fhelium.utils.rotation import decompose_signed_power_of_two_rotation
 from fhelium.values import EvaluationKeyRequirements, RotationKey
@@ -29,6 +29,9 @@ _PROFILES: dict[str, tuple[int, int, int, str]] = {
     "8/28": (8, 28, 2, "independent"),
     "8/28-s2c3": (8, 28, 3, "independent"),
 }
+
+DEFAULT_INTERMEDIATE_WEIGHT = 48
+"""Intermediate secret weight of the default :class:`Encapsulated` raise."""
 
 
 @dataclass(frozen=True)
@@ -43,14 +46,20 @@ class BootstrapStage:
 
 @dataclass(frozen=True)
 class BootstrapPlan:
-    r"""Full-slot bootstrap composition for one CKKS configuration.
+    r"""Bootstrap composition for one CKKS configuration and message period.
 
-    The refresh evaluates, in order: modulus raise from ``source_depth`` to
-    ``raise_target_depth``; CoeffsToSlots stages $C$; multiplication by the
+    The message has period $n$ (``slots``) in the $S=N/2$ slots:
+    $m_i=m_{i\bmod n}$, so its plaintext is a polynomial in $Y=X^{N/(2n)}$;
+    $n=S$ is the full-slot case. The refresh evaluates, in order: modulus
+    raise from ``source_depth`` to ``raise_target_depth``; for $n<S$, the
+    SubSum $x\leftarrow x+\operatorname{Rot}_r(x)$ for each step $r$ of
+    ``sub_sum_steps`` $=(n,2n,\ldots,S/2)$, which keeps depth and maps the
+    raised polynomial $a$ to $(S/n)\,a'$, where $a'$ keeps the coefficients
+    of $a$ at powers of $Y$; CoeffsToSlots stages $C$ over $n$ slots; multiplication by the
     normalization factor $1/S$ ($S=N/2$; one depth, or none when folded into the
     last stage and ``normalization_factor`` is one);
     real/imaginary split by conjugation; EvalMod ``eval_mod`` on each branch;
-    merge with the monomial $X^{S}$; SlotsToCoeffs stages $T$. With
+    merge with the monomial $X^{S}$; SlotsToCoeffs stages $T$ over $n$ slots. With
     $\Delta_0=$ ``input_scale``, source basis product $q_b$ and EvalMod bound
     $B$, the transforms carry the factors
     $\alpha_C=\Delta_0/(q_bD)$ and $\alpha_T=q_b/(2\Delta_0)$ where $D=B$ when
@@ -58,7 +67,12 @@ class BootstrapPlan:
     raised coefficient vector at scale $\Delta_0$,
     $w=\Delta_0C(a)/(Sq_b)$, $r_R=2\Re w$, $r_I=2\Im w$, and
     $\rho(r)=\sin(\pi r)/\pi$, the idealized result is
-    $\alpha_TT(\rho(r_R)+i\rho(r_I))$. ``message_domain="real"`` evaluates only
+    $\alpha_TT(\rho(r_R)+i\rho(r_I))$. For $n<S$, $C$ and $T$ are the
+    $n$-slot transforms ($T(C(x))=nx$) applied to each period, $a$ is
+    replaced by the SubSum output $(S/n)a'$, and $1/S$ remains the complete
+    normalization; the output again has period $n$. An input without period
+    $n$ is refreshed as the average of its $S/n$ blocks
+    $\frac{n}{S}\sum_j m_{i+jn}$. ``message_domain="real"`` evaluates only
     $r_R$ and reconstructs $z+\bar z$ after a modified first STC stage.
 
     The raised value satisfies $a=m+q_bI$ with integer overflow polynomial $I$;
@@ -93,11 +107,26 @@ class BootstrapPlan:
     slots_to_coeffs_plan: Any
     target_scales: tuple[float, ...]
     normalization_factor: float = 1.0
-    modulus_raise: Any = field(default_factory=Centered)
+    modulus_raise: Any = field(
+        default_factory=lambda: Encapsulated(
+            intermediate_weight=DEFAULT_INTERMEDIATE_WEIGHT
+        )
+    )
     message_domain: Literal["complex", "real"] = "complex"
     batch_branches: bool = True
     compress_diagonals: bool = True
     basis_conversion: Literal["exact", "crt", "normalized_crt"] = "exact"
+    sub_sum_steps: tuple[int, ...] = ()
+
+    @property
+    def slots(self) -> int:
+        """Message period $n$: the slot count of the transforms."""
+        return self.coeffs_to_slots[0].slots
+
+    @property
+    def num_slots(self) -> int:
+        """Ciphertext slot count $S=n\\,2^{|\\mathrm{sub\\_sum\\_steps}|}$."""
+        return self.slots << len(self.sub_sum_steps)
 
     @property
     def cts_depth(self) -> int:
@@ -177,8 +206,15 @@ class BootstrapPlan:
 
     @property
     def required_rotations(self) -> tuple[int, ...]:
-        r"""Normalized signed $\operatorname{Rot}_r$ steps of both transforms."""
-        steps = set()
+        r"""Normalized signed $\operatorname{Rot}_r$ steps of SubSum and both transforms.
+
+        A transform step is reduced modulo the period $n$ to $[-n/2,n/2)$,
+        which rotates an $n$-periodic message identically.
+        """
+        steps = {
+            RotationKey.normalize_step(step, ring_dimension=2 * self.num_slots)
+            for step in self.sub_sum_steps
+        }
         for stages, plan in (
             (self.coeffs_to_slots, self.coeffs_to_slots_plan),
             (self.slots_to_coeffs, self.slots_to_coeffs_plan),
@@ -206,7 +242,7 @@ class BootstrapPlan:
             "signed_power_of_two_with_baby_steps",
         }:
             raise ValueError(f"Unknown rotation key strategy {strategy!r}")
-        slots = self.coeffs_to_slots[0].slots
+        slots = self.num_slots
         steps = {
             digit
             for step in self.required_rotations
@@ -222,7 +258,7 @@ class BootstrapPlan:
                     for stage in stages:
                         steps.update(
                             RotationKey.normalize_step(
-                                step, ring_dimension=2 * slots
+                                step, ring_dimension=2 * stage.slots
                             )
                             for step in babies(stage)
                         )
@@ -232,11 +268,49 @@ class BootstrapPlan:
     def key_requirements(
         self, strategy: str = "all_required"
     ) -> EvaluationKeyRequirements:
-        """Rotation, relinearization and conjugation capabilities of the plan."""
+        """Rotation, relinearization and conjugation keys of the plan and the depths at which the refresh uses them.
+
+        Rotations are the steps of ``strategy`` (:meth:`key_steps`) at the input depth of each transform's baby and giant rotations; a custom transform evaluator without declared rotation depths uses depth 0. Relinearization follows the depths that the modular reduction declares, or depth 0, and conjugation the reduction input depth, plus the output depth for real messages. The encapsulation keys of the modulus raise are generated by :func:`fhelium.bootstrap.create_evaluation_keys` and are not listed.
+        """
+        from fhelium.bootstrap._keys import (
+            _consumers,
+            _declared_relinearization_depths,
+        )
+
+        bound = _Bound(None, self)
+        consumers, reduction_start, _ = _consumers(bound, strategy)
+        slots = self.num_slots
+        rotations: dict[int, set[int]] = {}
+        for depth, offsets, _, direct in consumers:
+            for offset in offsets:
+                steps = (
+                    (offset,)
+                    if offset in direct
+                    else decompose_signed_power_of_two_rotation(offset, slots)
+                )
+                for step in steps:
+                    rotations.setdefault(
+                        RotationKey.normalize_step(
+                            step, ring_dimension=2 * slots
+                        ),
+                        set(),
+                    ).add(0 if depth is None else depth)
+        relinearization = (
+            _declared_relinearization_depths(bound, input_depth=reduction_start)
+            or (0,)
+            if self.eval_mod.requires_relinearization
+            else ()
+        )
         return EvaluationKeyRequirements(
-            rotation_steps=frozenset(self.key_steps(strategy)),
-            requires_relinearization=self.eval_mod.requires_relinearization,
-            requires_conjugation=True,
+            rotations={
+                step: frozenset(depths) for step, depths in rotations.items()
+            },
+            relinearization=frozenset(relinearization),
+            conjugation=frozenset(
+                (reduction_start, self.output_depth)
+                if self.message_domain == "real"
+                else (reduction_start,)
+            ),
         )
 
 
@@ -303,13 +377,14 @@ def plan(
     coeffs_to_slots_plan: Any = None,
     slots_to_coeffs_plan: Any = None,
     giant_step_reduction: Literal["aggregate", "independent"] | None = None,
-    product_implementation: str | None = "auto",
+    product_implementation: str | None = None,
     product_chunk_size: int | None = 16,
     batch_branches: bool = True,
     compress_diagonals: bool = True,
     input_scale: float | None = None,
     target_scales: tuple[float, ...] | None = None,
     basis_conversion: Literal["exact", "crt", "normalized_crt"] | None = None,
+    slots: int | None = None,
 ) -> BootstrapPlan:
     r"""Construct the default plan of a cosine EvalMod profile for ``engine``'s chain.
 
@@ -330,10 +405,32 @@ def plan(
     STC stages, ``basis_conversion="normalized_crt"``, ``input_scale`` equal to
     $\Delta_L$, and target scales that hold EvalMod near its product fixed
     point; it consumes 16 depths. Other profiles use
-    ``basis_conversion="exact"``. ``intermediate_weight=h`` selects
-    :class:`Encapsulated` with intermediate secret weight $h$; otherwise the
-    raise is :class:`Centered`. Keyword arguments replace individual choices;
-    ``dataclasses.replace`` on the result changes any field afterwards.
+    ``basis_conversion="exact"``. The raise is :class:`Encapsulated` with
+    intermediate secret weight $h$ given by ``intermediate_weight``
+    (default 48), which bounds the overflow polynomial by
+    $|I|\le(h+1)/2$ for any main secret; the security of this
+    construction depends on the sparse intermediate secret and its two
+    published encapsulation keys. ``modulus_raise=Centered()`` raises under
+    the main secret $s$ with $|I|\le(\lVert s\rVert_1+1)/2$ and needs no
+    encapsulation keys; it suits a main secret whose weight keeps $|I|+1$
+    within the profile's $B$, such as a sparse $s$, or ``"7/44"`` with
+    $B=1024$. A uniform ternary $s$ gives coefficients of $I$ of order
+    $\sqrt{N/18}$, which exceed $B=33$ at practical ring dimensions.
+    ``product_implementation`` names the weighted-product implementation of
+    the linear transforms; ``None`` selects the native kernel. The default
+    ``product_chunk_size=16`` sets the terms per launch and takes effect only
+    when the Triton implementation is named.
+    ``slots`` declares the message period $n$, a power of two dividing
+    ``engine.num_slots`` (default). The input must satisfy $m_i=m_{i\bmod n}$;
+    the refresh prepends $\log_2(S/n)$ SubSum rotations at the raise target
+    depth, keeps the CoeffsToSlots and SlotsToCoeffs stage counts and depth
+    consumption, and evaluates each stage over $n$ slots. The output has
+    period $n$. An input without that period is refreshed as the average of
+    its $S/n$ blocks of $n$ slots. Each period needs its own plan, and
+    :func:`fhelium.bootstrap.create_evaluation_keys` adds only the keys
+    missing from the supplied inventory.
+    Keyword arguments replace individual choices; ``dataclasses.replace``
+    on the result changes any field afterwards.
     """
 
     try:
@@ -345,11 +442,14 @@ def plan(
             f"Unknown cosine bootstrap preset {preset!r}"
         ) from None
     config = engine.config
-    slots, generator = engine.num_slots, engine.galois_generator
-    if generator != 5:
-        # Generator-3 slots conjugate odd orbit positions of the generator-5
-        # order, which no slot-linear CoeffsToSlots map reproduces.
-        raise ValueError("Full-slot bootstrapping requires galois_generator=5")
+    num_slots = engine.num_slots
+    period = num_slots if slots is None else slots
+    if period <= 0 or period & (period - 1) or num_slots % period:
+        raise ValueError(
+            f"slots must be a power of two dividing {num_slots}, got {slots!r}"
+        )
+    log_period = period.bit_length() - 1
+    sparse = period < num_slots
     folded = preset in {"3/30", "3/38"}
     if basis_conversion is None:
         basis_conversion = "normalized_crt" if preset == "3/38" else "exact"
@@ -403,7 +503,19 @@ def plan(
     if coeffs_to_slots_plan is None:
         forward_steps = {"coeffs_to_slots_stage_0": 2048}
         schedule = "auto"
-        if folded:
+        if sparse:
+            # Stage i spans layers [start, start+w) from the top stride down.
+            forward_steps = {}
+            remaining = log_period
+            for index, width in enumerate(
+                _balanced_layer_groups(log_period, 4 if folded else 2)
+            ):
+                remaining -= width
+                forward_steps[f"coeffs_to_slots_stage_{index}"] = 1 << (
+                    remaining + (width + int(index != 0) + 1) // 2
+                )
+            schedule = "group_major" if folded else "auto"
+        elif folded:
             remaining = config.logN - 1
             forward_steps = {}
             for index, width in enumerate(_balanced_layer_groups(remaining, 4)):
@@ -419,27 +531,40 @@ def plan(
             rotation_schedule=schedule,
         )
     if slots_to_coeffs_plan is None:
-        inverse_steps = (
-            {"slots_to_coeffs_stage_1": 4096}
-            if inverse_stages == 2
-            else {
-                "slots_to_coeffs_stage_0": 8,
-                "slots_to_coeffs_stage_1": 256,
-                "slots_to_coeffs_stage_2": 4096,
-            }
-        )
+        if sparse:
+            # Stage i spans layers [start, start+w); the last one wraps
+            # modulo n and has 2^w rather than 2^(w+1)-1 diagonals.
+            inverse_steps = {}
+            start = 0
+            groups = _balanced_layer_groups(log_period, inverse_stages)
+            for index, width in enumerate(groups):
+                last = index == len(groups) - 1
+                inverse_steps[f"slots_to_coeffs_stage_{index}"] = 1 << (
+                    start + (width if last else width + 1) // 2
+                )
+                start += width
+        else:
+            inverse_steps = (
+                {"slots_to_coeffs_stage_1": 4096}
+                if inverse_stages == 2
+                else {
+                    "slots_to_coeffs_stage_0": 8,
+                    "slots_to_coeffs_stage_1": 256,
+                    "slots_to_coeffs_stage_2": 4096,
+                }
+            )
         slots_to_coeffs_plan = BsgsPlan(
             **common, baby_steps_by_transform=inverse_steps
         )
     cts = radix2_dft(
-        slots,
+        period,
         direction="coeffs_to_slots",
         stages=4 if folded else 2,
-        generator=generator,
         scale=scale / structural / eval_mod.fused_input_divisor,
         scale_stage=-1 if folded else None,
     )
-    normalization = 1.0 / slots
+    # 1/n of the n-slot inverse times n/S of the SubSum gain.
+    normalization = 1.0 / num_slots
     if folded:
         last = cts[-1]
         cts = (
@@ -447,21 +572,21 @@ def plan(
             replace(
                 last,
                 diagonals={
-                    k: np.asarray(v) / slots for k, v in last.diagonals.items()
+                    k: np.asarray(v) / num_slots
+                    for k, v in last.diagonals.items()
                 },
             ),
         )
         normalization = 1.0
     stc = radix2_dft(
-        slots,
+        period,
         direction="slots_to_coeffs",
         stages=inverse_stages,
-        generator=generator,
         scale=structural / (2.0 * scale),
     )
     if message_domain == "real":
         # T(Ha) with H[0]=1/2 keeps the constant coefficient once in z+conj(z).
-        mask = np.ones(slots)
+        mask = np.ones(period)
         mask[0] = 0.5
         first = stc[0]
         stc = (
@@ -489,11 +614,18 @@ def plan(
             else tuple(float(x) for x in target_scales)
         ),
         normalization_factor=normalization,
-        modulus_raise=Centered() if modulus_raise is None else modulus_raise,
+        modulus_raise=(
+            Encapsulated(intermediate_weight=DEFAULT_INTERMEDIATE_WEIGHT)
+            if modulus_raise is None
+            else modulus_raise
+        ),
         message_domain=message_domain,
         batch_branches=batch_branches,
         compress_diagonals=compress_diagonals,
         basis_conversion=basis_conversion,
+        sub_sum_steps=tuple(
+            period << j for j in range((num_slots // period).bit_length() - 1)
+        ),
     )
     if result.output_depth > source_depth:
         raise ValueError(

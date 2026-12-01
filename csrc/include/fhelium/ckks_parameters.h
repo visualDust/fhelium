@@ -98,8 +98,13 @@ struct KeyLayout {
 /// key rows k(q + p), then p, where k is the number of greedy runs below P.
 /// The digits are k consecutive runs of the active rows that minimize the
 /// largest run product.
-FHELIUM_API KeyLayout plan_key_layout(c10::ArrayRef<int64_t> moduli,
-                                      c10::ArrayRef<int64_t> q_prime_ids);
+/// Auxiliary primes are also drawn from outside `excluded_prime_ids`; a key
+/// whose P avoids the next depth's basis supports a key switch fused with the
+/// rescale into that basis.
+FHELIUM_API KeyLayout
+plan_key_layout(c10::ArrayRef<int64_t> moduli,
+                c10::ArrayRef<int64_t> q_prime_ids,
+                c10::ArrayRef<int64_t> excluded_prime_ids);
 
 /// Returns the maximum bit width of the complete modulus in the built-in
 /// security table, or no value when no row matches.

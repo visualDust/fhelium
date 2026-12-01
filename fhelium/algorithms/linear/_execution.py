@@ -110,8 +110,10 @@ def _encode_diagonal(
                     "Prepare Bootstrap core materials before CUDA Graph capture"
                 )
     values = np.roll(diagonal, -giant)
+    if not compress and values.size < engine.num_slots:
+        values = np.tile(values, engine.num_slots // values.size)
     period = _slot_period(values) if compress else values.size
-    if period < values.size:
+    if period < engine.num_slots:
         plaintext = engine.prepare_compressed_plaintext(
             torch.as_tensor(
                 values[:period], dtype=torch.complex128, device=device
@@ -163,15 +165,21 @@ def _apply_linear_transform(
     """
 
     engine = arithmetic.engine
-    if not stages or any(stage.slots != engine.num_slots for stage in stages):
-        raise ValueError('linear transform has the wrong slot count')
+    if not stages or any(engine.num_slots % stage.slots for stage in stages):
+        raise ValueError('linear transform slots must divide the slot count')
 
     def rotate_with_keys(value: Ciphertext, step: int) -> Ciphertext:
-        """Execute the primitive references selected for this stage."""
+        """Execute the primitive references selected for this stage.
+
+        A step of a stage with period $n$ is reduced to $[-n/2,n/2)$, which
+        rotates an $n$-periodic value identically.
+        """
         return _rotate_bound_path(
             engine,
             value,
-            step,
+            RotationKey.normalize_step(
+                step, ring_dimension=2 * transform.slots
+            ),
             rotation_paths=stage_paths,
             basis_conversion=getattr(evaluator, "basis_conversion", None)
             or arithmetic.basis_conversion,

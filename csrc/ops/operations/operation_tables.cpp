@@ -953,8 +953,8 @@ reconstruction_table_set(const at::Tensor& parameters,
 }
 
 std::tuple<std::vector<std::string>, std::vector<at::Tensor>>
-embedding_table_set(int64_t log_n, int64_t generator, c10::Device device) {
-  auto [pre, post] = slot_permutations(log_n, generator);
+embedding_table_set(int64_t log_n, c10::Device device) {
+  auto [pre, post] = slot_permutations(log_n);
   const auto n = int64_t{1} << log_n;
   return {{"pre", "post", "twister", "skewer"},
           {pre.to(device),
@@ -967,10 +967,9 @@ std::tuple<std::vector<std::string>, std::vector<at::Tensor>>
 periodic_table_set(const at::Tensor& parameters,
                    c10::IntArrayRef moduli,
                    int64_t log_n,
-                   int64_t period,
-                   int64_t generator) {
+                   int64_t period) {
   const auto device = parameters.device();
-  const auto extent = periodic_extent(period, log_n, generator);
+  const auto extent = periodic_extent(period, log_n);
   int64_t log_extent = 0;
   while ((int64_t{1} << log_extent) < extent) ++log_extent;
   auto [even, odd, twiddles] = fhelium::ntt::subring_indexed_radix2_plan(
@@ -987,7 +986,7 @@ periodic_table_set(const at::Tensor& parameters,
            "even_indices",
            "odd_indices",
            "twiddles"},
-          {periodic_slot_positions(extent, generator).to(device),
+          {periodic_slot_positions(extent).to(device),
            slot_twist(extent, false, device),
            at::tensor(twice, at::TensorOptions().dtype(at::kLong))
                .to(device, parameters.scalar_type()),

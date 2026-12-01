@@ -45,9 +45,9 @@ $$
 \Delta(a)=\Delta(b)
 $$
 
-with binary64 equality, together with equal shape, component count, polynomial domain, modulus basis, residue representation, and prime IDs. A scale difference of one unit in the last place violates this requirement. The caller supplies compatible operands to `add`, `subtract`, and `sum_ciphertexts`; Tensor dispatch does not align scales, depths, or keys. Binary64 expression order is observable, so branches that will be added use a common scale calculation history.
+with binary64 equality, together with broadcasting batch shapes and equal component count, polynomial domain, modulus basis, residue representation, and prime IDs. A scale difference of one unit in the last place violates this requirement. The caller supplies compatible operands to `add`, `subtract`, and `sum_ciphertexts`; Tensor dispatch does not align scales, depths, or keys. Binary64 expression order is observable, so branches that will be added use a common scale calculation history.
 
-`add_plaintext` adds a prepared plaintext to ciphertext component zero and preserves the later components. The operands match in depth, actual scale, prime rows, modulus basis, and polynomial domain. The plaintext uses Montgomery residues; the ciphertext uses standard residues in coefficient domain or Montgomery residues in NTT domain. An unbatched prepared plaintext may broadcast over a ciphertext batch; a batched plaintext has the ciphertext batch shape.
+`add_plaintext` adds a prepared plaintext to ciphertext component zero and preserves the later components. The operands match in depth, actual scale, prime rows, modulus basis, and polynomial domain. The plaintext uses Montgomery residues; the ciphertext uses standard residues in coefficient domain or Montgomery residues in NTT domain. The plaintext and ciphertext batch shapes broadcast as described in [Value model and identity](value-model-and-identity.md).
 
 `add(a, b)` returns a new value; `add_(a, b)` updates the left operand's storage.
 
@@ -134,7 +134,7 @@ flowchart LR
     MUL --> T --> RELIN --> R --> O
 ```
 
-`multiply` requires two components on each input, matching state, NTT domain, Montgomery residues, and the Q basis. It returns a three-component NTT ciphertext at the product scale. Ciphertext-plaintext and ciphertext-ciphertext multiplication share the multiplication domain and differ in component convolution and subsequent key requirements.
+`multiply` requires two components on each input, matching state, NTT domain, Montgomery residues, and the Q basis. It returns a three-component NTT ciphertext at the product scale whose batch shape is the broadcast of the two input batch shapes. Ciphertext-plaintext and ciphertext-ciphertext multiplication share the multiplication domain and differ in component convolution and subsequent key requirements.
 
 ## Relinearization is a specialized key switch
 
@@ -258,7 +258,7 @@ sequenceDiagram
     Engine-->>App: rotated two-component ciphertext
 ```
 
-`rotate_with_key` consumes a CT2 Q ciphertext in either arithmetic state. `rotate_many_with_keys` applies several rotation keys to one input; with hoisting, the outputs share key-switch preparation and each output equals the corresponding independent rotation. `sum_rotations` adds rotated values with one rounded quotient of their key products. The default output state of these operations, and of `switch_key` and `conjugate`, is `(coefficient, standard)`; `output_domain="ntt"` returns the equivalent `(ntt, montgomery)` result. `rotate_by_step` and `rotate_many_by_steps` return `(coefficient, standard)`. Every rotation preserves depth, active Q rows, component count, and actual scale; each output still needs its own automorphism, key products, and ModDown.
+`rotate_with_key` consumes a CT2 Q ciphertext in either arithmetic state. `rotate_many_with_keys` applies several rotation keys to one input; with hoisting, the outputs share key-switch preparation and each output equals the corresponding independent rotation. `sum_rotations` adds rotated values with one rounded quotient of their key products. The default output state of these operations, and of `switch_key` and `conjugate`, is `(coefficient, standard)`; `output_domain="ntt"` returns the equivalent `(ntt, montgomery)` result. `rotate_by_step` and `rotate_many_by_steps` return `(coefficient, standard)`. Every rotation preserves depth, active Q rows, component count, and actual scale; each output still needs its own automorphism, key products, and ModDown. `real` returns $\Re z=(z+\bar z)/2$ from one conjugation and one addition, and `real_imag` returns $(\Re z,\Im z)$ from one shared conjugation with $\Im z=X^{3N/2}(z-\bar z)/2$; the factor $1/2$ is the recorded actual scale $2\Delta$, so both preserve depth and active Q rows. Here $X^{N/2}$ multiplies every slot by $i$.
 
 ## State requirements by operation
 

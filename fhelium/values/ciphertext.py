@@ -14,6 +14,7 @@ from fhelium.values.state import (
     PolynomialDomain,
     ResidueRepresentation,
 )
+from fhelium.values.keys import SeedSpec
 from fhelium.values.tensor_resident import TensorResident
 from fhelium.values._validation import (
     validate_integral_tensor,
@@ -78,9 +79,13 @@ class Ciphertext(TensorResident):
         _engine: Engine | None = field(default=None, init=False)
         _pending: Pending | None = field(default=None, init=False)
         _shadow: torch.Tensor = field(init=False)
+        _uniform_seed: (
+            tuple[torch.Tensor, SeedSpec, torch.Tensor, int] | None
+        ) = field(default=None, init=False)
     else:
         _engine = None
         _pending = None
+        _uniform_seed = None
 
     data: torch.Tensor
     depth: int
@@ -367,6 +372,26 @@ class Ciphertext(TensorResident):
         """Return a metadata-equivalent ciphertext with independent storage."""
 
         return self._with_resident_tensors((self.data.clone(),))
+
+    @property
+    def uniform_seed(self) -> tuple[torch.Tensor, SeedSpec] | None:
+        r"""Seed rows and generator from which $c_1$ is generated, while ``data`` still holds that expansion.
+
+        A secret-key encryption (:meth:`Engine.encrypt <fhelium.eager.Engine.encrypt>` with ``secret_key``) in the NTT domain sets $c_1$ to the expansion of int64 seed rows ``[batch, 6]`` $(w_0,\ldots,w_3,\mathrm{id},b)$ for flattened batch index $b$, under the :class:`~fhelium.values.SeedSpec` of its rows, as for a key-switching key. Serialization then stores $c_0$ and the seed rows. Any operation result, copy or in-place update of ``data`` holds an ordinary ciphertext, for which this is ``None``.
+        """
+
+        recorded = self._uniform_seed
+        if recorded is None:
+            return None
+        rows, spec, data, version = recorded
+        if data is not self.data or data._version != version:
+            return None
+        return rows, spec
+
+    def _record_uniform_seed(self, rows: torch.Tensor, spec: SeedSpec) -> None:
+        """Record that $c_1$ of the current ``data`` is the expansion of ``rows``."""
+
+        self._uniform_seed = (rows, spec, self.data, self.data._version)
 
     def with_data(self, data: torch.Tensor) -> Ciphertext:
         """Construct the same semantic layout around replacement storage.

@@ -147,10 +147,16 @@ class CalledSchedule:
     def schedule(self) -> Schedule:
         return self.function.schedule
 
-    def runner(self) -> Any:
-        # The caller's arena buffers stay live across the call, so the callee
-        # keeps its temporaries in a private arena.
-        return self.function.runner(private=True)
+    def runner(self, arena: Any = None) -> Any:
+        """The Runner that the caller's Runner calls; ``arena`` is the caller's shared Arena, or None for a caller with a private arena.
+
+        A separately compiled function (one with ``shared_runner``) shares the caller's Arena, above the caller's buffers, which stay live across the call; other callees keep their temporaries in a private arena.
+        """
+        function = self.function
+        shared = getattr(function, "shared_runner", None)
+        if arena is not None and shared is not None:
+            return shared(arena)
+        return function.runner(private=True)
 
 
 @dataclass(frozen=True)
@@ -685,7 +691,7 @@ def _realize(
     return code.build(
         kernels,
         [
-            cast(CalledSchedule, schedule.objects[index]).runner()
+            cast(CalledSchedule, schedule.objects[index]).runner(arena)
             for index in calls
         ],
         [buffer for buffer, _ in bound],

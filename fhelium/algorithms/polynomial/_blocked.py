@@ -7,10 +7,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import math
 
+import torch
+
 from fhelium.values import EvaluationKeySet, Ciphertext, RelinearizationKey
 from fhelium.algorithms._arithmetic import (
     Arithmetic,
+    _cached_constant,
     _prepare_scalar,
+    _store_constant,
 )
 from fhelium.algorithms.polynomial._approximation import (
     Polynomial,
@@ -123,35 +127,6 @@ def _plan(polynomial: Polynomial, baby_step: int | None) -> _BlockSchedule:
     )
 
 
-def _common_product_scale(scales: tuple[float, ...], preferred: float) -> float:
-    r"""Choose a common binary64 product scale for coefficient encoding.
-
-    Retain ``preferred`` when every ``s * (preferred / s)`` rounds back to it.
-    Otherwise choose the smallest non-power-of-two operand significand and
-    a nearby power-of-two exponent. For significands ``a > m``, division
-    error multiplied by the operand is strictly below half an ulp of the
-    interior target ``m * 2**e``. Equal significands and power-of-two
-    operands give exact exponent shifts. Scales and quotients remain normal
-    in the supported plaintext encoding range; no neighboring-float search
-    or ciphertext metadata adjustment is performed.
-    """
-    if all(scale * (preferred / scale) == preferred for scale in scales):
-        return preferred
-    significands = tuple(math.frexp(scale)[0] for scale in scales)
-    significand = min((m for m in significands if m != 0.5), default=0.5)
-    exponent = math.frexp(preferred)[1]
-    common = math.ldexp(significand, exponent)
-    if common < preferred / math.sqrt(2.0):
-        common *= 2.0
-    elif common > preferred * math.sqrt(2.0):
-        common *= 0.5
-    if not all(scale * (common / scale) == common for scale in scales):
-        raise ValueError(
-            'coefficient scales cannot form one common product scale'
-        )
-    return common
-
-
 @dataclass(frozen=True)
 class BlockedChebyshevPlan:
     r"""Evaluate $P(x)=\sum_j A_j(x)T_{jm}(x)$ with shared binary nodes.
@@ -162,14 +137,24 @@ class BlockedChebyshevPlan:
     satisfying $m^2\geq\deg P$. The plan determines the actual depth cost;
     constants and low degrees use the direct binary schedule.
 
-    At final depth $f$, babies are restricted to $f-2$ while preserving each
-    actual scale $S_k$. Coefficient plaintext scales $p_k=C/S_k$ are selected
-    so every binary64 product is the common $C$. One block rescale produces
+    At final depth $f$, babies move to $f-2$ with their resulting actual
+    scales $S_k$. Coefficient plaintext scales are $p_k=C/S_k$, with
+    $C=\Delta_{out}M_{f-2}M_{f-1}/G$ determined by the requested output scale.
+    With real coefficients whose rounded weights fit signed int64, the block
+    sums $A_j-a_{j0}=\sum_{k=1}^{m-1}a_{jk}T_k$ are one
+    :meth:`~fhelium.eager.Engine.sum_integer_scalar_products` with integer
+    weights $\lfloor a_{jk}C/S_k\rceil$. Larger real weights and complex
+    coefficients use constant plaintext products of scale $p_k$ instead,
+    retaining $C$ and the coefficient precision. Products are labeled with
+    the common scale $C$ to absorb binary64 division/multiplication rounding.
+    One block rescale produces
     $A=C/M_{f-2}$. Giants retain common scale $G$ at $f-1$; nonconstant giant
     products are summed as CT3 before one relinearization/rescale. The $j=0$
     block is multiplied by encoded one at scale $G$. All output terms have
     actual scale $(AG)/M_{f-1}$. Constants are added after block rescale at
-    scale $A$. $M_d$ is the complete dropped prime-group product.
+    scale $A$. $M_d$ is the source-to-target modulus ratio for depth $d$.
+    The final scale is labeled with $\Delta_{out}$, absorbing only binary64
+    rounding from these scale products and quotients.
 
     Input and output are CT2 over Q with the same batch axes. The input
     domain is preserved when retaining NTT; otherwise output is coefficient
@@ -344,43 +329,111 @@ class BlockedChebyshevPlan:
                     if value.polynomial_domain == 'ntt'
                     else e.coefficient_domain_to_ntt_domain(value)
                 )
+        real = all(
+            complex(c).imag == 0 for row in plan.coefficients for c in row[1:m]
+        )
         giant_scale = giants[1].scale
         block_target = (
             arithmetic.target_scales[final]
             * e.config.rescale_divisor(final - 1)
             / giant_scale
         )
-        reference_scale = ops.target_scales[final - 2]
-        preferred_plain_scale = (
-            block_target * e.config.rescale_divisor(final - 2) / reference_scale
+        product_scale = block_target * float(
+            e.config.rescale_divisor(final - 2)
         )
-        product_scale = _common_product_scale(
-            tuple(baby.scale for baby in babies.values()),
-            reference_scale * preferred_plain_scale,
+        integer_weights = real and all(
+            abs(complex(row[k]).real) * (product_scale / babies[k].scale)
+            < 2**63
+            for row in plan.coefficients
+            for k in range(1, m)
         )
         pending: Ciphertext | None = None
         zero_term: Ciphertext | None = None
-        for j, coefficients in enumerate(plan.coefficients):
-            accumulator: Ciphertext | None = None
-            for k in range(1, m):
-                baby = babies[k]
-                plaintext = _prepare_scalar(
-                    e,
-                    baby,
-                    coefficients[k],
-                    product_scale / baby.scale,
-                    'ntt',
-                    constant_cache=arithmetic.constant_cache,
-                    prepare_materials=arithmetic._prepare_materials,
+        if integer_weights:
+            # All block sums A_j - a_j0 = sum_k a_jk T_k in one integer
+            # matrix product at the common product scale, then one rescale.
+            terms = [babies[k] for k in range(1, m)]
+            scales = tuple(term.scale for term in terms)
+            cache_key = (
+                'blocked-integer-weights',
+                e,
+                terms[0].device,
+                product_scale,
+                scales,
+                tuple(tuple(row[1:m]) for row in plan.coefficients),
+            )
+            prepared = _cached_constant(
+                arithmetic.constant_cache,
+                cache_key,
+                prepare=arithmetic._prepare_materials,
+            )
+            if prepared is None:
+                # W_jk = round(a_jk p / Delta_k), prepared once per plan.
+                real_weights = torch.tensor(
+                    [
+                        [complex(c).real for c in row[1:m]]
+                        for row in plan.coefficients
+                    ],
+                    dtype=torch.float64,
                 )
-                term = e.multiply_plaintext(baby, plaintext)
-                accumulator = (
-                    term if accumulator is None else e.add(accumulator, term)
+                integers = torch.round(
+                    real_weights
+                    * torch.tensor(
+                        [product_scale / scale for scale in scales],
+                        dtype=torch.float64,
+                    )
+                ).to(torch.int64)
+                prepared = (
+                    integers.to(terms[0].device),
+                    int(integers.abs().max()).bit_length(),
                 )
-            assert accumulator is not None
+                _store_constant(arithmetic.constant_cache, cache_key, prepared)
+            weights, bits = prepared
+            mixed = e.sum_integer_scalar_products(
+                terms,
+                weights,
+                weight_scale=product_scale / scales[0],
+                weight_bits=bits,
+            )
+            if mixed.scale != product_scale:
+                mixed = e.reinterpret_at_scale(
+                    mixed, product_scale, inplace=True
+                )
             if not arithmetic.retain_ntt:
-                accumulator = e.ntt_domain_to_coefficient_domain(accumulator)
-            block = e.rescale_to_next_depth(accumulator)
+                mixed = e.ntt_domain_to_coefficient_domain(mixed)
+            mixed = e.rescale_to_next_depth(mixed)
+        for j, coefficients in enumerate(plan.coefficients):
+            if integer_weights:
+                block = mixed.select_batch(j)
+            else:
+                accumulator: Ciphertext | None = None
+                for k in range(1, m):
+                    baby = babies[k]
+                    plaintext = _prepare_scalar(
+                        e,
+                        baby,
+                        coefficients[k],
+                        product_scale / baby.scale,
+                        'ntt',
+                        constant_cache=arithmetic.constant_cache,
+                        prepare_materials=arithmetic._prepare_materials,
+                    )
+                    term = e.multiply_plaintext(baby, plaintext)
+                    if term.scale != product_scale:
+                        term = e.reinterpret_at_scale(
+                            term, product_scale, inplace=True
+                        )
+                    accumulator = (
+                        term
+                        if accumulator is None
+                        else e.add(accumulator, term)
+                    )
+                assert accumulator is not None
+                if not arithmetic.retain_ntt:
+                    accumulator = e.ntt_domain_to_coefficient_domain(
+                        accumulator
+                    )
+                block = e.rescale_to_next_depth(accumulator)
             block = ops.add_scalar(block, coefficients[0])
             block_ntt = (
                 block
@@ -412,4 +465,6 @@ class BlockedChebyshevPlan:
         )
         if not arithmetic.retain_ntt:
             zero_term = e.ntt_domain_to_coefficient_domain(zero_term)
-        return e.add(pending, e.rescale_to_next_depth(zero_term))
+        result = e.add(pending, e.rescale_to_next_depth(zero_term))
+        target_scale = arithmetic.target_scales[final]
+        return e.reinterpret_at_scale(result, target_scale, inplace=True)

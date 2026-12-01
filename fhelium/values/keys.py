@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, MutableMapping
+from collections.abc import Iterable, Iterator, Mapping, MutableMapping
 from copy import copy
 from dataclasses import dataclass, field
 
@@ -134,6 +134,11 @@ class PublicKey(TensorResident):
     identifier, so callers must keep the key paired with its destination
     secret key. Direct construction and component access retain/share storage;
     :meth:`clone` allocates independent storage.
+
+    A key whose $k_1$ is the expansion of a seed carries the int64 seed row
+    ``[1, 6]`` $(w_0,\ldots,w_3,\mathrm{id},0)$ and its :class:`SeedSpec`, the
+    form of a one-digit key-switching key seed; ``data`` always holds both
+    components, and serialization stores $k_0$ and the seed.
     """
 
     data: torch.Tensor
@@ -141,6 +146,8 @@ class PublicKey(TensorResident):
     polynomial_domain: PolynomialDomain = "ntt"
     modulus_basis: ModulusBasis = "Q"
     residue_representation: ResidueRepresentation = "montgomery"
+    seed: torch.Tensor | None = None
+    seed_spec: SeedSpec | None = None
 
     def __post_init__(self) -> None:
         self.prime_ids = _validate_key_state(
@@ -157,6 +164,18 @@ class PublicKey(TensorResident):
             raise ValueError(
                 "PublicKey key-component axis must have size 2, "
                 f"got {self.data.size(0)}"
+            )
+        if (self.seed is None) != (self.seed_spec is None):
+            raise ValueError("A key seed requires its SeedSpec and vice versa")
+        if self.seed is not None and (
+            self.seed.dtype != torch.int64
+            or tuple(self.seed.shape) != (1, 6)
+            or self.seed.device != self.data.device
+            or len(cast(SeedSpec, self.seed_spec).moduli) != len(self.prime_ids)
+        ):
+            raise ValueError(
+                "PublicKey seed must be int64 [1, 6] on the key device with "
+                "one SeedSpec modulus per row"
             )
 
     @property
@@ -177,17 +196,21 @@ class PublicKey(TensorResident):
         return self.data[component_id]
 
     def clone(self) -> PublicKey:
-        return self._with_resident_tensors((self.data.clone(),))
+        return self._with_resident_tensors(
+            tuple(tensor.clone() for tensor in self._resident_tensors)
+        )
 
     @property
     def _resident_tensors(self) -> tuple[torch.Tensor, ...]:
-        return (self.data,)
+        return (self.data,) if self.seed is None else (self.data, self.seed)
 
     def _with_resident_tensors(
         self, tensors: tuple[torch.Tensor, ...]
     ) -> PublicKey:
         result = copy(self)
         result.data = tensors[0]
+        if self.seed is not None:
+            result.seed = tensors[1]
         return result
 
 
@@ -363,6 +386,14 @@ class KeySwitchKey(TensorResident):
     @property
     def digit_count(self) -> int:
         return self.data.size(0)
+
+    def covers(self, q_prime_ids: Iterable[int]) -> bool:
+        """Whether this key switches a ciphertext whose active Q rows are ``q_prime_ids``: every row lies in a digit, and each digit contributes the intersection of its support with the active rows.
+
+        A key generated for the Q basis of depth $d$ covers each depth whose basis is a subset of it, which on a chain that drops primes from one end is every later depth.
+        """
+        represented = {i for rows in self.digit_prime_ids for i in rows}
+        return represented.issuperset(q_prime_ids)
 
     @property
     def is_expanded(self) -> bool:
@@ -596,39 +627,92 @@ class RotationKeySet(MutableMapping[int, RotationKey]):
         return self
 
 
+def key_coverage_error(
+    key: KeySwitchKey, depth: int, q_prime_ids: tuple[int, ...]
+) -> str:
+    """Describe a key whose layout does not cover the Q rows ``q_prime_ids`` of ``depth`` (:meth:`KeySwitchKey.covers`)."""
+    if isinstance(key, RotationKey):
+        name = f"rotation key for step {key.rotation_step}"
+    elif isinstance(key, RelinearizationKey):
+        name = "relinearization key"
+    elif isinstance(key, ConjugationKey):
+        name = "conjugation key"
+    else:
+        name = type(key).__name__
+    q_rows = sum(map(len, key.digit_prime_ids))
+    return (
+        f"The {name} is used at depth {depth} (Q rows {list(q_prime_ids)}), "
+        f"but its layout does not cover those rows: Q digits "
+        f"{[list(rows) for rows in key.digit_prime_ids]}, P rows "
+        f"{list(key.prime_ids[q_rows:])}. Provide a key generated at depth "
+        f"{depth} or shallower."
+    )
+
+
 @dataclass(frozen=True)
 class EvaluationKeyRequirements:
-    """Evaluation-key roles and rotations required by one evaluator.
+    """Evaluation-key roles that one evaluator uses and the depths at which it uses them.
 
-    This is a value-independent capability description. It contains no key
-    tensors, device placement, generation policy, or secret-key material.
-    Consumers derive requirements; applications decide how to generate, load,
-    distribute, and retain matching keys.
+    Each role maps to the depths (consumed-depth indices, 0 for the full Q basis) of the ciphertexts whose key switches use it: ``rotations`` by normalized rotation step, ``relinearization`` and ``conjugation``, and ``other`` by role name for keys that their own provisioning generates, such as the ``encapsulation:to_intermediate`` and ``encapsulation:to_source`` keys of bootstrapping. A role with no depths is not used. The description holds no key tensors, layouts, device placement or secret-key material; :meth:`fhelium.eager.Engine.create_keys` chooses the layouts that it generates.
     """
 
-    rotation_steps: frozenset[int] = frozenset()
-    requires_relinearization: bool = False
-    requires_conjugation: bool = False
+    rotations: Mapping[int, frozenset[int]] = field(
+        default_factory=dict, hash=False
+    )
+    relinearization: frozenset[int] = frozenset()
+    conjugation: frozenset[int] = frozenset()
+    other: Mapping[str, frozenset[int]] = field(
+        default_factory=dict, hash=False
+    )
 
     def __post_init__(self) -> None:
-        if not isinstance(self.rotation_steps, frozenset):
-            object.__setattr__(
-                self, "rotation_steps", frozenset(self.rotation_steps)
-            )
-        for step in self.rotation_steps:
-            if type(step) is not int:
-                raise TypeError(
-                    "Evaluation key rotation steps must be integers"
-                )
-        for name in ("requires_relinearization", "requires_conjugation"):
-            if type(getattr(self, name)) is not bool:
-                raise TypeError(f"{name} must be a bool")
-        if 0 in self.rotation_steps:
-            object.__setattr__(
-                self,
-                "rotation_steps",
-                frozenset(step for step in self.rotation_steps if step != 0),
-            )
+        object.__setattr__(
+            self,
+            "rotations",
+            {
+                int(step): frozenset(map(int, depths))
+                for step, depths in self.rotations.items()
+                if step and depths
+            },
+        )
+        object.__setattr__(
+            self, "relinearization", frozenset(map(int, self.relinearization))
+        )
+        object.__setattr__(
+            self, "conjugation", frozenset(map(int, self.conjugation))
+        )
+        object.__setattr__(
+            self,
+            "other",
+            {
+                str(role): frozenset(map(int, depths))
+                for role, depths in self.other.items()
+                if depths
+            },
+        )
+
+    @property
+    def rotation_steps(self) -> frozenset[int]:
+        """The rotation steps that the evaluator uses."""
+        return frozenset(self.rotations)
+
+    def __or__(
+        self, other: EvaluationKeyRequirements
+    ) -> EvaluationKeyRequirements:
+        """The requirements of both evaluators, with the depths of each role united."""
+
+        def merge(left: Mapping, right: Mapping) -> dict:
+            return {
+                role: left.get(role, frozenset()) | right.get(role, frozenset())
+                for role in {**left, **right}
+            }
+
+        return EvaluationKeyRequirements(
+            rotations=merge(self.rotations, other.rotations),
+            relinearization=self.relinearization | other.relinearization,
+            conjugation=self.conjugation | other.conjugation,
+            other=merge(self.other, other.other),
+        )
 
 
 _EvaluationKey = (
@@ -713,6 +797,7 @@ class EvaluationKeySet:
         step: int,
         *,
         q_prime_ids: tuple[int, ...] | None = None,
+        p_prime_ids: tuple[int, ...] | None = None,
         ring_dimension: int | None = None,
         dtype: torch.dtype | None = None,
         device: torch.device | str | None = None,
@@ -725,6 +810,7 @@ class EvaluationKeySet:
         selected = self.select_rotations(
             (step,),
             q_prime_ids=q_prime_ids,
+            p_prime_ids=p_prime_ids,
             ring_dimension=ring_dimension,
             dtype=dtype,
             device=device,
@@ -813,9 +899,12 @@ class EvaluationKeySet:
             if p_prime_ids is not None and key_p != p_prime_ids:
                 continue
             if q_prime_ids is not None:
+                if not q_prime_ids or not key.covers(q_prime_ids):
+                    continue
+                # Selection keeps layouts whose rows for these Q primes are
+                # stored consecutively in basis order.
                 if (
-                    not q_prime_ids
-                    or tuple(i for i in represented_q if i in q_prime_ids)
+                    tuple(i for i in represented_q if i in q_prime_ids)
                     != q_prime_ids
                 ):
                     continue

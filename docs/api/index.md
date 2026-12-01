@@ -26,7 +26,6 @@ The Python reference covers the public module tree: modules whose path contains 
 | Inspect native-extension availability and ABI diagnostics | [`fhelium.native`](fhelium/native.md) | [Inspect runtime, memory, and CUDA topology](../how-to/inspect-runtime-and-cuda.md) |
 | Inspect CUDA devices and peer topology programmatically | [`fhelium.native.cuda`](fhelium/native/cuda.md) | [Inspect runtime, memory, and CUDA topology](../how-to/inspect-runtime-and-cuda.md) |
 | Refresh ciphertexts by bootstrapping | [`fhelium.bootstrap`](fhelium/bootstrap.md) and [`fhelium.algorithms`](fhelium/algorithms.md) | [Bootstrapping semantics and range requirements](../concepts/ckks/composable-bootstrapping.md) |
-| Use experimental multiparty CKKS | [`fhelium.experimental.mpc`](fhelium/experimental/mpc.md) | [Multiparty supported security scope](../how-to/use-multiparty-ckks.md) |
 
 ## Generation rule
 

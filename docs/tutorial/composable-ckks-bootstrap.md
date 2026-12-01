@@ -18,7 +18,7 @@ The `-boot` presets reserve a 16-depth bootstrap segment at the start of the cha
 | `slots32768-scale50-depth24-boot8` | 65536 | 50 | 24 | 8 | 47/13 |
 | `slots32768-scale50-depth28-boot12` | 65536 | 50 | 28 | 12 | 53/7 |
 
-All five use int32 residues and Galois generator 5, which full-slot bootstrapping requires. Their prime catalogs use 1731–1747 of the 1747 QP bits that the 128-bit security table allows for $N=2^{16}$; depth bases are ordered subsets of that catalog, so primes of the bootstrap segment reappear in application depths.
+All five use int32 residues. Their prime catalogs use 1731–1747 of the 1747 QP bits that the 128-bit security table allows for $N=2^{16}$; depth bases are ordered subsets of that catalog, so primes of the bootstrap segment reappear in application depths.
 
 ```python
 import torch
@@ -31,7 +31,7 @@ engine = Engine(config, allow_automatic_key_generation=False)
 secret_key = engine.create_secret_key(device="cuda:0")
 public_key = engine.create_public_key(secret_key)
 
-plan = bootstrap.plan(engine, intermediate_weight=48)
+plan = bootstrap.plan(engine)
 for stage in plan.stages():
     print(stage.name, stage.input_depth, "->", stage.output_depth)
 print("refresh window:", plan.refresh_window)
@@ -39,7 +39,7 @@ print("refresh window:", plan.refresh_window)
 
 The default `"3/38"` profile uses raw coordinate bound $B=33$, four CoeffsToSlots stages with the slot-count normalization folded into the last, a degree-38 cosine seed expanded in Chebyshev form, three double-angle iterations evaluated by `RecursiveChebyshevPlan`, and three SlotsToCoeffs stages. It consumes 16 depths: the raise targets depth 0, CoeffsToSlots occupies depths 0→4, EvalMod 4→13 and SlotsToCoeffs 13→16. Key switching uses `basis_conversion="normalized_crt"`.
 
-`intermediate_weight=h` selects `Encapsulated` modulus raising. The raise switches the source-basis ciphertext to an intermediate secret of Hamming weight $h$ in a small auxiliary basis, extends the centered components and returns to the main secret before CoeffsToSlots. The overflow polynomial then has coefficients bounded by $h+1$ rather than by a function of $N$, which is what allows $B=33$. `plan.modulus_raise_bound` reports that worst-case bound. Without `intermediate_weight`, the raise is `Centered` and extends the centered CRT representative under the main secret.
+The default plan raises the modulus with `Encapsulated(intermediate_weight=48)`; `intermediate_weight=h` selects another weight. The raise switches the source-basis ciphertext to an intermediate secret of Hamming weight $h$ in a small auxiliary basis, extends the centered components and returns to the main secret before CoeffsToSlots. The overflow polynomial then has coefficients bounded by $h+1$ rather than by a function of $N$, which is what allows $B=33$. `plan.modulus_raise_bound` reports that worst-case bound. `modulus_raise=bootstrap.Centered()` extends the centered CRT representative under the main secret instead; its overflow bound $(\lVert s\rVert_1+1)/2$ suits a sparse main secret or the $B=1024$ profile `"7/44"`, while a uniform ternary main secret exceeds $B=33$.
 
 The other named profiles (`"7/44"`, `"8/28"`, `"8/28-s2c3"`, `"3/30"`) select wider coordinate bounds or different stage counts:
 
@@ -51,7 +51,7 @@ The other named profiles (`"7/44"`, `"8/28"`, `"8/28-s2c3"`, `"3/30"`) select wi
 | `8/28` | 1024 | 28 | 8 | 2 | 2 | Binary |
 | `8/28-s2c3` | 1024 | 28 | 8 | 2 | 3 | Binary |
 
-A profile selects the approximation and stage structure. The chain, the raising relation and the secret distributions are separate choices; the wide-range profiles suit a centered raise on a chain whose terminal Q group is large relative to the scale, such as `CkksConfig.catalog_suffix_chain(logN=16, scale_bits=50, depth=27, p_count=4, galois_generator=5)` with `"7/44"`.
+A profile selects the approximation and stage structure. The chain, the raising relation and the secret distributions are separate choices; the wide-range profiles suit a centered raise on a chain whose terminal Q group is large relative to the scale, such as `CkksConfig.catalog_suffix_chain(logN=16, scale_bits=50, depth=27, p_count=4)` with `"7/44"`.
 
 The encapsulated raise publishes two additional key-switch keys: the low key switches from the main secret $s$ to the intermediate secret $t$ in the auxiliary basis, and the return key is a hint of $t$ encrypted under $s$. The security of publishing them with the remaining evaluation keys depends on $h$, the auxiliary basis and the main parameters; the main QP budget check alone does not assign a security level to that combination. See [Sparse-secret encapsulation](../developer/security#sparse-secret-encapsulation).
 

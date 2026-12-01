@@ -90,6 +90,6 @@ with DoubleBuffer(host_requests[0], device="cuda:0") as buffers:
         del result                          # avoid a copy-out at the next call
 ```
 
-- `feed` accepts an iterable or a `queue.Queue` ending with `None`; use pinned host memory so copies overlap with evaluation.
+- `feed` accepts an iterable or a `queue.Queue` ending with `None`; use pinned host memory so copies overlap with evaluation. Use `value.pin_memory()` for host requests created and released per call; use `pin_value_tree` once for persistent host weights. See "Host allocation lifetime" in `performance.md`.
 - Residency (`fhelium.residency.ResidencyManager`): acquire leases between compiled calls and pass leased values as arguments; example 18.
 - Device memory = keys + encoded plaintexts + shared arena and Graph pool (`fhelium.backend.runner.compiled_execution_bytes(device)`) + per-specialization outputs + buffers.

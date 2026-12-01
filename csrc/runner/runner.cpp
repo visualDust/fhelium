@@ -667,6 +667,9 @@ struct Arena::State {
   at::Tensor region;
   // Incremented when reserve replaces the region.
   int64_t generation = 0;
+  // The largest arena end of the attached Runners and their callees; the
+  // first run after it rises reserves it.
+  int64_t required = 0;
   Fence fence;
   // Output ranges in the region returned by runs of attached Runners.
   std::vector<c10::intrusive_ptr<c10::StorageImpl>> returned;
@@ -710,6 +713,9 @@ void Arena::reserve(int64_t bytes) {
           ? c10::Device(c10::kCPU)
           : c10::Device(c10::DeviceType::CUDA,
                         static_cast<c10::DeviceIndex>(state.device));
+  // The old region is released first, so Runners that have dropped their
+  // views do not keep it alive during the allocation.
+  state.region = at::Tensor();
   state.region = aligned_region((bytes + 255) / 256 * 256, device);
   ++state.generation;
 }
@@ -755,6 +761,14 @@ struct Program {
   int64_t int_count = 0;
   int64_t float_count = 0;
   std::vector<int64_t> input_buffers;
+  // Tensors of the input positions fixed by fix_inputs; undefined positions
+  // are passed per run.
+  std::vector<at::Tensor> fixed_inputs;
+  size_t free_inputs() const {
+    size_t count = input_buffers.size();
+    for (const auto& value : fixed_inputs) count -= value.defined();
+    return count;
+  }
   std::vector<int64_t> input_ints;
   std::vector<int64_t> input_floats;
   std::vector<int64_t> output_buffers;
@@ -790,6 +804,10 @@ struct Program {
   std::vector<std::pair<int64_t, at::Tensor>> arenas;  // device, region
   std::vector<std::pair<int64_t, at::Tensor>> output_regions;
   int64_t arena_requirement = 0;
+  // Byte offset of this Runner's arena buffers in shared_arena. Callees that
+  // share their caller's Arena are placed above the caller's buffers, which
+  // stay live across the call.
+  int64_t arena_base = 0;
   c10::intrusive_ptr<Arena> shared_arena;
   int64_t arena_generation = 0;  // of shared_arena when the views were made
   bool graphs = false;
@@ -884,6 +902,16 @@ struct Program {
   void build_launch(LaunchSpec& spec);
   void analyze_segment(SegmentSpec& spec);
   void allocate_arenas();
+  // Places the callees that share this Runner's Arena above its arena
+  // buffers.
+  void place_callees();
+  // Raises the base of each callee below this Runner's arena top, releasing
+  // its views, and returns the highest arena end of the call tree; `moved`
+  // is set when a callee with bound views was raised.
+  int64_t raise_callees(bool& moved);
+  // Drops the views into the shared Arena's region until the next run binds
+  // them again, so that a regrowth can release the old region.
+  void release_arena_views();
   void bind_placed();
   void reset_retained() const;
   // Moves the returned ranges that the caller still references to new memory
@@ -1229,6 +1257,14 @@ Frame Program::enter(std::vector<at::Tensor> inputs,
                      std::vector<int64_t> ints,
                      std::vector<double> floats) const {
   TORCH_CHECK(finalized, "Finalize the schedule before running it");
+  if (!fixed_inputs.empty() && inputs.size() == free_inputs()) {
+    std::vector<at::Tensor> all(input_buffers.size());
+    size_t next = 0;
+    for (size_t i = 0; i < all.size(); ++i)
+      all[i] = fixed_inputs[i].defined() ? fixed_inputs[i]
+                                         : std::move(inputs[next++]);
+    inputs = std::move(all);
+  }
   TORCH_CHECK_VALUE(inputs.size() == input_buffers.size() &&
                         ints.size() == input_ints.size() &&
                         floats.size() == input_floats.size(),
@@ -1327,8 +1363,9 @@ void Program::prepare_run() {
   if (shared_arena) {
     auto& state = *shared_arena->state_;
     detach(state.returned);
+    shared_arena->reserve(state.required);
     if (state.generation != arena_generation) {
-      // The Arena grew: the arena views move to its new region.
+      // First run, a regrowth or a moved callee: bind the arena views.
       arenas = {{state.device, state.region}};
       arena_generation = state.generation;
       bind_placed();
@@ -2153,6 +2190,26 @@ void Runner::inputs(std::vector<int64_t> buffers,
   p.input_floats = std::move(float_registers);
 }
 
+void Runner::fix_inputs(std::vector<int64_t> positions,
+                        std::vector<at::Tensor> values) {
+  auto& p = *program_;
+  TORCH_CHECK_VALUE(positions.size() == values.size(),
+                    "fix_inputs takes one Tensor per position");
+  p.fixed_inputs.assign(p.input_buffers.size(), at::Tensor());
+  for (size_t i = 0; i < positions.size(); ++i) {
+    const auto position = positions[i];
+    TORCH_CHECK_VALUE(position >= 0 && position < static_cast<int64_t>(
+                                                      p.input_buffers.size()),
+                      "Input position ",
+                      position,
+                      " is outside the schedule's ",
+                      p.input_buffers.size(),
+                      " Tensor inputs");
+    TORCH_CHECK_VALUE(values[i].defined(), "Fix a defined Tensor input");
+    p.fixed_inputs[position] = values[i];
+  }
+}
+
 void Runner::outputs(std::vector<int64_t> buffers) {
   auto& p = *program_;
   p.check_building();
@@ -2647,7 +2704,7 @@ void Runner::call(c10::intrusive_ptr<Runner> callee,
   TORCH_CHECK_VALUE(inner.finalized, "Finalize a callee before calling it");
   TORCH_CHECK_VALUE(!inner.python_calls,
                     "A called schedule cannot contain python calls");
-  TORCH_CHECK_VALUE(buffers.size() == inner.input_buffers.size() &&
+  TORCH_CHECK_VALUE(buffers.size() == inner.free_inputs() &&
                         int_registers.size() == inner.input_ints.size() &&
                         float_registers.size() == inner.input_floats.size() &&
                         results.size() == inner.output_buffers.size(),
@@ -3027,9 +3084,11 @@ void Program::allocate_arenas() {
                         " cannot use the shared Arena of device ",
                         state.device);
     if (!arena_extents.empty()) {
-      shared_arena->reserve(arena_requirement);
-      arenas = {{state.device, state.region}};
-      arena_generation = state.generation;
+      // The views are bound at the first run, after every caller has placed
+      // its callees, so the region is allocated once at its final size.
+      place_callees();
+      arena_generation = -1;
+      if (state.device >= 0) fence_devices.push_back(state.device);
     } else {
       shared_arena.reset();
     }
@@ -3052,6 +3111,43 @@ void Program::allocate_arenas() {
   reset_retained();
 }
 
+int64_t Program::raise_callees(bool& moved) {
+  const auto top = arena_base + arena_requirement;
+  auto end = top;
+  for (auto& spec : schedules) {
+    if (!spec.callee) continue;
+    auto& callee = *spec.callee->program_;
+    if (callee.shared_arena.get() != shared_arena.get()) continue;
+    if (callee.arena_base < top) {
+      callee.arena_base = top;
+      moved = moved || callee.arena_generation >= 0;
+      callee.release_arena_views();
+      callee.arena_generation = -1;
+    }
+    end = std::max(end, callee.raise_callees(moved));
+  }
+  return end;
+}
+
+void Program::place_callees() {
+  if (!shared_arena) return;
+  auto& state = *shared_arena->state_;
+  bool moved = false;
+  const auto end = raise_callees(moved);
+  state.required = std::max(state.required, end);
+  // A bound callee that moved invalidates the Graphs of the callers that
+  // captured it: every Runner of the Arena derives its views again.
+  if (moved) ++state.generation;
+}
+
+void Program::release_arena_views() {
+  arenas.clear();
+  for (size_t buffer = 0; buffer < buffers.size(); ++buffer)
+    if (buffers[buffer].placed() && buffers[buffer].arena_offset >= 0)
+      bound[buffer] = at::Tensor();
+  for (auto& spec : calls) spec.stack.clear();
+}
+
 void Program::bind_placed() {
   const auto region_of = [](const auto& regions, int64_t key) {
     return std::find_if(regions.begin(),
@@ -3064,9 +3160,16 @@ void Program::bind_placed() {
     if (!info.placed()) continue;
     const auto key = info.device->is_cpu() ? -1 : info.device->index();
     const bool arena = info.arena_offset >= 0;
+    if (arena && arenas.empty()) {
+      // Shared-arena views are bound at the first run.
+      is_bound[buffer] = true;
+      continue;
+    }
     const auto& region = region_of(arena ? arenas : output_regions, key);
     const auto element = static_cast<int64_t>(c10::elementSize(*info.dtype));
-    const auto offset = arena ? info.arena_offset : info.output_offset;
+    const auto offset =
+        arena ? info.arena_offset + (shared_arena ? arena_base : 0)
+              : info.output_offset;
     bound[buffer] = at::empty({0}, region.options().dtype(*info.dtype))
                         .set_(region.storage(),
                               (region.storage_offset() + offset) / element,

@@ -83,6 +83,8 @@ An Engine created with `expand_keys=True` (the default) generates expanded keys 
 
 Security of a seeded key rests on the RLWE assumption with $k_{d,1}$ replaced by ChaCha12 output, that is, on ChaCha12 being a pseudorandom function, and on the quality of the Engine random stream that supplies the seeds.
 
+The caller may supply the seed. `create_public_key`, `create_key_switch_key`, `create_relinearization_key`, `create_rotation_key` and `create_conjugation_key` accept `uniform_seed`, an int64 `[5]` Tensor $(w_0,\ldots,w_3,\mathrm{id})$; digit $d$ uses seed row $(w_0,\ldots,w_3,\mathrm{id},d)$, and a public key uses row 0. Keys generated under different secrets from one seed therefore share their uniform components, which `Engine.expand_seed(seed, prime_ids=..., count=...)` reproduces without any secret. The key-switching functions also accept the uniform components directly as `uniform_component_by_key_digit`, and `create_public_key` as `uniform_component`; such keys carry no seed and are stored in full. A public key with a seed is stored as $k_0$ and its seed row.
+
 ## Placement, persistence and lifetime
 
 The application decides which process owns, replicates, broadcasts, stages or evicts each key. An inventory may contain keys on several devices; selection uses the consuming device. Individual key copies can be created with `key.to(device)`. Primitive Eager execution rejects a key on another device by default, while `allow_automatic_key_replication=True` enables Engine-managed replicas. Copy lifetime and device trust remain application responsibilities.

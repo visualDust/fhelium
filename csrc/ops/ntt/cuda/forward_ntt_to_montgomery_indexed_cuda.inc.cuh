@@ -32,8 +32,8 @@ void launch_forward_ntt_to_montgomery_indexed_inplace_cuda(
 
   int dim_block = kCudaBlockSize;
   const int ntt_block = std::min<int64_t>(kCudaBlockSize, N_half);
-  dim3 dim_grid_ntt(C, (N_half + kCudaBlockSize - 1) / kCudaBlockSize, B);
-  dim3 to_montgomery_grid(C, N / kCudaBlockSize, B);
+  dim3 dim_grid_ntt(B, (N_half + kCudaBlockSize - 1) / kCudaBlockSize, C);
+  dim3 to_montgomery_grid(B, N / kCudaBlockSize, C);
 
   auto a_acc = FHELIUM_CUDA_ACCESSOR32(a, scalar_t, 3);
   const auto even_acc = FHELIUM_CUDA_ACCESSOR32(even_indices, int, 2);
@@ -44,12 +44,14 @@ void launch_forward_ntt_to_montgomery_indexed_inplace_cuda(
   // Convert the source residues to Montgomery representation.
   ntt_to_montgomery_inplace_kernel<scalar_t>
       <<<to_montgomery_grid, dim_block, 0, stream>>>(a_acc, params_acc);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   // ntt.
   for (int i = 0; i < logN; ++i) {
     forward_ntt_indexed_stage_kernel<scalar_t>
         <<<dim_grid_ntt, ntt_block, 0, stream>>>(
             a_acc, even_acc, odd_acc, forward_twiddles_acc, params_acc, i);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 }
 
@@ -75,8 +77,8 @@ void launch_forward_ntt_to_montgomery_indexed_out_cuda(
 
   int dim_block = kCudaBlockSize;
   const int ntt_block = std::min<int64_t>(kCudaBlockSize, N_half);
-  dim3 dim_grid_ntt(C, (N_half + kCudaBlockSize - 1) / kCudaBlockSize, B);
-  dim3 to_montgomery_grid(C, N / kCudaBlockSize, B);
+  dim3 dim_grid_ntt(B, (N_half + kCudaBlockSize - 1) / kCudaBlockSize, C);
+  dim3 to_montgomery_grid(B, N / kCudaBlockSize, C);
 
   const auto a_acc = FHELIUM_CUDA_ACCESSOR32(a, scalar_t, 3);
   auto out_acc = FHELIUM_CUDA_ACCESSOR32(out, scalar_t, 3);
@@ -91,11 +93,13 @@ void launch_forward_ntt_to_montgomery_indexed_out_cuda(
   ntt_to_montgomery_out_kernel<scalar_t>
       <<<to_montgomery_grid, dim_block, 0, stream>>>(
           out_acc, a_acc, params_acc);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   for (int i = 0; i < logN; ++i) {
     forward_ntt_indexed_stage_kernel<scalar_t>
         <<<dim_grid_ntt, ntt_block, 0, stream>>>(
             out_acc, even_acc, odd_acc, forward_twiddles_acc, params_acc, i);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 }
 

@@ -21,6 +21,15 @@ using namespace fhelium::ckks;
 
 namespace {
 
+// A material or a batch selection of one, which the function reads without
+// preparation work.
+bool bound(Value value) {
+  Operation* op = value.getDefiningOp();
+  while (auto select = dyn_cast_or_null<SelectBatchOp>(op))
+    op = select.getSource().getDefiningOp();
+  return isa_and_nonnull<MaterialOp>(op);
+}
+
 struct OutlinePreparationPass
     : public fhelium::impl::OutlinePreparationBase<OutlinePreparationPass> {
   void outline(func::FuncOp function) {
@@ -35,8 +44,7 @@ struct OutlinePreparationPass
       if (fromArguments || op.hasTrait<OpTrait::IsTerminator>()) {
         dependent.insert(op.result_begin(), op.result_end());
         for (Value value : op.getOperands())
-          if (!dependent.contains(value) &&
-              !isa_and_nonnull<MaterialOp>(value.getDefiningOp()))
+          if (!dependent.contains(value) && !bound(value))
             boundary.insert(value);
       }
     }

@@ -70,13 +70,12 @@ for result in (compiled, eager):
 | `fhelium.distributed` | Run encrypted programs on multiple GPUs under `torchrun` | [SPMD model](https://fhelium.550w.host/concepts/distributed/spmd-model) |
 | `fhelium.testing` | Check encrypted results against the plaintext function and find the operations where the error grows | [Ciphertext operators](https://fhelium.550w.host/how-to/use-ciphertext-operators#_2-compare-with-the-tensor-reference) |
 | `libfhelium` | Write CKKS programs in C++ and run exported artifacts from C++ | [Call the native library from C++](https://fhelium.550w.host/how-to/call-native-library-from-cpp) |
-| `fhelium.experimental` | Try multiparty CKKS for research, without a supported security guarantee | [Multiparty CKKS](https://fhelium.550w.host/tutorial/multiparty-ckks) |
 
 The `fhelium` command reports the installed version and CUDA devices and runs benchmarks; see [Inspect runtime and CUDA](https://fhelium.550w.host/how-to/inspect-runtime-and-cuda). Runtime settings such as the cache location and compile logging are listed under [Environment variables](https://fhelium.550w.host/api/environment-variables).
 
 ## Examples and documentation
 
-The [examples](./examples/README.md) are numbered in reading order: Eager (01–07), algorithms and bootstrapping (08–09), values (10–11), compilation (12–15), runtime and residency (16–19), distributed execution (20–23), and the experimental multiparty example (24). C++ programs are under [`examples/cpp`](./examples/cpp).
+The [examples](./examples/README.md) are numbered in reading order: Eager (01–07), algorithms and bootstrapping (08–09), values (10–11), compilation (12–15), runtime and residency (16–19), and distributed execution (20–23). C++ programs are under [`examples/cpp`](./examples/cpp).
 
 The documentation is organized as [Tutorials](https://fhelium.550w.host/tutorial/), [How-to guides](https://fhelium.550w.host/how-to/), [Concepts](https://fhelium.550w.host/concepts/), the [API reference](https://fhelium.550w.host/api/), and the [Developer guide](https://fhelium.550w.host/developer/).
 
@@ -106,7 +105,7 @@ If you use FHElium in research or software, cite the project as:
   author  = {Zhaoting Gong and Jiaming Liang and Ran Ran and Wujie Wen},
   title   = {FHElium: A Cross-Stack CKKS Research Framework},
   year    = {2026},
-  version = {0.60.0},
+  version = {0.60.1},
   url     = {https://github.com/VisualDust/fhelium}
 }
 ```

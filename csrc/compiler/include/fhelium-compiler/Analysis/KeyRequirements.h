@@ -1,8 +1,9 @@
-// Evaluation keys required by the operations of a program.
+// Depths at which the operations of a program use its key materials.
 #pragma once
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace mlir {
@@ -10,14 +11,10 @@ class Operation;
 }
 
 namespace fhelium {
-/// Key requirements of the operations nested in an operation.
-struct KeyRequirements {
-  bool relinearization = false;
-  bool conjugation = false;
-  /// Normalized rotation steps, ascending.
-  std::vector<int64_t> rotationSteps;
-  /// Roles of other key operands, ascending.
-  std::vector<std::string> otherRoles;
-};
-KeyRequirements requiredKeys(mlir::Operation* root);
+/// (symbol, depth) pairs of the `fhelium_ckks.material` operations with a
+/// `!fhelium_ckks.key` result nested in `root`, sorted and unique. A use is an
+/// operation with the key as an operand, followed into `fhelium_rns.fused`
+/// regions; its depth is that of its first ciphertext operand, the input of the
+/// key switch.
+std::vector<std::pair<std::string, int64_t>> keyUses(mlir::Operation* root);
 }  // namespace fhelium

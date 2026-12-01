@@ -1,5 +1,7 @@
 """Shape, compatibility, and aliasing invariants for dense CKKS batches."""
 
+import math
+
 import pytest
 import torch
 
@@ -118,7 +120,7 @@ def test_plaintext_batch_shape_and_slices_follow_active_representation():
         message=None,
         depth=0,
         scale=float(2**40),
-        data=torch.zeros(6, 8, dtype=torch.int64),
+        data=torch.zeros(6, 8, dtype=torch.float64),
         representation="integer_coefficients",
         polynomial_domain="coefficient",
     )
@@ -326,10 +328,10 @@ def test_zero_sized_batch_dimensions_are_rejected():
 
 def test_slot_embedding_preserves_leading_batch_dimensions():
     messages = torch.randn(3, 2, 4, dtype=torch.float64)
-    tables = slot_embedding.embedding_tables(16, 3, "cpu")
+    tables = slot_embedding.embedding_tables(16, "cpu")
     seed = torch.zeros(5, dtype=torch.int64)
     encoded = ckks_ops.encode(
-        messages, tables["pre"], tables["twister"], seed, 2.0**20
+        messages, tables["pre"], tables["twister"], seed, 2.0**20, math.inf
     )
     decoded = ckks_ops.decode(
         encoded.to(torch.float64),
@@ -729,18 +731,13 @@ def test_batched_rotation_conjugation_and_explicit_key_switch(batch_engine):
 def test_batch_mismatch_rejection(batch_engine):
     messages = _messages(torch.get_default_device())
     ciphertext = batch_engine.encrypt_message(messages)
-    with pytest.raises(RuntimeError, match="operand batch counts differ"):
-        batch_engine.add(ciphertext, ciphertext.select_batch(0))
-
     ntt = batch_engine.coefficient_domain_to_ntt_domain(ciphertext)
-    with pytest.raises(RuntimeError, match="exactly two components"):
-        batch_engine.multiply(ntt, ntt.select_batch(0))
 
     mismatched_messages = torch.stack((messages[0], messages[0], messages[0]))
     plaintext = batch_engine.prepare_plaintext_for_addition(
         batch_engine.encode(mismatched_messages)
     )
-    with pytest.raises(RuntimeError, match="operand batch counts differ"):
+    with pytest.raises(RuntimeError, match="broadcast"):
         batch_engine.add_plaintext(ciphertext, plaintext)
 
     singleton_batched_plaintext = batch_engine.prepare_plaintext_for_addition(

@@ -17,6 +17,7 @@ from fhelium.runtime import (
     TensorSignature,
     ValueSignature,
     ValueTreeSignature,
+    pin_value_tree,
     value_tree_nbytes,
 )
 
@@ -250,3 +251,41 @@ def test_double_buffer_keeps_key_storage_form() -> None:
         assert loaded.data.shape == key.data.shape
         assert torch.equal(loaded.data, key.data)
         assert torch.equal(loaded.seed, key.seed)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
+@pytest.mark.parametrize("source_device", ["cpu", "cuda:0"])
+def test_pin_value_tree_preserves_views_and_transfer_lifetime(
+    source_device: str,
+) -> None:
+    source = (
+        torch.arange(96, dtype=torch.float64, device=source_device)
+        .reshape(8, 12)
+        .T
+    )
+    tree = pin_value_tree(
+        {
+            "tensor": source,
+            "value": Plaintext(message=source.clone(), depth=0, scale=16.0),
+        }
+    )
+    pinned = tree["tensor"]
+    assert pinned.is_pinned()
+    assert tree["value"].is_pinned
+    assert pinned.stride() == source.stride()
+    torch.testing.assert_close(pinned, source.cpu())
+    view = pinned[:, 1:]
+    del tree, pinned
+    gc.collect()
+    assert view.is_pinned()
+    torch.testing.assert_close(view, source.cpu()[:, 1:])
+
+    staging = pin_value_tree(source)
+    buffer = ReusableValueBuffer.like(source, device="cuda:0")
+    copied = buffer.copy_from(staging)
+    del staging
+    gc.collect()
+    copied.synchronize()
+    torch.testing.assert_close(buffer.value.cpu(), source.cpu())
+    buffer.close()

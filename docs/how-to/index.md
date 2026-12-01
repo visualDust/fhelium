@@ -180,8 +180,13 @@ For the complete benchmark suite and report submission format, see [Run and subm
 
 <DocGrid>
   <DocCard
+    title="Translate HEIR programs"
+    description="Plan a HEIR CKKS compilation on an FHElium configuration and run the translated program."
+    href="/how-to/translate-heir-programs"
+  />
+  <DocCard
     title="Use multiparty CKKS"
-    description="Exercise collective arithmetic on synthetic data under the documented security limitations."
+    description="Generate joint keys among several parties, evaluate on a server, and decrypt, switch or refresh results with a threshold of parties."
     href="/how-to/use-multiparty-ckks"
   />
 </DocGrid>

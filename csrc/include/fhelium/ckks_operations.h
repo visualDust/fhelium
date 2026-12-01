@@ -6,6 +6,7 @@
 #include <fhelium/operation_tables.h>
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -479,7 +480,9 @@ FHELIUM_API at::Tensor encapsulated_modulus_raise(
 /// `contiguous` (leading coefficients), or `strided_sparse` (every $N/U$-th
 /// coefficient, with `implicit` holding the value of the other positions).
 /// Coefficient-domain plaintexts hold $pR$; NTT-domain plaintexts are first
-/// converted to $pR^2$, so the addition yields $cR + pR$.
+/// converted to $pR^2$, so the addition yields $cR + pR$. The plaintext batch
+/// shape broadcasts with the ciphertext batch shape after the component axis,
+/// and the result has the broadcast batch shape.
 FHELIUM_API at::Tensor add_compressed_plaintext(
     const at::Tensor& ciphertext,
     const at::Tensor& compressed,
@@ -497,9 +500,9 @@ FHELIUM_API at::Tensor& add_compressed_plaintext_(
     std::string_view layout,
     std::string_view polynomial_domain);
 
-/// Out form of `add_compressed_plaintext`. `out` has the shape, dtype and
-/// device of `ciphertext` and is `ciphertext` or disjoint from it; the
-/// multiplication and scalar out forms below have the same requirement.
+/// Out form of `add_compressed_plaintext`. `out` has the result shape and the
+/// dtype and device of `ciphertext`, and is `ciphertext` or disjoint from it;
+/// the multiplication and scalar out forms below have the same requirement.
 FHELIUM_API void add_compressed_plaintext_out(
     const at::Tensor& ciphertext,
     const at::Tensor& compressed,
@@ -512,7 +515,8 @@ FHELIUM_API void add_compressed_plaintext_out(
 /// Returns every component of `ciphertext` multiplied by the compressed
 /// Montgomery plaintext `compressed` with the layouts of
 /// `add_compressed_plaintext`. Strided plaintexts fill the implicit positions
-/// with the product of the one-value cyclic row `implicit`.
+/// with the product of the one-value cyclic row `implicit`. Batch shapes
+/// broadcast as in `add_compressed_plaintext`.
 FHELIUM_API at::Tensor multiply_compressed_plaintext(
     const at::Tensor& ciphertext,
     const at::Tensor& compressed,
@@ -541,9 +545,11 @@ FHELIUM_API void multiply_compressed_plaintext_out(
 ///
 /// The integer $\lfloor a\Delta \rceil$ is rounded stochastically with the
 /// stream `seed` at its current nonce and lifted to every row of `parameters`
-/// with `rns::lift_integer_coefficients`, and the nonce of `seed` advances
+/// as in `rns::lift_integer_coefficients`, and the nonce of `seed` advances
 /// by one. `add` adds it to the constant coefficient of component zero;
-/// otherwise every component is multiplied by it.
+/// otherwise every component is multiplied by it. The result represents
+/// $\lfloor a\Delta \rceil$ when its magnitude is below half the product of
+/// the primes of `parameters`.
 FHELIUM_API at::Tensor scalar_arithmetic(const at::Tensor& ciphertext,
                                          const at::Tensor& parameters,
                                          at::Tensor& seed,
@@ -561,20 +567,26 @@ FHELIUM_API void scalar_arithmetic_out(const at::Tensor& ciphertext,
                                        at::Tensor& out);
 
 /// Encodes complex slots `[*batch, slot]` into stochastically rounded
-/// integer coefficients `[*batch, N]` at scale $\Delta$.
+/// integer coefficients `[*batch, N]` at scale $\Delta$, stored as
+/// integer-valued float64.
 ///
 /// The message is padded to the slot count, placed by the slot permutation
 /// `pre`, extended conjugate-symmetrically, transformed by a forward FFT, and
 /// multiplied by the twist `twister` (`slot_permutations`, `slot_twist`).
 /// Rounding reads the stream `seed` at its current nonce and advances the
-/// nonce by one. Every scaled coefficient must satisfy $|c\Delta| <
-/// 2^{63}$; otherwise the call raises `c10::ValueError` with the largest
-/// magnitude and the scale.
-FHELIUM_API at::Tensor encode(const at::Tensor& message,
-                              const at::Tensor& pre,
-                              const at::Tensor& twister,
-                              at::Tensor& seed,
-                              double scale);
+/// nonce by one. Every scaled coefficient must satisfy $|c\Delta| <$
+/// `coefficient_bound`, which callers set to $Q_d/2$ for the product $Q_d$ of
+/// the Q primes of the plaintext depth, so that the residues of the rounded
+/// coefficients determine them; the default bound requires finite values.
+/// Otherwise the call raises `c10::ValueError` with the largest magnitude
+/// and the scale.
+FHELIUM_API at::Tensor encode(
+    const at::Tensor& message,
+    const at::Tensor& pre,
+    const at::Tensor& twister,
+    at::Tensor& seed,
+    double scale,
+    double coefficient_bound = std::numeric_limits<double>::infinity());
 
 /// Decodes coefficients `[*batch, N]` to the leading $N/2$ complex slots
 /// divided by $\Delta$, or their real parts when `is_real`.
@@ -612,7 +624,9 @@ FHELIUM_API std::vector<at::Tensor> prepare_periodic_plaintext(
 /// $e_0, e_1$ drawn with table `cdt_table` from the stream `seed` at nonces
 /// $n, n+1, n+2$ in the order $e_0, v, e_1$, the result is $(v k_0 + m + e_0, v
 /// k_1 + e_1)$ over the rows of `tables.forward.parameters` starting at key
-/// row `key_row_start`, and the nonce of `seed` advances by three.
+/// row `key_row_start`, and the nonce of `seed` advances by three. $m$ is
+/// lifted with `rns::lift_integer_coefficients` and $e_0$ is added to its
+/// residues.
 FHELIUM_API at::Tensor encrypt(const at::Tensor& coefficients,
                                const at::Tensor& public_key,
                                const RingTables& tables,

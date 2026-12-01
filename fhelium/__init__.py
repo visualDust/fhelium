@@ -34,8 +34,10 @@ from fhelium.values import (
 )
 from fhelium.serialization import (
     ValueFileMetadata,
+    dumps,
     inspect_value,
     load_value,
+    loads,
     save_value,
 )
 
@@ -72,7 +74,9 @@ __all__ = [
     "compatible_ntt_backends",
     "errors",
     "knobs",
+    "dumps",
     "inspect_value",
     "load_value",
+    "loads",
     "save_value",
 ]

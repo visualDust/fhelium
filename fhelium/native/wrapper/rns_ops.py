@@ -392,13 +392,15 @@ def crt_basis_extend_out(
     source_reciprocals: torch.Tensor | None,
     target_offsets: torch.Tensor | None,
     out: torch.Tensor,
+    skip_row_start: int = 0,
+    skip_row_count: int = 0,
 ) -> None:
     """
     Typed wrapper for ``fhelium_rns_ops::crt_basis_extend_out``.
 
     Torch schema::
 
-        fhelium_rns_ops::crt_basis_extend_out(Tensor source_residues, Tensor source_parameters, Tensor target_parameters, Tensor matrix, Tensor target_reciprocals, Tensor? source_normalizers, Tensor? source_reciprocals, Tensor? target_offsets, Tensor(a!) out) -> ()
+        fhelium_rns_ops::crt_basis_extend_out(Tensor source_residues, Tensor source_parameters, Tensor target_parameters, Tensor matrix, Tensor target_reciprocals, Tensor? source_normalizers, Tensor? source_reciprocals, Tensor? target_offsets, Tensor(a!) out, int skip_row_start=0, int skip_row_count=0) -> ()
 
     Args:
         source_residues: torch.Tensor.
@@ -410,6 +412,8 @@ def crt_basis_extend_out(
         source_reciprocals: torch.Tensor | None.
         target_offsets: torch.Tensor | None.
         out: torch.Tensor (modified in-place).
+        skip_row_start: int.
+        skip_row_count: int.
 
     Returns: None.
     """
@@ -424,6 +428,8 @@ def crt_basis_extend_out(
         source_reciprocals,
         target_offsets,
         out,
+        skip_row_start,
+        skip_row_count,
     )
 
 
@@ -1230,6 +1236,45 @@ def moddown_qp_to_q_workspace_bytes(
     )
 
 
+def moddown_rescale_numerator_out(
+    base: torch.Tensor,
+    products: torch.Tensor,
+    p_times_base: torch.Tensor,
+    q_parameters: torch.Tensor,
+    drop_count: int,
+    numerator: torch.Tensor,
+    dropped: torch.Tensor,
+) -> None:
+    """
+    Typed wrapper for ``fhelium_rns_ops::moddown_rescale_numerator_out``.
+
+    Torch schema::
+
+        fhelium_rns_ops::moddown_rescale_numerator_out(Tensor base, Tensor products, Tensor p_times_base, Tensor q_parameters, int drop_count, Tensor(a!) numerator, Tensor(b!) dropped) -> ()
+
+    Args:
+        base: torch.Tensor.
+        products: torch.Tensor.
+        p_times_base: torch.Tensor.
+        q_parameters: torch.Tensor.
+        drop_count: int.
+        numerator: torch.Tensor (modified in-place).
+        dropped: torch.Tensor (modified in-place).
+
+    Returns: None.
+    """
+    _require_native()
+    torch.ops.fhelium_rns_ops.moddown_rescale_numerator_out(
+        base,
+        products,
+        p_times_base,
+        q_parameters,
+        drop_count,
+        numerator,
+        dropped,
+    )
+
+
 def montgomery_mul(
     lhs: torch.Tensor, rhs: torch.Tensor, rns_params: torch.Tensor
 ) -> torch.Tensor:
@@ -1452,6 +1497,8 @@ def montgomery_mul_row_scalars_standard_out(
 def montgomery_weighted_sum(
     ciphertexts: list[torch.Tensor],
     plaintexts: list[torch.Tensor],
+    layouts: list[str],
+    implicit: list[torch.Tensor],
     rns_params: torch.Tensor,
 ) -> torch.Tensor:
     """
@@ -1459,24 +1506,28 @@ def montgomery_weighted_sum(
 
     Torch schema::
 
-        fhelium_rns_ops::montgomery_weighted_sum(Tensor[] ciphertexts, Tensor[] plaintexts, Tensor rns_params) -> Tensor
+        fhelium_rns_ops::montgomery_weighted_sum(Tensor[] ciphertexts, Tensor[] plaintexts, str[] layouts, Tensor[] implicit, Tensor rns_params) -> Tensor
 
     Args:
         ciphertexts: list[torch.Tensor].
         plaintexts: list[torch.Tensor].
+        layouts: list[str].
+        implicit: list[torch.Tensor].
         rns_params: torch.Tensor.
 
     Returns: torch.Tensor.
     """
     _require_native()
     return torch.ops.fhelium_rns_ops.montgomery_weighted_sum(
-        ciphertexts, plaintexts, rns_params
+        ciphertexts, plaintexts, layouts, implicit, rns_params
     )
 
 
 def montgomery_weighted_sum_out(
     ciphertexts: list[torch.Tensor],
     plaintexts: list[torch.Tensor],
+    layouts: list[str],
+    implicit: list[torch.Tensor],
     rns_params: torch.Tensor,
     out: torch.Tensor,
 ) -> None:
@@ -1485,11 +1536,13 @@ def montgomery_weighted_sum_out(
 
     Torch schema::
 
-        fhelium_rns_ops::montgomery_weighted_sum_out(Tensor[] ciphertexts, Tensor[] plaintexts, Tensor rns_params, Tensor(a!) out) -> ()
+        fhelium_rns_ops::montgomery_weighted_sum_out(Tensor[] ciphertexts, Tensor[] plaintexts, str[] layouts, Tensor[] implicit, Tensor rns_params, Tensor(a!) out) -> ()
 
     Args:
         ciphertexts: list[torch.Tensor].
         plaintexts: list[torch.Tensor].
+        layouts: list[str].
+        implicit: list[torch.Tensor].
         rns_params: torch.Tensor.
         out: torch.Tensor (modified in-place).
 
@@ -1497,13 +1550,15 @@ def montgomery_weighted_sum_out(
     """
     _require_native()
     torch.ops.fhelium_rns_ops.montgomery_weighted_sum_out(
-        ciphertexts, plaintexts, rns_params, out
+        ciphertexts, plaintexts, layouts, implicit, rns_params, out
     )
 
 
 def montgomery_weighted_sums(
     ciphertexts: list[torch.Tensor],
     plaintexts: list[torch.Tensor],
+    layouts: list[str],
+    implicit: list[torch.Tensor],
     group_count: int,
     rns_params: torch.Tensor,
 ) -> torch.Tensor:
@@ -1512,11 +1567,13 @@ def montgomery_weighted_sums(
 
     Torch schema::
 
-        fhelium_rns_ops::montgomery_weighted_sums(Tensor[] ciphertexts, Tensor[] plaintexts, int group_count, Tensor rns_params) -> Tensor
+        fhelium_rns_ops::montgomery_weighted_sums(Tensor[] ciphertexts, Tensor[] plaintexts, str[] layouts, Tensor[] implicit, int group_count, Tensor rns_params) -> Tensor
 
     Args:
         ciphertexts: list[torch.Tensor].
         plaintexts: list[torch.Tensor].
+        layouts: list[str].
+        implicit: list[torch.Tensor].
         group_count: int.
         rns_params: torch.Tensor.
 
@@ -1524,13 +1581,15 @@ def montgomery_weighted_sums(
     """
     _require_native()
     return torch.ops.fhelium_rns_ops.montgomery_weighted_sums(
-        ciphertexts, plaintexts, group_count, rns_params
+        ciphertexts, plaintexts, layouts, implicit, group_count, rns_params
     )
 
 
 def montgomery_weighted_sums_out(
     ciphertexts: list[torch.Tensor],
     plaintexts: list[torch.Tensor],
+    layouts: list[str],
+    implicit: list[torch.Tensor],
     group_count: int,
     rns_params: torch.Tensor,
     out: torch.Tensor,
@@ -1540,11 +1599,13 @@ def montgomery_weighted_sums_out(
 
     Torch schema::
 
-        fhelium_rns_ops::montgomery_weighted_sums_out(Tensor[] ciphertexts, Tensor[] plaintexts, int group_count, Tensor rns_params, Tensor(a!) out) -> ()
+        fhelium_rns_ops::montgomery_weighted_sums_out(Tensor[] ciphertexts, Tensor[] plaintexts, str[] layouts, Tensor[] implicit, int group_count, Tensor rns_params, Tensor(a!) out) -> ()
 
     Args:
         ciphertexts: list[torch.Tensor].
         plaintexts: list[torch.Tensor].
+        layouts: list[str].
+        implicit: list[torch.Tensor].
         group_count: int.
         rns_params: torch.Tensor.
         out: torch.Tensor (modified in-place).
@@ -1553,7 +1614,148 @@ def montgomery_weighted_sums_out(
     """
     _require_native()
     torch.ops.fhelium_rns_ops.montgomery_weighted_sums_out(
-        ciphertexts, plaintexts, group_count, rns_params, out
+        ciphertexts, plaintexts, layouts, implicit, group_count, rns_params, out
+    )
+
+
+def montgomery_weighted_sums_stacked(
+    ciphertexts: list[torch.Tensor],
+    plaintexts: torch.Tensor,
+    layout: str,
+    implicit: torch.Tensor | None,
+    rns_params: torch.Tensor,
+) -> torch.Tensor:
+    """
+    Typed wrapper for ``fhelium_rns_ops::montgomery_weighted_sums_stacked``.
+
+    Torch schema::
+
+        fhelium_rns_ops::montgomery_weighted_sums_stacked(Tensor[] ciphertexts, Tensor plaintexts, str layout, Tensor? implicit, Tensor rns_params) -> Tensor
+
+    Args:
+        ciphertexts: list[torch.Tensor].
+        plaintexts: torch.Tensor.
+        layout: str.
+        implicit: torch.Tensor | None.
+        rns_params: torch.Tensor.
+
+    Returns: torch.Tensor.
+    """
+    _require_native()
+    return torch.ops.fhelium_rns_ops.montgomery_weighted_sums_stacked(
+        ciphertexts, plaintexts, layout, implicit, rns_params
+    )
+
+
+def montgomery_weighted_sums_stacked_out(
+    ciphertexts: list[torch.Tensor],
+    plaintexts: torch.Tensor,
+    layout: str,
+    implicit: torch.Tensor | None,
+    rns_params: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """
+    Typed wrapper for ``fhelium_rns_ops::montgomery_weighted_sums_stacked_out``.
+
+    Torch schema::
+
+        fhelium_rns_ops::montgomery_weighted_sums_stacked_out(Tensor[] ciphertexts, Tensor plaintexts, str layout, Tensor? implicit, Tensor rns_params, Tensor(a!) out) -> ()
+
+    Args:
+        ciphertexts: list[torch.Tensor].
+        plaintexts: torch.Tensor.
+        layout: str.
+        implicit: torch.Tensor | None.
+        rns_params: torch.Tensor.
+        out: torch.Tensor (modified in-place).
+
+    Returns: None.
+    """
+    _require_native()
+    torch.ops.fhelium_rns_ops.montgomery_weighted_sums_stacked_out(
+        ciphertexts, plaintexts, layout, implicit, rns_params, out
+    )
+
+
+def montgomery_weighted_sums_table(
+    ciphertexts: list[torch.Tensor],
+    table: torch.Tensor,
+    layout: str,
+    extent: int,
+    plaintext_batch: int,
+    group_count: int,
+    rns_params: torch.Tensor,
+) -> torch.Tensor:
+    """
+    Typed wrapper for ``fhelium_rns_ops::montgomery_weighted_sums_table``.
+
+    Torch schema::
+
+        fhelium_rns_ops::montgomery_weighted_sums_table(Tensor[] ciphertexts, Tensor table, str layout, int extent, int plaintext_batch, int group_count, Tensor rns_params) -> Tensor
+
+    Args:
+        ciphertexts: list[torch.Tensor].
+        table: torch.Tensor.
+        layout: str.
+        extent: int.
+        plaintext_batch: int.
+        group_count: int.
+        rns_params: torch.Tensor.
+
+    Returns: torch.Tensor.
+    """
+    _require_native()
+    return torch.ops.fhelium_rns_ops.montgomery_weighted_sums_table(
+        ciphertexts,
+        table,
+        layout,
+        extent,
+        plaintext_batch,
+        group_count,
+        rns_params,
+    )
+
+
+def montgomery_weighted_sums_table_out(
+    ciphertexts: list[torch.Tensor],
+    table: torch.Tensor,
+    layout: str,
+    extent: int,
+    plaintext_batch: int,
+    group_count: int,
+    rns_params: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """
+    Typed wrapper for ``fhelium_rns_ops::montgomery_weighted_sums_table_out``.
+
+    Torch schema::
+
+        fhelium_rns_ops::montgomery_weighted_sums_table_out(Tensor[] ciphertexts, Tensor table, str layout, int extent, int plaintext_batch, int group_count, Tensor rns_params, Tensor(a!) out) -> ()
+
+    Args:
+        ciphertexts: list[torch.Tensor].
+        table: torch.Tensor.
+        layout: str.
+        extent: int.
+        plaintext_batch: int.
+        group_count: int.
+        rns_params: torch.Tensor.
+        out: torch.Tensor (modified in-place).
+
+    Returns: None.
+    """
+    _require_native()
+    torch.ops.fhelium_rns_ops.montgomery_weighted_sums_table_out(
+        ciphertexts,
+        table,
+        layout,
+        extent,
+        plaintext_batch,
+        group_count,
+        rns_params,
+        out,
     )
 
 
@@ -2169,4 +2371,33 @@ def trailing_quotient_inverses(
     _require_native()
     return torch.ops.fhelium_rns_ops.trailing_quotient_inverses(
         moduli, drop_count, dtype
+    )
+
+
+def weighted_sum_plaintext_table(
+    members: list[torch.Tensor],
+    items: list[int],
+    layout: str,
+    implicit: list[torch.Tensor],
+    group_count: int,
+) -> torch.Tensor:
+    """
+    Typed wrapper for ``fhelium_rns_ops::weighted_sum_plaintext_table``.
+
+    Torch schema::
+
+        fhelium_rns_ops::weighted_sum_plaintext_table(Tensor[] members, int[] items, str layout, Tensor[] implicit, int group_count) -> Tensor
+
+    Args:
+        members: list[torch.Tensor].
+        items: list[int].
+        layout: str.
+        implicit: list[torch.Tensor].
+        group_count: int.
+
+    Returns: torch.Tensor.
+    """
+    _require_native()
+    return torch.ops.fhelium_rns_ops.weighted_sum_plaintext_table(
+        members, items, layout, implicit, group_count
     )

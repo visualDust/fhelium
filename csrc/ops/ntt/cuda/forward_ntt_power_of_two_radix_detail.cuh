@@ -18,8 +18,8 @@ __global__ void forward_ntt_power_of_two_radix_digit_kernel(
     const int start_stage,
     const int outer_twiddle_offset) {
   constexpr int RADIX = 1 << RADIX_BITS;
-  const int prime_row = blockIdx.x;
-  const int batch = blockIdx.z;
+  const int prime_row = blockIdx.z;
+  const int batch = blockIdx.x;
   const int tuple = blockIdx.y * kCudaBlockSize + threadIdx.x;
   const int N = static_cast<int>(a_acc.size(2));
   const int logN = __ffs(N) - 1;
@@ -400,8 +400,8 @@ __global__ void forward_ntt_radix16_smem_two_digit_tail_kernel(
     const int first_outer_twiddle_offset,
     const int second_outer_twiddle_offset) {
   constexpr int TILE_SIZE = fhelium::ntt::kNttSharedMemoryTileSize;
-  const int prime_row = blockIdx.x;
-  const int batch = blockIdx.z;
+  const int prime_row = blockIdx.z;
+  const int batch = blockIdx.x;
   const int tile_base = blockIdx.y * TILE_SIZE;
   const int N = static_cast<int>(a_acc.size(2));
   const int logN = __ffs(N) - 1;
@@ -472,7 +472,7 @@ void launch_forward_ntt_radix16_smem_two_digit_tail_cuda(
   constexpr int THREAD_COUNT = 64;
   const int rows = static_cast<int>(a_acc.size(1));
   const int N = static_cast<int>(a_acc.size(2));
-  const dim3 grid(rows, N / TILE_SIZE, a_acc.size(0));
+  const dim3 grid(a_acc.size(0), N / TILE_SIZE, rows);
   const size_t shared_bytes = 2 * TILE_SIZE * sizeof(scalar_t);
   forward_ntt_radix16_smem_two_digit_tail_kernel<scalar_t>
       <<<grid, THREAD_COUNT, shared_bytes, stream>>>(
@@ -499,8 +499,8 @@ __global__ void forward_ntt_power_of_two_radix_smem_tail_kernel(
     const int outer_offset3) {
   constexpr int TILE_SIZE = fhelium::ntt::kNttSharedMemoryTileSize;
   constexpr int RADIX_BITS = ROOT_ORDER == 16 ? 4 : (ROOT_ORDER == 8 ? 3 : 2);
-  const int prime_row = blockIdx.x;
-  const int batch = blockIdx.z;
+  const int prime_row = blockIdx.z;
+  const int batch = blockIdx.x;
   const int tile_base = blockIdx.y * TILE_SIZE;
   const int N = static_cast<int>(a_acc.size(2));
   const int logN = __ffs(N) - 1;
@@ -618,7 +618,7 @@ void launch_forward_ntt_fixed_radix_smem_tail_cuda(
   constexpr int THREAD_COUNT = 128;
   const int rows = static_cast<int>(a_acc.size(1));
   const int N = static_cast<int>(a_acc.size(2));
-  const dim3 grid(rows, N / TILE_SIZE, a_acc.size(0));
+  const dim3 grid(a_acc.size(0), N / TILE_SIZE, rows);
   const size_t shared_bytes = 2 * TILE_SIZE * sizeof(scalar_t);
   forward_ntt_power_of_two_radix_smem_tail_kernel<scalar_t, ROOT_ORDER>
       <<<grid, THREAD_COUNT, shared_bytes, stream>>>(a_acc,
@@ -647,7 +647,7 @@ void launch_forward_ntt_fixed_radix_digit_cuda(
   const int N = static_cast<int>(a_acc.size(2));
   const int tuple_count = N >> RADIX_BITS;
   const dim3 grid(
-      rows, (tuple_count + kCudaBlockSize - 1) / kCudaBlockSize, a_acc.size(0));
+      a_acc.size(0), (tuple_count + kCudaBlockSize - 1) / kCudaBlockSize, rows);
   forward_ntt_power_of_two_radix_digit_kernel<scalar_t, RADIX_BITS, ROOT_ORDER>
       <<<grid, kCudaBlockSize, 0, stream>>>(a_acc,
                                             outer_twiddles_acc,

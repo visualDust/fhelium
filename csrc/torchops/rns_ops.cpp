@@ -9,16 +9,37 @@ TORCH_LIBRARY_FRAGMENT(fhelium_rns_ops, m) {
   m.def("montgomery_mul(Tensor lhs, Tensor rhs, Tensor rns_params) -> Tensor");
   m.def(
       "montgomery_weighted_sum(Tensor[] ciphertexts, Tensor[] plaintexts, "
-      "Tensor rns_params) -> Tensor");
+      "str[] layouts, Tensor[] implicit, Tensor rns_params) -> Tensor");
   m.def(
       "montgomery_weighted_sum_out(Tensor[] ciphertexts, Tensor[] plaintexts, "
-      "Tensor rns_params, Tensor(a!) out) -> ()");
+      "str[] layouts, Tensor[] implicit, Tensor rns_params, Tensor(a!) out) "
+      "-> ()");
   m.def(
       "montgomery_weighted_sums(Tensor[] ciphertexts, Tensor[] plaintexts, "
-      "int group_count, Tensor rns_params) -> Tensor");
+      "str[] layouts, Tensor[] implicit, int group_count, Tensor rns_params) "
+      "-> Tensor");
   m.def(
       "montgomery_weighted_sums_out(Tensor[] ciphertexts, Tensor[] "
-      "plaintexts, int group_count, Tensor rns_params, Tensor(a!) out) -> ()");
+      "plaintexts, str[] layouts, Tensor[] implicit, int group_count, Tensor "
+      "rns_params, Tensor(a!) out) -> ()");
+  m.def(
+      "montgomery_weighted_sums_stacked(Tensor[] ciphertexts, Tensor "
+      "plaintexts, str layout, Tensor? implicit, Tensor rns_params) -> Tensor");
+  m.def(
+      "montgomery_weighted_sums_stacked_out(Tensor[] ciphertexts, Tensor "
+      "plaintexts, str layout, Tensor? implicit, Tensor rns_params, "
+      "Tensor(a!) out) -> ()");
+  m.def(
+      "montgomery_weighted_sums_table(Tensor[] ciphertexts, Tensor table, "
+      "str layout, int extent, int plaintext_batch, int group_count, Tensor "
+      "rns_params) -> Tensor");
+  m.def(
+      "montgomery_weighted_sums_table_out(Tensor[] ciphertexts, Tensor table, "
+      "str layout, int extent, int plaintext_batch, int group_count, Tensor "
+      "rns_params, Tensor(a!) out) -> ()");
+  m.def(
+      "weighted_sum_plaintext_table(Tensor[] members, int[] items, str "
+      "layout, Tensor[] implicit, int group_count) -> Tensor");
   m.def(
       "montgomery_mul_cyclic_compressed(Tensor lhs, Tensor compressed_rhs, "
       "Tensor rns_params) -> Tensor");
@@ -84,6 +105,10 @@ TORCH_LIBRARY_FRAGMENT(fhelium_rns_ops, m) {
       "montgomery_mul_row_scalars_standard_out(Tensor residues, Tensor "
       "row_scalars, Tensor rns_params, Tensor(a!) out) -> ()");
   m.def(
+      "moddown_rescale_numerator_out(Tensor base, Tensor products, Tensor "
+      "p_times_base, Tensor q_parameters, int drop_count, Tensor(a!) "
+      "numerator, Tensor(b!) dropped) -> ()");
+  m.def(
       "reduce_to_standard_(Tensor(a!) lazy_residues, Tensor rns_params) -> "
       "()");
   m.def(
@@ -99,7 +124,8 @@ TORCH_LIBRARY_FRAGMENT(fhelium_rns_ops, m) {
       "crt_basis_extend_out(Tensor source_residues, Tensor source_parameters, "
       "Tensor target_parameters, Tensor matrix, Tensor target_reciprocals, "
       "Tensor? source_normalizers, Tensor? source_reciprocals, Tensor? "
-      "target_offsets, Tensor(a!) out) -> ()");
+      "target_offsets, Tensor(a!) out, int skip_row_start=0, int "
+      "skip_row_count=0) -> ()");
   m.def(
       "crt_basis_extend(Tensor source_residues, Tensor source_parameters, "
       "Tensor target_parameters, Tensor matrix, Tensor target_reciprocals, "
@@ -140,6 +166,16 @@ TORCH_LIBRARY_IMPL(fhelium_rns_ops, CPU, m) {
   m.impl("montgomery_weighted_sums", &fhelium::rns::montgomery_weighted_sums);
   m.impl("montgomery_weighted_sums_out",
          &fhelium::rns::montgomery_weighted_sums_out);
+  m.impl("montgomery_weighted_sums_stacked",
+         &fhelium::rns::montgomery_weighted_sums_stacked);
+  m.impl("montgomery_weighted_sums_stacked_out",
+         &fhelium::rns::montgomery_weighted_sums_stacked_out);
+  m.impl("montgomery_weighted_sums_table",
+         &fhelium::rns::montgomery_weighted_sums_table);
+  m.impl("montgomery_weighted_sums_table_out",
+         &fhelium::rns::montgomery_weighted_sums_table_out);
+  m.impl("weighted_sum_plaintext_table",
+         &fhelium::rns::weighted_sum_plaintext_table);
   m.impl("montgomery_mul_cyclic_compressed",
          &fhelium::rns::montgomery_mul_cyclic_compressed);
   m.impl("montgomery_mul_contiguous_compressed",
@@ -178,6 +214,8 @@ TORCH_LIBRARY_IMPL(fhelium_rns_ops, CPU, m) {
          &fhelium::rns::montgomery_mul_row_scalars_standard);
   m.impl("montgomery_mul_row_scalars_standard_out",
          &fhelium::rns::montgomery_mul_row_scalars_standard_out);
+  m.impl("moddown_rescale_numerator_out",
+         &fhelium::rns::moddown_rescale_numerator_out);
   m.impl("reduce_to_standard_", &fhelium::rns::reduce_to_standard_);
   m.impl("center_residues_", &fhelium::rns::center_residues_);
   m.impl("shift_residues_positive_", &fhelium::rns::shift_residues_positive_);
@@ -200,6 +238,16 @@ TORCH_LIBRARY_IMPL(fhelium_rns_ops, CUDA, m) {
   m.impl("montgomery_weighted_sums", &fhelium::rns::montgomery_weighted_sums);
   m.impl("montgomery_weighted_sums_out",
          &fhelium::rns::montgomery_weighted_sums_out);
+  m.impl("montgomery_weighted_sums_stacked",
+         &fhelium::rns::montgomery_weighted_sums_stacked);
+  m.impl("montgomery_weighted_sums_stacked_out",
+         &fhelium::rns::montgomery_weighted_sums_stacked_out);
+  m.impl("montgomery_weighted_sums_table",
+         &fhelium::rns::montgomery_weighted_sums_table);
+  m.impl("montgomery_weighted_sums_table_out",
+         &fhelium::rns::montgomery_weighted_sums_table_out);
+  m.impl("weighted_sum_plaintext_table",
+         &fhelium::rns::weighted_sum_plaintext_table);
   m.impl("montgomery_mul_cyclic_compressed",
          &fhelium::rns::montgomery_mul_cyclic_compressed);
   m.impl("montgomery_mul_contiguous_compressed",
@@ -238,6 +286,8 @@ TORCH_LIBRARY_IMPL(fhelium_rns_ops, CUDA, m) {
          &fhelium::rns::montgomery_mul_row_scalars_standard);
   m.impl("montgomery_mul_row_scalars_standard_out",
          &fhelium::rns::montgomery_mul_row_scalars_standard_out);
+  m.impl("moddown_rescale_numerator_out",
+         &fhelium::rns::moddown_rescale_numerator_out);
   m.impl("reduce_to_standard_", &fhelium::rns::reduce_to_standard_);
   m.impl("center_residues_", &fhelium::rns::center_residues_);
   m.impl("shift_residues_positive_", &fhelium::rns::shift_residues_positive_);

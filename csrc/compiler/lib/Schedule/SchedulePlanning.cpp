@@ -267,6 +267,7 @@ class Planner {
     auto found = safeCallees.find(object);
     if (found != safeCallees.end()) return found->second;
     auto called = callee(object);
+    if (called->opaque) return safeCallees[object] = called->opaqueSafe;
     Planner planner(*called, module);
     bool result = std::all_of(planner.instructions.begin(),
                               planner.instructions.end(),
@@ -1339,6 +1340,15 @@ class Planner {
 };
 
 }  // namespace
+
+bool captureSafe(const Schedule& schedule, const ModuleSchedules& module) {
+  Planner planner(schedule, module);
+  return std::all_of(planner.instructions.begin(),
+                     planner.instructions.end(),
+                     [&](const Instruction* instruction) {
+                       return planner.safe(*instruction);
+                     });
+}
 
 std::vector<int64_t> destinationResults(const Schedule& schedule,
                                         const ModuleSchedules& module) {

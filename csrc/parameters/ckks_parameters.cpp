@@ -310,11 +310,14 @@ std::vector<std::vector<int64_t>> minimax_digits(c10::ArrayRef<int64_t> moduli,
 }  // namespace
 
 KeyLayout plan_key_layout(c10::ArrayRef<int64_t> moduli,
-                          c10::ArrayRef<int64_t> q_prime_ids) {
+                          c10::ArrayRef<int64_t> q_prime_ids,
+                          c10::ArrayRef<int64_t> excluded_prime_ids) {
   std::vector<int64_t> eligible;
   for (int64_t id = 0; id < static_cast<int64_t>(moduli.size()); ++id) {
     if (std::find(q_prime_ids.begin(), q_prime_ids.end(), id) ==
-        q_prime_ids.end()) {
+            q_prime_ids.end() &&
+        std::find(excluded_prime_ids.begin(), excluded_prime_ids.end(), id) ==
+            excluded_prime_ids.end()) {
       eligible.push_back(id);
     }
   }

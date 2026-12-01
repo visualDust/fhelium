@@ -9,10 +9,6 @@
             "path": "fhelium/benchmarks"
         },
         {
-            "name": "experimental",
-            "path": "fhelium/experimental"
-        },
-        {
             "name": "docs",
             "path": "docs"
         }

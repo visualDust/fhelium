@@ -209,7 +209,7 @@ def test_cpu_mixed_radix_auxiliary_strides() -> None:
 
 def test_cpu_indexed_ntt_auxiliary_strides() -> None:
     engine = _cpu_engine(p_count=1)
-    tables = engine._ntt_context_for("cpu").ntt_tables
+    tables = engine.ntt_context("cpu").ntt_tables
     rns_params = engine.rns_context("cpu").rns_parameter_tensor
     generator = torch.Generator().manual_seed(20260816)
     residues = torch.stack(
@@ -248,7 +248,7 @@ def test_transpose_strides_preserve_cpu_cuda_native_semantics() -> None:
         pytest.skip("CUDA is not available")
 
     engine = _cpu_engine(p_count=1)
-    tables = engine._ntt_context_for("cpu").ntt_tables
+    tables = engine.ntt_context("cpu").ntt_tables
     rns_params = engine.rns_context("cpu").rns_parameter_tensor
     generator = torch.Generator().manual_seed(20260818)
     residues = torch.stack(
@@ -721,3 +721,63 @@ def test_moddown_rounding_matches_integer_quotient(narrow, device):
             torch.testing.assert_close(default, expected, rtol=0, atol=0)
     torch.testing.assert_close(q, before[0], rtol=0, atol=0)
     torch.testing.assert_close(p, before[1], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="CUDA unavailable"
+            ),
+        ),
+    ],
+)
+def test_native_rns_ops_accept_batch_slices_of_component_major_values(
+    device: str,
+) -> None:
+    """A batch slice of [component, batch, limb, N] storage needs no copy."""
+
+    engine = _cpu_engine()
+    parameters = (
+        engine.rns_context(device)
+        .basis_parameters(0, include_p=True)
+        .native_parameters[:, :3]
+    )
+    moduli = torch.tensor(engine.config.moduli[:3], dtype=torch.int64)
+    generator = torch.Generator().manual_seed(20261130)
+
+    def residues(*shape: int) -> torch.Tensor:
+        raw = torch.randint(0, 2**62, (*shape, 3, 64), generator=generator)
+        values = raw % moduli.view(3, 1)
+        return values.to(engine.rns_context(device).dtype).to(device)
+
+    storage = residues(2, 4)
+    lhs = storage[:, 1:3]
+    rhs = residues(2, 2)
+    assert not lhs.is_contiguous()
+    with pytest.raises(RuntimeError):
+        lhs.view(-1, 3, 64)
+    expected = rns_ops.add_standard(lhs.contiguous(), rhs, parameters)
+
+    torch.testing.assert_close(
+        rns_ops.add_standard(lhs, rhs, parameters), expected, rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        rns_ops.montgomery_mul(lhs, rhs, parameters),
+        rns_ops.montgomery_mul(lhs.contiguous(), rhs, parameters),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        rns_ops.sum_standard_batch(lhs, 1, parameters),
+        rns_ops.sum_standard_batch(lhs.contiguous(), 1, parameters),
+        rtol=0,
+        atol=0,
+    )
+    untouched = storage[:, ::3].clone()
+    rns_ops.add_standard_(lhs, rhs, parameters)
+    torch.testing.assert_close(lhs, expected, rtol=0, atol=0)
+    torch.testing.assert_close(storage[:, ::3], untouched, rtol=0, atol=0)

@@ -202,24 +202,29 @@ struct TernarySampler {
 };
 
 // Rounds value i / stride with word i; indices that are not multiples of
-// `stride` select no value and return zero.
+// `stride` select no value and return zero. Magnitudes of at least 2^52 are
+// integers in binary64 and are returned unchanged; smaller values round to an
+// integer that binary64 represents exactly.
 struct StochasticRoundSampler {
   static constexpr int kWords = 1;
   const double* values;
   int64_t stride;
 
-  FHELIUM_RANDOM_HD int64_t operator()(const uint32_t* words, int64_t i) const {
+  FHELIUM_RANDOM_HD double operator()(const uint32_t* words, int64_t i) const {
     if (i % stride != 0) {
-      return 0;
+      return 0.0;
     }
     const double value = values[i / stride];
     const double magnitude = value < 0.0 ? -value : value;
+    if (magnitude >= 0x1p52) {
+      return value;
+    }
     const double base = static_cast<double>(static_cast<int64_t>(magnitude));
     const auto threshold =
         static_cast<uint32_t>((magnitude - base) * 4294967296.0);
     const int64_t rounded =
         static_cast<int64_t>(base) + (words[0] < threshold ? 1 : 0);
-    return value < 0.0 ? -rounded : rounded;
+    return static_cast<double>(value < 0.0 ? -rounded : rounded);
   }
 };
 
@@ -231,8 +236,9 @@ struct DirectOutput {
 
   FHELIUM_RANDOM_HD int64_t limbs() const { return 1; }
 
+  template <typename value_t>
   FHELIUM_RANDOM_HD void operator()(int64_t i,
-                                    int64_t value,
+                                    value_t value,
                                     int64_t,
                                     int64_t) const {
     data[i] = static_cast<T>(value);
@@ -247,8 +253,9 @@ struct StridedOutput {
 
   FHELIUM_RANDOM_HD int64_t limbs() const { return 1; }
 
+  template <typename value_t>
   FHELIUM_RANDOM_HD void operator()(int64_t i,
-                                    int64_t value,
+                                    value_t value,
                                     int64_t,
                                     int64_t) const {
     if (i % stride == 0) {
@@ -397,7 +404,8 @@ FHELIUM_RANDOM_HD void seeded_key_segment(const int64_t* seed_row,
   const uint64_t threshold =
       Width == 32 ? (0u - static_cast<uint32_t>(q)) % static_cast<uint32_t>(q)
                   : (uint64_t{0} - q) % q;
-  const auto candidate = [&](const uint32_t* block, int i, bool& accepted) -> uint64_t {
+  const auto candidate =
+      [&](const uint32_t* block, int i, bool& accepted) -> uint64_t {
     if constexpr (Width == 32) {
       const uint64_t product = static_cast<uint64_t>(block[i]) * q;
       accepted = static_cast<uint32_t>(product) >= threshold;
@@ -416,13 +424,16 @@ FHELIUM_RANDOM_HD void seeded_key_segment(const int64_t* seed_row,
     bool accepted;
     const uint64_t value = candidate(block, i, accepted);
 #pragma unroll
-    for (int j = (i > kSpare ? i - kSpare : 0); j <= (i < Count - 1 ? i : Count - 1); ++j)
+    for (int j = (i > kSpare ? i - kSpare : 0);
+         j <= (i < Count - 1 ? i : Count - 1);
+         ++j)
       if (accepted && filled == j) out[j] = static_cast<Out>(value);
     filled += accepted ? 1 : 0;
   }
   if (filled >= Count) return;
   filled = 0;
-  for (int attempt = 0; attempt < kSeededKeyAttemptLimit && filled < Count; ++attempt) {
+  for (int attempt = 0; attempt < kSeededKeyAttemptLimit && filled < Count;
+       ++attempt) {
     seeded_key_block<Rounds>(seed_row, row, segment, attempt, block);
 #pragma unroll
     for (int i = 0; i < kCandidates; ++i) {
@@ -440,11 +451,12 @@ FHELIUM_RANDOM_HD void seeded_key_segment(const int64_t* seed_row,
 // with modulus q; `first` is a multiple of kSeededKeyCoefficientsPerCall.
 // Out is uint32_t only when q < 2^32 holds for every row (int32 residues).
 template <int Rounds, typename Out>
-FHELIUM_RANDOM_HD void seeded_key_residues(const int64_t* seed_row,
-                                           int64_t row,
-                                           int64_t first,
-                                           uint64_t q,
-                                           Out out[kSeededKeyCoefficientsPerCall]) {
+FHELIUM_RANDOM_HD void seeded_key_residues(
+    const int64_t* seed_row,
+    int64_t row,
+    int64_t first,
+    uint64_t q,
+    Out out[kSeededKeyCoefficientsPerCall]) {
   if constexpr (sizeof(Out) == 4) {
     seeded_key_segment<Rounds, 32, 8>(seed_row, row, first / 8, q, out);
   } else if (q < (uint64_t{1} << 32)) {
@@ -464,7 +476,8 @@ inline void dispatch_seeded_key_rounds(int64_t rounds, Body&& body) {
       body(std::integral_constant<int, 12>{});
       return;
     default:
-      TORCH_CHECK_VALUE(false, "Unsupported seeded-key ChaCha round count ", rounds);
+      TORCH_CHECK_VALUE(
+          false, "Unsupported seeded-key ChaCha round count ", rounds);
   }
 }
 

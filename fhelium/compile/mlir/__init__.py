@@ -15,6 +15,16 @@ This package requires the compiler extension in ``fhelium._mlir``, built from
 
 from ._capture import CapturedFunction, TracedValue, capture
 from ._interpret import StateMismatch, execute
+from ._eager_python import emit_eager_python
+from ._visualize import render_svg
+from ._svg_presentation import (
+    SvgField,
+    SvgNodeSection,
+    SvgOperationContext,
+    SvgPresentation,
+    SvgTheme,
+    default_svg_color_key,
+)
 from ._ir import (
     ValueState,
     chain_attribute,
@@ -48,6 +58,14 @@ __all__ = [
     "create_context",
     "default_pipeline",
     "execute",
+    "emit_eager_python",
+    "render_svg",
+    "SvgField",
+    "SvgNodeSection",
+    "SvgOperationContext",
+    "SvgPresentation",
+    "SvgTheme",
+    "default_svg_color_key",
     "key_type",
     "plaintext_type",
     "required_keys",

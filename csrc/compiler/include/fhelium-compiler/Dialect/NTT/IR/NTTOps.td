@@ -32,6 +32,13 @@ def NTT_CoefficientStandardToNttMontgomeryOp
 def NTT_CoefficientMontgomeryToNttMontgomeryOp
     : NTT_Op<"coefficient_montgomery_to_ntt_montgomery"> {
   let summary = "Forward NTT of Montgomery residues to NTT/Montgomery";
+  let description = [{
+    With `reuse_start` and `reuse_count`, the second operand is an
+    NTT/Montgomery value whose rows [`reuse_start`, `reuse_start` +
+    `reuse_count`) are congruent to the forward transform of the same rows of
+    the first operand. Result rows in that range are read from the second
+    operand, the other rows are transformed, and the transform tables follow.
+  }];
 }
 def NTT_NttMontgomeryToCoefficientStandardOp
     : NTT_Op<"ntt_montgomery_to_coefficient_standard"> {

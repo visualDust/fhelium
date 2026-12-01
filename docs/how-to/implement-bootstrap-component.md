@@ -20,7 +20,7 @@ Every component's `evaluate` method receives an `fhelium.algorithms.Arithmetic` 
 
 Here $\rho_d$ is `config.rescale_divisor(d)`. `plaintext_scale(Δ, d)` returns the plaintext scale $\rho_d s_{d+1}/\Delta$ used by these products, `target_scales` exposes the schedule, `for_input(c, L)` follows the basis recurrence $s_{k+1}=s_k^2/\rho_k$ from an input's actual scale, and `engine` gives the remaining Eager operations such as `add`, `subtract` and `rotate`.
 
-The same `evaluate` call serves preparation and prepared execution. `bootstrap.prepare` and `linear.prepare` run it once while the arithmetic and the supplied callbacks select keys and encode constants and diagonals, recording each in the prepared object; later calls run it again and read the recorded entries. A component therefore obtains keys only from its `relinearization_key`, `rotation_paths` or `rotate` arguments and plaintexts only through `Arithmetic` methods or `encode_diagonal`, and its operation sequence depends only on the input's depth, scale and shape.
+The same `evaluate` call serves preparation and prepared execution. `bootstrap.prepare`, `linear.prepare` and `polynomial.prepare` run it once while the arithmetic and the supplied callbacks select keys and encode constants and diagonals, recording each in the prepared object; later calls run it again and read the recorded entries. A component therefore obtains keys only from its `relinearization_key`, `rotation_paths` or `rotate` arguments and plaintexts only through `Arithmetic` methods or `encode_diagonal`, and its operation sequence depends only on the input's depth, scale and shape.
 
 ## Polynomial approximation
 
@@ -111,8 +111,8 @@ class SparseStage:
     def reference(self, values):
         return self.matrix @ values
 
-def sparse_stages(slots, direction, generator, scale=1.0):
-    matrix = synthesize_sparse_map(slots, direction, generator, scale)
+def sparse_stages(slots, direction, scale=1.0):
+    matrix = synthesize_sparse_map(slots, direction, scale)
     return (SparseStage(slots, matrix),)
 ```
 

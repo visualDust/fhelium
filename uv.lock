@@ -3,6 +3,11 @@ revision = 3
 requires-python = ">=3.12, <3.14"
 
 [manifest]
+members = [
+    "fhelium",
+    "fhelium-heir",
+    "fhelium-mpc",
+]
 constraints = [{ name = "torch", specifier = "==2.15.0" }]
 
 [[package]]
@@ -149,7 +154,7 @@ wheels = [
 
 [[package]]
 name = "fhelium"
-version = "0.60.0"
+version = "0.60.1"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
@@ -171,6 +176,8 @@ build = [
     { name = "scikit-build-core" },
 ]
 dev = [
+    { name = "fhelium-heir" },
+    { name = "fhelium-mpc" },
     { name = "jsonschema" },
     { name = "packaging" },
     { name = "pre-commit" },
@@ -201,6 +208,8 @@ build = [
     { name = "scikit-build-core", specifier = "==1.0.3" },
 ]
 dev = [
+    { name = "fhelium-heir", editable = "plugins/heir" },
+    { name = "fhelium-mpc", editable = "plugins/mpc" },
     { name = "jsonschema", specifier = "==4.26.0" },
     { name = "packaging", specifier = "==26.3" },
     { name = "pre-commit", specifier = "==4.5.1" },
@@ -208,6 +217,36 @@ dev = [
     { name = "pytest", specifier = "==9.1.1" },
     { name = "ruff", specifier = "==0.15.22" },
     { name = "rust-just", specifier = "==1.58.0" },
+]
+
+[[package]]
+name = "fhelium-heir"
+version = "0.1.0"
+source = { editable = "plugins/heir" }
+dependencies = [
+    { name = "fhelium" },
+    { name = "numpy" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "fhelium", editable = "." },
+    { name = "numpy", specifier = ">=2.5.1" },
+]
+
+[[package]]
+name = "fhelium-mpc"
+version = "0.1.0"
+source = { editable = "plugins/mpc" }
+dependencies = [
+    { name = "fhelium" },
+    { name = "numpy" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "fhelium", editable = "." },
+    { name = "numpy", specifier = ">=2.5.1" },
 ]
 
 [[package]]

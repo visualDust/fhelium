@@ -235,7 +235,7 @@ NTT domain and Montgomery form are separate metadata dimensions even when a vali
 
 Public RNS operands use `[..., limb, coefficient]`. A full ciphertext uses `[component, *batch, limb, coefficient]`. Numerical implementations may select components or supply a component bundle to an operator whose ABI supports that prefix; the called schema determines which axes may be collapsed.
 
-Native CUDA helpers collapse only that homogeneous batch prefix into a zero-copy flattened view:
+Native transform and basis-conversion helpers collapse only that homogeneous batch prefix into a zero-copy flattened view:
 
 ```text
 [*batch, limb, N] -> [B_flat, limb, N]
@@ -243,7 +243,7 @@ Native CUDA helpers collapse only that homogeneous batch prefix into a zero-copy
 
 For an unbatched component, `B_flat=1`. RNS parameters retain their independent `[parameter, limb]` layout and are never interpreted as message batches. The owning operation determines whether components or hybrid digits are separate arguments or part of an accepted homogeneous prefix; their mathematical roles remain distinct after flattening.
 
-The collapse uses a zero-copy `view`. A caller that creates a non-collapsible layout must expose its repacking step. Native binary operators require equal `B_flat`, except for named shared-public operand requirements that allow a singleton batch.
+The collapse uses a zero-copy `view`. A caller that creates a non-collapsible layout must expose its repacking step. Two-operand elementwise operators instead broadcast the operand batch shapes as in `torch.broadcast_shapes` and expand both operands to the result batch shape as metadata-only views. Their kernels map a flattened result batch index $b$ to each operand's storage offset $\sum_k \lfloor b/\mathrm{inner}_k\rfloor \bmod \mathrm{size}_k\cdot\mathrm{stride}_k$ over the operand's stored batch axes (`csrc/ops/common/rns_broadcast.h`); repeated axes have stride zero and adjacent contiguous axes merge, so `[16, 8]` against `[16, 1]` uses one stored axis and no operand is copied.
 
 ## High-risk layout and state cases
 

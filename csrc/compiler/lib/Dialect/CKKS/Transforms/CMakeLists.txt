@@ -2,8 +2,10 @@ add_mlir_dialect_library(
   FHEliumCKKSTransforms
   AssignCkksDepths.cpp
   AssignCkksScales.cpp
+  GroupPlaintextOperands.cpp
   HoistRotations.cpp
   OutlinePreparation.cpp
+  RecoverStructuredSums.cpp
   SinkModSwitch.cpp
   DEPENDS
   FHEliumCKKSIncGen
