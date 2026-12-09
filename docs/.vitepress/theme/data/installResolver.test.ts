@@ -135,7 +135,7 @@ const linux = resolveInstall(
   {
     os: 'linux-x86_64',
     method: 'prebuilt-pip',
-    torch: '2.13',
+    torch: '2.14',
     compute: 'cuda-130',
     language: 'python',
   },
@@ -158,7 +158,7 @@ assert.ok(!optionsFor('compute', { os: 'windows-x86_64' }).includes('rocm'))
 assert.ok(!optionsFor('compute', { os: 'macos-arm64' }).includes('rocm'))
 const backToCuda = changeSelection(amd, 'compute', 'cuda-130')
 assert.equal(backToCuda.method, 'prebuilt-pip')
-assert.equal(backToCuda.torch, '2.13')
+assert.equal(backToCuda.torch, '2.14')
 assert.match(resolveInstall(backToCuda).commands[1], /--only-binary=fhelium/u)
 
 // C++ selects a source build and appends CMake configuration with the installed FHElium and Torch prefixes.
