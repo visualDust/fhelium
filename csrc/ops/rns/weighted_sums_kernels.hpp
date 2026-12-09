@@ -30,12 +30,13 @@
 #include <type_traits>
 #include <vector>
 
+#include "../common/launch.h"
 #include "../common/rns_parameters.h"
 #include "weighted_sums.h"
 
 namespace fhelium::rns::weighted_sums {
 
-constexpr int kBlockSize = 256;
+constexpr int kBlockSize = fhelium::work::kBlockSize;
 constexpr int kTableTerms = 64;
 
 // Plaintext words of a launch are read from `plaintext_words` and
@@ -386,7 +387,7 @@ __device__ __forceinline__ void weighted_sums_block(
                                            group * args.group_bytes;
         else if (sparse)
           chunk_implicit[term][g] =
-              args.plaintext_words != nullptr
+              args.implicit_words != nullptr
                   ? args.implicit_words[word_index]
                   : args.implicit_base +
                         (start + term) * args.implicit_term_bytes +
@@ -549,31 +550,39 @@ at::Tensor upload_table(const std::vector<int64_t>& words,
         static_cast<int>(std::min<size_t>(kWords, words.size() - offset));
     TableWords<kWords> chunk;
     std::memcpy(chunk.values, words.data() + offset, count * sizeof(int64_t));
-    write_table_kernel<kWords>
-        <<<1, kBlockSize, 0, stream>>>(data + offset, chunk, count);
+    fhelium_launch(
+        write_table_kernel<kWords>,
+        fhelium::work::write_table(count).config,
+        stream,
+        [&](fhelium::describe::Work& work) {
+          work.add(fhelium::work::write_table(count), {data + offset});
+        },
+        data + offset,
+        chunk,
+        count);
     check();
   }
   return table;
 }
 
-// A thread owns kGroups groups and, on rings of at least kBlockSize *
-// kCoefficients coefficients, kCoefficients adjacent coefficients; kTerms
-// terms are loaded before they accumulate. With kShared = 2 the thread also
-// owns two batch entries, batches / 2 apart, that read the same plaintext
-// row, so each plaintext value is loaded once for both.
+// Launches of the tile `kTile` (fhelium::work::WeightedSumTile) with
+// `coefficients` coefficients per thread, kTile.coefficients or 1.
 template <typename scalar_t,
           int kLayout,
-          int kGroups,
-          int kTerms,
-          int kShared,
-          int kCoefficients,
+          const fhelium::work::WeightedSumTile& kTile,
           typename Stream>
 void dispatch_tile(const Launch<scalar_t>& args,
+                   const WeightedSumOperands& sums,
                    int64_t batches,
+                   int64_t coefficients,
                    Stream stream) {
+  constexpr int kGroups = kTile.groups;
+  constexpr int kTerms = kTile.terms;
+  constexpr int kShared = kTile.shared;
+  using fhelium::work::kMaximumGridZ;
   const int64_t ring = int64_t{1} << args.log_ring;
-  // Grid z enumerates (batch, limb) rows in launches of at most 65535.
-  constexpr int64_t kMaximumGridZ = 65535;
+  // Grid z enumerates (batch, limb) rows in launches of at most
+  // kMaximumGridZ.
   const int64_t rows = batches / kShared * args.limbs;
   const auto run = [&](auto coefficients, auto strided) {
     constexpr int kCount = decltype(coefficients)::value;
@@ -582,21 +591,57 @@ void dispatch_tile(const Launch<scalar_t>& args,
       auto part = args;
       part.first_row = first;
       part.shared_step = static_cast<int>(batches / kShared);
-      const dim3 grid((args.groups + kGroups - 1) / kGroups,
-                      (ring + kBlockSize * kCount - 1) / (kBlockSize * kCount),
-                      std::min(kMaximumGridZ, rows - first));
-      weighted_sums_kernel<scalar_t,
-                           kLayout,
-                           kGroups,
-                           kCount,
-                           kTerms,
-                           kShared,
-                           kStrided><<<grid, kBlockSize, 0, stream>>>(part);
+      const fhelium::work::WeightedSumTile tile{
+          kGroups, kCount, kTerms, kShared};
+      const auto tile_rows = std::min(kMaximumGridZ, rows - first);
+      fhelium_launch(
+          weighted_sums_kernel<scalar_t,
+                               kLayout,
+                               kGroups,
+                               kCount,
+                               kTerms,
+                               kShared,
+                               kStrided>,
+          fhelium::work::weighted_sums_config(
+              tile, args.groups, ring, tile_rows),
+          stream,
+          [&](fhelium::describe::Work& work) {
+            fhelium::describe::Operands operands;
+            for (const auto& ciphertext : sums.ciphertexts)
+              operands.push_back(ciphertext.data_ptr());
+            int64_t plaintexts = 0;
+            if (sums.stacked.defined()) {
+              operands.push_back(sums.stacked.data_ptr());
+            } else if (!sums.plaintexts.empty()) {
+              for (const auto& plaintext : sums.plaintexts)
+                operands.push_back(plaintext.data_ptr());
+              plaintexts = static_cast<int64_t>(sums.plaintexts.size());
+            } else {
+              operands.push_back(sums.table.data_ptr());
+            }
+            operands.push_back(args.out + first * ring);
+            const auto plaintext_bytes = int64_t{args.limbs} *
+                                         args.plaintext_batch *
+                                         (int64_t{1} << args.log_extent) *
+                                         static_cast<int64_t>(sizeof(scalar_t));
+            work.add(fhelium::work::weighted_sums(
+                         tile,
+                         args.groups,
+                         args.terms,
+                         ring,
+                         tile_rows,
+                         static_cast<int64_t>(sums.ciphertexts.size()),
+                         plaintexts,
+                         plaintext_bytes,
+                         sizeof(scalar_t)),
+                     operands);
+          },
+          part);
     }
   };
   const auto select_width = [&](auto strided) {
-    if (ring >= kBlockSize * kCoefficients)
-      run(std::integral_constant<int, kCoefficients>{}, strided);
+    if (coefficients == kTile.coefficients)
+      run(std::integral_constant<int, kTile.coefficients>{}, strided);
     else
       run(std::integral_constant<int, 1>{}, strided);
   };
@@ -606,36 +651,41 @@ void dispatch_tile(const Launch<scalar_t>& args,
     select_width(std::false_type{});
 }
 
-// Cyclic plaintexts are read at every ring index, so batch entries that share
-// plaintext rows in pairs use the paired tile, which loads each plaintext
-// value once per pair. Contiguous and strided-sparse plaintexts are small,
-// and their launches use one entry per thread with four groups, four
-// coefficients and four terms.
+// Launches of the tile that fhelium::work::weighted_sums_tile selects.
 template <typename scalar_t, int kLayout, typename Stream>
 void dispatch_pairs(const Launch<scalar_t>& args,
+                    const WeightedSumOperands& sums,
                     int64_t batches,
                     Stream stream) {
-  if (kLayout == static_cast<int>(WeightedSumLayout::kCyclic) &&
-      batches % 2 == 0 && (batches / 2) % args.plaintext_batch == 0)
-    dispatch_tile<scalar_t, kLayout, 4, 2, 2, 2>(args, batches, stream);
+  const auto tile = fhelium::work::weighted_sums_tile(
+      kLayout == static_cast<int>(WeightedSumLayout::kCyclic),
+      batches,
+      args.plaintext_batch,
+      int64_t{1} << args.log_ring);
+  if (tile.shared == fhelium::work::kPairedTile.shared)
+    dispatch_tile<scalar_t, kLayout, fhelium::work::kPairedTile>(
+        args, sums, batches, tile.coefficients, stream);
   else
-    dispatch_tile<scalar_t, kLayout, 4, 4, 1, 4>(args, batches, stream);
+    dispatch_tile<scalar_t, kLayout, fhelium::work::kSingleTile>(
+        args, sums, batches, tile.coefficients, stream);
 }
 
 template <typename scalar_t, typename Stream>
 void dispatch_shape(const Launch<scalar_t>& args,
+                    const WeightedSumOperands& sums,
                     int layout,
                     int64_t batches,
                     Stream stream) {
   switch (layout) {
     case static_cast<int>(WeightedSumLayout::kCyclic):
-      return dispatch_pairs<scalar_t, 0>(args, batches, stream);
+      return dispatch_pairs<scalar_t, 0>(args, sums, batches, stream);
     case static_cast<int>(WeightedSumLayout::kContiguous):
-      return dispatch_pairs<scalar_t, 1>(args, batches, stream);
+      return dispatch_pairs<scalar_t, 1>(args, sums, batches, stream);
     case static_cast<int>(WeightedSumLayout::kStridedSparse):
-      return dispatch_pairs<scalar_t, 2>(args, batches, stream);
+      return dispatch_pairs<scalar_t, 2>(args, sums, batches, stream);
     default:
-      return dispatch_pairs<scalar_t, kMixedLayouts>(args, batches, stream);
+      return dispatch_pairs<scalar_t, kMixedLayouts>(
+          args, sums, batches, stream);
   }
 }
 
@@ -673,7 +723,8 @@ Launch<scalar_t> arguments(const WeightedSumOperands& sums,
   } else {
     args.plaintext_words = sums.table.defined() ? sums.table.data_ptr<int64_t>()
                                                 : words + ciphertext_words;
-    args.implicit_words = args.plaintext_words + sums.group_count * terms;
+    args.implicit_words =
+        sums.sparse ? args.plaintext_words + sums.group_count * terms : nullptr;
   }
   args.params = params.data_ptr<scalar_t>();
   args.param_stride0 = params.stride(0);
@@ -720,6 +771,7 @@ void launch(const WeightedSumOperands& sums,
   if (reference.scalar_type() == at::kInt) {
     dispatch_shape(
         arguments<int32_t>(sums, table, params, out, log_ring, log_extent),
+        sums,
         layout,
         batches,
         stream);
@@ -728,6 +780,7 @@ void launch(const WeightedSumOperands& sums,
                 "montgomery_weighted_sums requires int32 or int64 residues");
     dispatch_shape(
         arguments<int64_t>(sums, table, params, out, log_ring, log_extent),
+        sums,
         layout,
         batches,
         stream);

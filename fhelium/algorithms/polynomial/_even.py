@@ -44,11 +44,11 @@ class EvenChebyshevPlan:
             polynomial.max_error,
         )
 
-    def required_depths(self, polynomial: Polynomial) -> int:
+    def consumed_levels(self, polynomial: Polynomial) -> int:
         folded = self._fold(polynomial)
         if folded.degree == 0:
-            return self.evaluator.required_depths(folded)
-        return 1 + self.evaluator.required_depths(folded)
+            return self.evaluator.consumed_levels(folded)
+        return 1 + self.evaluator.consumed_levels(folded)
 
     def operation_inventory(self, polynomial: Polynomial) -> dict[str, int]:
         folded = self._fold(polynomial)
@@ -63,23 +63,26 @@ class EvenChebyshevPlan:
                 counts[name] = counts.get(name, 0) + 1
         return counts
 
-    def relinearization_depths(
-        self, polynomial: Polynomial, *, input_depth: int = 0
+    def relinearization_levels(
+        self, polynomial: Polynomial, *, input_level: int
     ) -> tuple[int, ...] | None:
         """Compose the actual T2 product and the folded evaluator's consumers."""
         folded = self._fold(polynomial)
-        declare = getattr(self.evaluator, "relinearization_depths", None)
+        declare = getattr(self.evaluator, "relinearization_levels", None)
         if not callable(declare):
             return None
         nonlinear = folded.degree > 0
-        depths = cast(
+        levels = cast(
             tuple[int, ...] | None,
-            declare(folded, input_depth=input_depth + int(nonlinear)),
+            declare(folded, input_level=input_level - int(nonlinear)),
         )
-        if depths is None:
+        if levels is None:
             return None
         return tuple(
-            sorted(set(depths) | ({input_depth} if nonlinear else set()))
+            sorted(
+                set(levels) | ({input_level} if nonlinear else set()),
+                reverse=True,
+            )
         )
 
     def evaluate(

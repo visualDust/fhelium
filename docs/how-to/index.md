@@ -43,9 +43,9 @@ Each guide states the required setup, the procedure, and the evidence that estab
 
 <DocGrid>
   <DocCard
-    title="Choose a preset and chain depth"
+    title="Choose a preset and modulus chain"
     description="Select a built-in or bootstrap preset, plan rescale transitions, actual scales, magnitude range, and precision."
-    href="/how-to/choose-preset-and-depth"
+    href="/how-to/choose-preset-and-level"
   />
   <DocCard
     title="Choose an NTT implementation"
@@ -114,7 +114,7 @@ Each guide states the required setup, the procedure, and the evidence that estab
   />
   <DocCard
     title="Choose a homogeneous batch size"
-    description="Compare batch throughput, latency, and working sets across active depths."
+    description="Compare batch throughput, latency, and working sets across active levels."
     href="/how-to/choose-homogeneous-batch-size"
   />
   <DocCard
@@ -149,7 +149,7 @@ Each guide states the required setup, the procedure, and the evidence that estab
   />
   <DocCard
     title="Diagnose a value-state mismatch"
-    description="Reconcile configuration, key relation, depth, scale, representation, and placement."
+    description="Reconcile configuration, key relation, level, scale, representation, and placement."
     href="/how-to/diagnose-value-state-mismatch"
   />
   <DocCard

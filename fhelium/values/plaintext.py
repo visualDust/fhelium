@@ -1,6 +1,8 @@
-"""Depth-specific CKKS plaintext values."""
+"""CKKS plaintext values on one prime basis."""
 
 from __future__ import annotations
+
+import math
 
 from copy import copy
 from dataclasses import dataclass
@@ -18,7 +20,6 @@ from fhelium.values.state import (
 from fhelium.values.tensor_resident import TensorResident
 from fhelium.values._validation import (
     validate_integral_tensor,
-    validate_nonnegative_depth,
     validate_prime_ids,
 )
 
@@ -61,12 +62,10 @@ class Plaintext(TensorResident):
 
     A program that needs the same semantic message in multiple arithmetic states
     constructs separate values. ``scale`` is the positive finite actual scale
-    $\Delta(v)$; ``depth`` identifies $Q_\ell$ but never substitutes for
-    ``prime_ids``.
+    $\Delta(v)$. For RNS data ``prime_ids`` list the pool primes of its rows; for slots and coefficient data they name the Q basis that encoding and reduction target, and an empty tuple selects the first chain basis of the Engine.
     """
 
     message: torch.Tensor | None
-    depth: int
     scale: float
     data: torch.Tensor | None = None
     representation: PlaintextRepresentation = "slots"
@@ -77,9 +76,6 @@ class Plaintext(TensorResident):
 
     def __post_init__(self) -> None:
         self.scale = coerce_scale(self.scale, value_name="Plaintext")
-        self.depth = validate_nonnegative_depth(
-            self.depth, value_name="Plaintext"
-        )
         if self.representation not in (
             "slots",
             "integer_coefficients",
@@ -100,7 +96,6 @@ class Plaintext(TensorResident):
                 self.polynomial_domain is not None
                 or self.modulus_basis is not None
                 or self.residue_representation is not None
-                or self.prime_ids
             ):
                 raise ValueError(
                     "Slots Plaintext cannot declare polynomial or RNS state"
@@ -145,10 +140,9 @@ class Plaintext(TensorResident):
             if (
                 self.modulus_basis is not None
                 or self.residue_representation is not None
-                or self.prime_ids
             ):
                 raise ValueError(
-                    "Coefficient Plaintext data cannot declare an RNS modulus_basis, residue_representation, or prime_ids"
+                    "Coefficient Plaintext data cannot declare an RNS modulus_basis or residue_representation"
                 )
             return
 
@@ -172,7 +166,9 @@ class Plaintext(TensorResident):
                 "NTT-domain RNS Plaintext must use Montgomery residues"
             )
         self.prime_ids = validate_prime_ids(
-            self.prime_ids, value_name="RNS Plaintext"
+            self.prime_ids,
+            value_name="RNS Plaintext",
+            require_increasing=self.modulus_basis == "Q",
         )
         if self.data.size(-2) != len(self.prime_ids):
             raise ValueError(
@@ -200,7 +196,7 @@ class Plaintext(TensorResident):
     def limb_count(self) -> int:
         """Number of represented RNS rows; zero for non-RNS representations."""
 
-        return len(self.prime_ids)
+        return len(self.prime_ids) if self.is_rns else 0
 
     @property
     def batch_shape(self) -> torch.Size:
@@ -241,7 +237,6 @@ class Plaintext(TensorResident):
         cls,
         *,
         message: torch.Tensor | None,
-        depth: int,
         scale: float,
         data: torch.Tensor | None,
         representation: PlaintextRepresentation,
@@ -254,7 +249,6 @@ class Plaintext(TensorResident):
 
         result: Self = object.__new__(cls)
         result.message = message
-        result.depth = depth
         result.scale = scale
         result.data = data
         result.representation = representation
@@ -268,7 +262,7 @@ class Plaintext(TensorResident):
         """Return a storage-sharing RNS row interval and its prime IDs.
 
         ``[start, stop)`` indexes stored limb positions, not global prime IDs.
-        All batch axes, depth, scale, and representation state are preserved;
+        All batch axes, scale, prime ids, and representation state are preserved;
         the result represents part of the same basis, not a rescaled value.
         Slots and non-RNS coefficient representations have no limb axis.
         """
@@ -318,7 +312,6 @@ class Plaintext(TensorResident):
                 "a slot vector for each value first"
             )
         metadata = (
-            "depth",
             "scale",
             "representation",
             "polynomial_domain",
@@ -356,7 +349,7 @@ class Plaintext(TensorResident):
         ``[start, stop)`` must be a nonempty interval within the selected axis.
         ``dim`` indexes ``batch_shape`` and accepts negative dimensions. The
         axis is retained even for a one-item interval. The active slots, coefficient, or RNS representation is preserved.
-        Depth, scale, prime IDs, and representation state are unchanged.
+        Scale, prime IDs, and representation state are unchanged.
         """
 
         if not self.is_batched:
@@ -434,7 +427,7 @@ class Plaintext(TensorResident):
         data_shape = None if self.data is None else tuple(self.data.shape)
         return (
             "Plaintext("
-            f"depth={self.depth}, scale={self.scale}, "
+            f"rows={len(self.prime_ids)}, log2_scale={math.log2(self.scale):.6g}, scale={self.scale}, "
             f"representation={self.representation!r}, "
             f"polynomial_domain={self.polynomial_domain!r}, modulus_basis={self.modulus_basis!r}, "
             f"residue_representation={self.residue_representation}, prime_ids={self.prime_ids}, "

@@ -1,6 +1,6 @@
 # fhelium-mpc
 
-`fhelium-mpc` is an Experimental FHElium plugin for multiparty and threshold CKKS. $N$ parties hold additive shares $s_i$ of a joint secret key $s=\sum_i s_i$ that no single party knows. The parties generate the joint public key and the relinearization, rotation and conjugation keys by exchanging messages; the resulting keys are ordinary FHElium keys, so a server evaluates encrypted programs with Eager operations or `fhelium.compile` exactly as with a single key. Afterwards any $t$ of the $N$ parties decrypt a result together, re-encrypt it under another public key, or refresh it to a higher depth in place of bootstrapping.
+`fhelium-mpc` is an Experimental FHElium plugin for multiparty and threshold CKKS. $N$ parties hold additive shares $s_i$ of a joint secret key $s=\sum_i s_i$ that no single party knows. The parties generate the joint public key and the relinearization, rotation and conjugation keys by exchanging messages; the resulting keys are ordinary FHElium keys, so a server evaluates encrypted programs with Eager operations or `fhelium.compile` exactly as with a single key. Afterwards any $t$ of the $N$ parties decrypt a result together, re-encrypt it under another public key, or refresh it to a higher level in place of bootstrapping.
 
 The protocols follow Mouchet, Troncoso-Pastoriza, Bossuat and Hubaux, "Multiparty Homomorphic Encryption from Ring-Learning-with-Errors" (PETS 2021). The interface can change between releases.
 
@@ -34,7 +34,7 @@ Below, $e$ terms are fresh Gaussian errors, $P$ is the auxiliary modulus of hybr
 | Rotation and conjugation keys | `rotation_key_share(step)`, `conjugation_key_share()`: $-a s_i+P\sigma_g(s_i)+e_i$ | `aggregate_rotation_key`, `aggregate_conjugation_key`: $(\sum_i h_i,\,a)$ |
 | Collective decryption | `decryption_share(ct, active, flooding)`: $c_1 s'_i+e^{\mathrm{flood}}_i$ | `combine_decryption`: plaintext of $c_0+\sum_i h_i$ |
 | Public-key switching (PCKS) to $(p'_0,p'_1)$ | `public_key_switch_share(ct, pk, active, flooding)`: $(c_1 s'_i+u_ip'_0+e^{\mathrm{flood}}_i,\ u_ip'_1+e_i)$ | `combine_public_key_switch`: $(c_0+\sum_i h_{0,i},\,\sum_i h_{1,i})$ |
-| Collective refresh | `refresh_share(ct, nonce, message_bits, flooding, active)` | `combine_refresh`: a ciphertext at the target depth |
+| Collective refresh | `refresh_share(ct, nonce, message_bits, flooding, active)` | `combine_refresh`: a ciphertext at the target level |
 
 The RKG result satisfies $k_0+k_1 s=P s^2+s e_0+u e_1+e_2+e_3$ on each digit, with $u=\sum_i u_i$. A party produces each RKG round once and erases $u_i$ after round two.
 
@@ -44,7 +44,7 @@ With $t<N$, every party deals its share once with `threshold_shares()`: party $i
 
 ### Collective refresh
 
-Refresh replaces bootstrapping when the parties are online. For a ciphertext at depth $\ell$ with scale $\Delta_{\mathrm{in}}$ and a target depth with scale $\Delta_{\mathrm{out}}$, let $r=\Delta_{\mathrm{out}}/\Delta_{\mathrm{in}}$. Party $i$ samples a mask $M_i$ uniformly from $[-2^b,2^b)$, where $b$ exceeds both `message_bits` (a bound on $\log_2|\Delta_{\mathrm{in}}m+e|$) and the flooding noise bound by the statistical security parameter $\lambda$, and sends
+Refresh replaces bootstrapping when the parties are online. For a ciphertext at level $\ell$ with scale $\Delta_{\mathrm{in}}$ and a target level with scale $\Delta_{\mathrm{out}}$, let $r=\Delta_{\mathrm{out}}/\Delta_{\mathrm{in}}$. Party $i$ samples a mask $M_i$ uniformly from $[-2^b,2^b)$, where $b$ exceeds both `message_bits` (a bound on $\log_2|\Delta_{\mathrm{in}}m+e|$) and the flooding noise bound by the statistical security parameter $\lambda$, and sends
 
 $$h_{0,i}=c_1s'_i-M_i+e^{\mathrm{flood}}_i \pmod{q_\ell},\qquad h_{1,i}=-a s'_i+\lfloor rM_i\rceil+e_i \pmod{Q_{\mathrm{out}}}.$$
 
@@ -57,9 +57,9 @@ import secrets
 import fhelium_mpc as mpc
 from fhelium.eager import Engine, flooding_profile
 
-server = Engine(config, allow_automatic_key_generation=False)
+server = Engine(parameters, allow_automatic_key_generation=False)
 desc = mpc.Descriptor(server, parties=["A", "B", "C"], threshold=2, crs_seed=secrets.token_bytes(32))
-parties = [mpc.Party(Engine(config), desc, name, device="cuda:0") for name in desc.parties]
+parties = [mpc.Party(Engine(parameters), desc, name, device="cuda:0") for name in desc.parties]
 
 server.set_public_key(mpc.aggregate_public_key(server, desc, [p.ckg_share() for p in parties]))
 round1 = mpc.aggregate_rkg_round1(server, desc, [p.rkg_round1() for p in parties])

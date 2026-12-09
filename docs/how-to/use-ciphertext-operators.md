@@ -9,14 +9,14 @@ import torch
 from fhelium.eager import Engine
 import fhelium as fh
 
-engine = Engine(fh.Preset.slots8192_scale40_depth7)
+engine = Engine(fh.Preset.slots8192_scale40_levels7)
 w = torch.linspace(-0.1, 0.1, engine.num_slots, dtype=torch.float64)
 
 def model(x, y):
     return ((x * y + w) * 0.5).roll(1) - x.sum()
 ```
 
-The function uses `+`, `-`, `*`, unary `-`, `.roll(shifts)`, `.sum()`, `torch.roll` and `torch.sum`, which accept Tensors and Ciphertexts alike. Tensor operands are public slot vectors of shape `[*batch, slots]`; Python ints multiply the residues without consuming depth; a float $x$ multiplies as $\operatorname{RandRound}(x\Delta_d)$ for the configured scale $\Delta_d$ of the operand's depth and consumes one depth, and adds at the operand's actual scale. A product of two ciphertexts ModSwitches the operand of lower depth to the other's depth and keeps scale $s_a s_b$; a sum or difference of two ciphertexts also aligns their scales by a scaled integer multiplication and rescale when they differ. For a batched ciphertext, `roll` and `sum` act on the slot axis, passed as `dims=-1` or `dim=-1`.
+The function uses `+`, `-`, `*`, unary `-`, `.roll(shifts)`, `.sum()`, `torch.roll` and `torch.sum`, which accept Tensors and Ciphertexts alike. Tensor operands are public slot vectors of shape `[*batch, slots]`; Python ints multiply the residues without consuming level; a float $x$ multiplies as $\operatorname{RandRound}(x\Delta_d)$ for the configured scale $\Delta_d$ of the operand's level and consumes one level, and adds at the operand's actual scale. A product of two ciphertexts ModSwitches the operand of lower level to the other's level and keeps scale $s_a s_b$; a sum or difference of two ciphertexts also aligns their scales by a scaled integer multiplication and rescale when they differ. For a batched ciphertext, `roll` and `sum` act on the slot axis, passed as `dims=-1` or `dim=-1`.
 
 ## 2. Compare with the Tensor reference
 
@@ -40,14 +40,14 @@ knobs.shadow = True
 clear_shadow_records()
 model(engine.encrypt_message(x), engine.encrypt_message(y))
 for record in shadow_records():
-    print(record.operation, record.depth, f"{record.max_error:.2e}")
+    print(record.operation, record.prime_ids, f"{record.max_error:.2e}")
 ```
 
 Shadow execution decrypts every intermediate result with the Engine's secret key; use it for diagnosis only.
 
 ## 3. Mix operators with Engine methods
 
-Operator results are ordinary Ciphertexts. Passing one to an Engine method applies its pending relinearization and rescale first, so the method receives a two-component coefficient-domain value at the reported depth and scale. Results of Engine methods are written values: operators apply to them, while Engine methods keep their own state requirements, for example `engine.add` raises `ScaleMismatchError` for different scales where `+` aligns them.
+Operator results are ordinary Ciphertexts. Passing one to an Engine method applies its pending relinearization and rescale first, so the method receives a two-component coefficient-domain value at the reported level and scale. Results of Engine methods are written values: operators apply to them, while Engine methods keep their own state requirements, for example `engine.add` raises `ScaleMismatchError` for different scales where `+` aligns them.
 
 ## 4. Provision keys
 
@@ -73,7 +73,7 @@ Capture records operators as `fhelium_logical` operations, and the default pipel
 
 ## Verify the outcome
 
-`compare` reports an error consistent with the depth and scale of the outputs, and the compiled function reports the same depth and scale as the Eager function.
+`compare` reports an error consistent with the basis and scale of the outputs, and the compiled function reports the same basis and scale as the Eager function.
 
 ## Related documentation
 

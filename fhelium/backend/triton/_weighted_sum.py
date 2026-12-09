@@ -16,9 +16,8 @@ from fhelium.backend.rns.operations import (
     StackedPlaintexts,
     weighted_sum_operands,
 )
-from fhelium.ir._operations import compressed, plaintext_product
+from fhelium.ir._operations import OperationStructure, operation_structure
 
-from ._budget import KernelBudget, KernelBudgetError
 from ._expressions import (
     BoundGraph,
     Expr,
@@ -26,12 +25,14 @@ from ._expressions import (
     ValueExpr,
     structured_value,
 )
-from ._pointwise import PointwisePlan, execution_parameters
+from ._pointwise import KernelLimitError, PointwisePlan, execution_parameters
 
 # Selecting among more pointer arguments raises register use: on sm_120 a
 # 511-term row used 118-127 registers per thread at 128 terms per launch and
 # 40-62 at 16-64 terms.
-WEIGHTED_SUM_KERNEL_BUDGET = (128, 96, 12000)
+# Ciphertext pointer arguments of one kernel, among which a term selects its
+# ciphertext.
+WEIGHTED_SUM_POINTERS = 96
 
 
 def _batch_view(value: torch.Tensor, lead: int, batch, tail: int):
@@ -102,7 +103,7 @@ def _advance(value: ValueExpr, steps: dict[int, int]) -> ValueExpr:
 class TritonWeightedSumImplementation:
     r"""Compute each group's sum $y_g=\sum_t c_t \tilde p_{g,t} R^{-1}$ in generated NTT/Montgomery loop kernels.
 
-    One kernel evaluates term $t=0$ and loops over the remaining terms with a ``tl.range`` loop, so its products and source are generated once rather than per term. The ciphertext of iteration $t$ is selected among the ciphertext pointer arguments, whose count ``kernel_budget`` bounds. A stacked plaintext operand is read at row $t$ through its term stride and a plaintext address table at word $tG+g$; both put the group $g$ on the launch grid, so one launch computes every group. List plaintexts use one launch per group with the same kernel. When a kernel exceeds ``kernel_budget`` (Montgomery products, pointer arguments and source lines, as in :func:`~fhelium.backend.triton._budget.kernel_cost`), or when the caller's ``term_chunk_size`` is smaller than the term count, consecutive term ranges are evaluated by successive launches, and each later launch adds its range to the stored partial sum. Every addition is reduced modulo each prime, so the result does not depend on the term partition. Dense and compressed plaintexts remain runtime operands; sparse implicit rows are loaded from their supplied Tensors.
+    One kernel evaluates term $t=0$ and loops over the remaining terms with a ``tl.range`` loop, so its products and source are generated once rather than per term. The ciphertext of iteration $t$ is selected among the ciphertext pointer arguments, at most ``max_pointers`` per kernel. A stacked plaintext operand is read at row $t$ through its term stride and a plaintext address table at word $tG+g$; both put the group $g$ on the launch grid, so one launch computes every group. List plaintexts use one launch per group with the same kernel. When a kernel exceeds ``max_pointers`` or the Montgomery call-site limit of generated kernels, or when the caller's ``term_chunk_size`` is smaller than the term count, consecutive term ranges are evaluated by successive launches, and each later launch adds its range to the stored partial sum. Every addition is reduced modulo each prime, so the result does not depend on the term partition. Dense and compressed plaintexts remain runtime operands; sparse implicit rows are loaded from their supplied Tensors.
     The implementation sets ``requires_request``: Compile selects it only when a caller names it or a fusion region requests it, and an unannotated weighted sum outside a region uses the native implementation.
     """
 
@@ -113,7 +114,7 @@ class TritonWeightedSumImplementation:
     )
     supports_in_place: bool = False
     requires_request: bool = True
-    kernel_budget: KernelBudget = WEIGHTED_SUM_KERNEL_BUDGET
+    max_pointers: int = WEIGHTED_SUM_POINTERS
 
     def resource_requirements(self, invocation):
         return ()
@@ -204,18 +205,22 @@ class TritonWeightedSumImplementation:
             values = [_value(i, layouts[i]) for i in range(len(layouts))]
 
             def term(operands: list[ValueExpr], kind: str) -> ValueExpr:
-                if kind == "dense":
-                    return structured_value(
-                        plaintext_product(),
-                        dict(enumerate(operands)),
-                        0,
-                        "fhelium_rns.multiply_plaintext",
+                name, attributes = (
+                    ("fhelium_rns.multiply_plaintext", {})
+                    if kind == "dense"
+                    else (
+                        "fhelium_rns.multiply_compressed_plaintext",
+                        {"compression_layout": kind},
                     )
+                )
+                structure = operation_structure(
+                    name, len(operands) + 1, attributes
+                )
                 return structured_value(
-                    compressed("multiply", len(operands) + 1, kind, False),
+                    cast(OperationStructure, structure),
                     dict(enumerate(operands)),
                     0,
-                    "fhelium_rns.multiply_compressed_plaintext",
+                    name,
                 )
 
             if form == "stacked":
@@ -297,7 +302,7 @@ class TritonWeightedSumImplementation:
             return PointwisePlan.build(
                 BoundGraph(tuple(layouts), (total,), {0: total}),
                 dtype=dtype,
-                kernel_budget=self.kernel_budget,
+                max_pointers=self.max_pointers,
                 # Programs of the same coefficients of every group run
                 # consecutively and share the ciphertext reads in L2.
                 interleave=groups,
@@ -453,7 +458,7 @@ class TritonWeightedSumImplementation:
                             radix,
                         )
                         break
-                    except KernelBudgetError:
+                    except KernelLimitError:
                         if stop - start == 1:
                             raise
                         # Later ranges keep the reduced length, so equal

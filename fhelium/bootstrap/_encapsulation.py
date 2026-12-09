@@ -1,7 +1,7 @@
 r"""Auxiliary moduli, keys and execution of encapsulated modulus raising.
 
-The auxiliary primes are the largest primes of the configured P directory.
-The low relation uses the source-depth Q basis with one auxiliary prime
+The auxiliary primes are the largest spare pool primes, outside every chain basis.
+The low relation uses the source Q basis with one auxiliary prime
 $P_{low}$. The return relation uses the next prime as guard $g$ and the
 fewest following primes $P_{ret}$ with $\log_2(gP_{ret})\ge\log_2 q_b+\log_2 g$,
 where $q_b$ is the source Q product.
@@ -24,16 +24,20 @@ class _AuxiliaryModuli(TypedDict):
     return_p_moduli: tuple[int, ...]
 
 
-def _auxiliary_moduli(config, source_depth: int) -> _AuxiliaryModuli:
-    candidates = sorted(config.p_moduli, reverse=True)
-    source = math.prod(config.active_q_moduli(source_depth))
+def _auxiliary_moduli(
+    parameters, source_basis: tuple[int, ...]
+) -> _AuxiliaryModuli:
+    candidates = sorted(
+        parameters.moduli_of(parameters.spare_prime_ids), reverse=True
+    )
+    source = math.prod(parameters.moduli_of(source_basis))
     count, product = 2, 1
     while count < len(candidates) and product < source:
         product *= candidates[count]
         count += 1
     if product < source:
         raise ValueError(
-            "the P directory cannot hold the encapsulation auxiliary primes"
+            "the spare pool primes cannot hold the encapsulation auxiliary primes"
         )
     return _AuxiliaryModuli(
         low_p_moduli=(candidates[0],),
@@ -54,8 +58,8 @@ def _add_encapsulation_keys(
     keys = engine.create_encapsulation_keys(
         secret_key,
         intermediate,
-        source_depth=plan.source_depth,
-        **_auxiliary_moduli(engine.config, plan.source_depth),
+        source_basis=plan.source_basis,
+        **_auxiliary_moduli(engine.parameters, plan.source_basis),
     )
     del intermediate
     inventory.update(keys)
@@ -63,12 +67,12 @@ def _add_encapsulation_keys(
 
 def _matching_keys(engine, plan, keys, device) -> dict[str, list]:
     """Encapsulation keys of each direction whose layout serves ``plan`` on ``device``."""
-    config = engine.config
-    auxiliary = _auxiliary_moduli(config, plan.source_depth)
+    parameters = engine.parameters
+    auxiliary = _auxiliary_moduli(parameters, plan.source_basis)
     rows = {
-        "to_intermediate": len(config.active_q_moduli(plan.source_depth))
+        "to_intermediate": len(plan.source_basis)
         + len(auxiliary["low_p_moduli"]),
-        "to_source": config.num_q_primes
+        "to_source": len(parameters.chain.prime_ids)
         + 1
         + len(auxiliary["return_p_moduli"]),
     }
@@ -129,7 +133,7 @@ def _select_keys(
 
 
 def _encapsulated_raise(
-    engine, method, value: Ciphertext, *, plan, target_depth: int, keys
+    engine, method, value: Ciphertext, *, plan, basis: tuple[int, ...], keys
 ) -> Ciphertext:
     if not isinstance(keys, tuple):
         keys = _select_keys(engine, plan, keys, value.device)
@@ -138,7 +142,7 @@ def _encapsulated_raise(
         value,
         low_key,
         return_key,
-        target_depth=target_depth,
+        basis=basis,
         moddown_rounding=method.moddown_rounding,
-        **_auxiliary_moduli(engine.config, value.depth),
+        **_auxiliary_moduli(engine.parameters, value.prime_ids),
     )

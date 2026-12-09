@@ -1942,6 +1942,35 @@ def multiply_two_component_ntt_montgomery_out(
     )
 
 
+def ntt_primes(
+    bits: float,
+    ring_dimension: int,
+    count: int,
+    direction: str,
+    exclude: list[int],
+) -> list[int]:
+    """
+    Typed wrapper for ``fhelium_ckks_ops::ntt_primes``.
+
+    Torch schema::
+
+        fhelium_ckks_ops::ntt_primes(float bits, int ring_dimension, int count, str direction, int[] exclude) -> int[]
+
+    Args:
+        bits: float.
+        ring_dimension: int.
+        count: int.
+        direction: str.
+        exclude: list[int].
+
+    Returns: list[int].
+    """
+    _require_native()
+    return torch.ops.fhelium_ckks_ops.ntt_primes(
+        bits, ring_dimension, count, direction, exclude
+    )
+
+
 def periodic_extent(period: int, log_n: int) -> int:
     """
     Typed wrapper for ``fhelium_ckks_ops::periodic_extent``.
@@ -2001,26 +2030,53 @@ def periodic_table_set(
     )
 
 
+def plan_key_digits(
+    moduli: list[int],
+    source_prime_ids: list[int],
+    auxiliary_prime_ids: list[int],
+) -> list[int]:
+    """
+    Typed wrapper for ``fhelium_ckks_ops::plan_key_digits``.
+
+    Torch schema::
+
+        fhelium_ckks_ops::plan_key_digits(int[] moduli, int[] source_prime_ids, int[] auxiliary_prime_ids) -> int[]
+
+    Args:
+        moduli: list[int].
+        source_prime_ids: list[int].
+        auxiliary_prime_ids: list[int].
+
+    Returns: list[int].
+    """
+    _require_native()
+    return torch.ops.fhelium_ckks_ops.plan_key_digits(
+        moduli, source_prime_ids, auxiliary_prime_ids
+    )
+
+
 def plan_key_layout(
-    moduli: list[int], q_prime_ids: list[int], excluded_prime_ids: list[int]
+    moduli: list[int],
+    source_prime_ids: list[int],
+    excluded_prime_ids: list[int],
 ) -> tuple[list[int], list[int]]:
     """
     Typed wrapper for ``fhelium_ckks_ops::plan_key_layout``.
 
     Torch schema::
 
-        fhelium_ckks_ops::plan_key_layout(int[] moduli, int[] q_prime_ids, int[] excluded_prime_ids) -> (int[], int[])
+        fhelium_ckks_ops::plan_key_layout(int[] moduli, int[] source_prime_ids, int[] excluded_prime_ids) -> (int[], int[])
 
     Args:
         moduli: list[int].
-        q_prime_ids: list[int].
+        source_prime_ids: list[int].
         excluded_prime_ids: list[int].
 
     Returns: tuple[list[int], list[int]].
     """
     _require_native()
     return torch.ops.fhelium_ckks_ops.plan_key_layout(
-        moduli, q_prime_ids, excluded_prime_ids
+        moduli, source_prime_ids, excluded_prime_ids
     )
 
 
@@ -2119,18 +2175,18 @@ def preset_names() -> list[str]:
 
 def preset_parameters(
     name: str,
-) -> tuple[int, list[int], list[int], list[int], Any, list[int]]:
+) -> tuple[int, list[int], list[int], list[int], Any]:
     """
     Typed wrapper for ``fhelium_ckks_ops::preset_parameters``.
 
     Torch schema::
 
-        fhelium_ckks_ops::preset_parameters(str name) -> (int, int[], int[], int[], float[], int[])
+        fhelium_ckks_ops::preset_parameters(str name) -> (int, int[], int[], int[], float[])
 
     Args:
         name: str.
 
-    Returns: tuple[int, list[int], list[int], list[int], Any, list[int]].
+    Returns: tuple[int, list[int], list[int], list[int], Any].
     """
     _require_native()
     return torch.ops.fhelium_ckks_ops.preset_parameters(name)
@@ -3739,24 +3795,6 @@ def scalar_arithmetic_out(
     )
 
 
-def scaling_primes(prime_bits: int, ring_dimension: int) -> list[int]:
-    """
-    Typed wrapper for ``fhelium_ckks_ops::scaling_primes``.
-
-    Torch schema::
-
-        fhelium_ckks_ops::scaling_primes(int prime_bits, int ring_dimension) -> int[]
-
-    Args:
-        prime_bits: int.
-        ring_dimension: int.
-
-    Returns: list[int].
-    """
-    _require_native()
-    return torch.ops.fhelium_ckks_ops.scaling_primes(prime_bits, ring_dimension)
-
-
 def slot_permutations(log_n: int) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Typed wrapper for ``fhelium_ckks_ops::slot_permutations``.
@@ -3793,24 +3831,6 @@ def slot_twist(
     """
     _require_native()
     return torch.ops.fhelium_ckks_ops.slot_twist(length, inverse, device)
-
-
-def special_primes(prime_bits: int, ring_dimension: int) -> list[int]:
-    """
-    Typed wrapper for ``fhelium_ckks_ops::special_primes``.
-
-    Torch schema::
-
-        fhelium_ckks_ops::special_primes(int prime_bits, int ring_dimension) -> int[]
-
-    Args:
-        prime_bits: int.
-        ring_dimension: int.
-
-    Returns: list[int].
-    """
-    _require_native()
-    return torch.ops.fhelium_ckks_ops.special_primes(prime_bits, ring_dimension)
 
 
 def table_slot_names(family: str, digit_count: int) -> list[str]:

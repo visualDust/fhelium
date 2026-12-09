@@ -5,7 +5,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from fhelium import CkksConfig, Preset
+from fhelium import Ring, assemble_chain
+from fhelium import CkksParameters, Preset
 from fhelium.backend.rns.tables import moddown_inverse_tables
 from fhelium.eager import Engine
 from fhelium.native.wrapper import ckks_ops, ntt_ops, rns_ops
@@ -34,21 +35,20 @@ def _transpose_layout(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def _cpu_engine(*, p_count: int = 2) -> Engine:
-    config = _small_config(p_count=p_count, max_depth=0)
-    return Engine(config, allow_automatic_key_generation=False)
+    parameters = _small_parameters(p_count=p_count, max_consumed_levels=0)
+    return Engine(parameters, allow_automatic_key_generation=False)
 
 
-def _small_config(
-    *, p_count: int, max_depth: int, narrow: bool = False
-) -> CkksConfig:
-    return CkksConfig.catalog_suffix_chain(
-        logN=12,
-        scale_bits=25 if narrow else 30,
-        depth=max_depth + 1,
-        p_count=p_count,
-        p_bits=28 if narrow else 60,
-        catalog_logN=17,
-        enforce_security_budget=False,
+def _small_parameters(
+    *, p_count: int, max_consumed_levels: int, narrow: bool = False
+) -> CkksParameters:
+    return assemble_chain(
+        ring=Ring(logN=12, enforce_security_budget=False),
+        rescales=(25 if narrow else 30,) * (max_consumed_levels + 1),
+        terminal=25 if narrow else 30,
+        auxiliary=(p_count, 28 if narrow else 60),
+        scale=2.0 ** (25 if narrow else 30),
+        prime_logN=17,
     )
 
 
@@ -56,11 +56,11 @@ def test_cpu_rns_and_ckks_vector_and_parameter_strides() -> None:
     engine = _cpu_engine()
     parameters = (
         engine.rns_context("cpu")
-        .basis_parameters(0, include_p=True)
+        .basis_parameters(engine.parameters.chain[-1], include_p=True)
         .native_parameters[:8, :3]
     )
     strided_parameters = _transpose_layout(parameters)
-    moduli = engine.config.moduli[:3]
+    moduli = engine.parameters.primes[:3]
     generator = torch.Generator().manual_seed(20260814)
     residues = torch.stack(
         [
@@ -150,7 +150,7 @@ def test_cpu_mixed_radix_auxiliary_strides() -> None:
     engine = _cpu_engine()
     parameters = (
         engine.rns_context("cpu")
-        .basis_parameters(0, include_p=True)
+        .basis_parameters(engine.parameters.chain[-1], include_p=True)
         .native_parameters[:8, :3]
     )
     generator = torch.Generator().manual_seed(20260815)
@@ -163,7 +163,7 @@ def test_cpu_mixed_radix_auxiliary_strides() -> None:
                 dtype=engine.rns_context("cpu").dtype,
                 generator=generator,
             )
-            for modulus in engine.config.moduli[:3]
+            for modulus in engine.parameters.primes[:3]
         ],
         dim=1,
     )
@@ -217,11 +217,11 @@ def test_cpu_indexed_ntt_auxiliary_strides() -> None:
             torch.randint(
                 0,
                 modulus,
-                (engine.config.N,),
+                (engine.parameters.ring.N,),
                 dtype=engine.rns_context("cpu").dtype,
                 generator=generator,
             )
-            for modulus in engine.config.moduli
+            for modulus in engine.parameters.primes
         ]
     )
 
@@ -256,11 +256,11 @@ def test_transpose_strides_preserve_cpu_cuda_native_semantics() -> None:
             torch.randint(
                 0,
                 modulus,
-                (engine.config.N,),
+                (engine.parameters.ring.N,),
                 dtype=engine.rns_context("cpu").dtype,
                 generator=generator,
             )
-            for modulus in engine.config.moduli
+            for modulus in engine.parameters.primes
         ]
     )
     even = _transpose_layout(tables.forward_even_indices)
@@ -287,7 +287,7 @@ def test_transpose_strides_preserve_cpu_cuda_native_semantics() -> None:
         tables.forward_twiddles.cuda(),
         cuda_parameters,
     ).cpu()
-    moduli = torch.tensor(engine.config.moduli)[:, None]
+    moduli = torch.tensor(engine.parameters.primes)[:, None]
     torch.testing.assert_close(
         torch.remainder(cuda_result, moduli),
         torch.remainder(cpu_result, moduli),
@@ -302,7 +302,7 @@ def test_cpu_created_values_remain_valid_after_cuda_transfer() -> None:
         pytest.skip("CUDA is not available")
 
     cpu_engine = Engine(
-        Preset.slots8192_scale40_depth7, rng_seed=911, rng_nonce=4
+        Preset.slots8192_scale40_levels7, rng_seed=911, rng_nonce=4
     )
     secret_key = cpu_engine.create_secret_key(device="cpu")
     public_key = cpu_engine.create_public_key(secret_key, device="cpu")
@@ -313,7 +313,7 @@ def test_cpu_created_values_remain_valid_after_cuda_transfer() -> None:
     cpu_plaintext = cpu_engine.decrypt(ciphertext, secret_key)
 
     cuda_engine = Engine(
-        Preset.slots8192_scale40_depth7,
+        Preset.slots8192_scale40_levels7,
         allow_automatic_key_generation=False,
     )
     cuda_ciphertext = ciphertext.to("cuda:0")
@@ -330,7 +330,8 @@ def test_cpu_created_values_remain_valid_after_cuda_transfer() -> None:
         cpu_ntt.to("cuda:0")
     )
     moduli = torch.tensor(
-        cpu_engine.config.q_moduli, dtype=ciphertext.data.dtype
+        cpu_engine.parameters.moduli_of(cpu_engine.parameters.chain[-1]),
+        dtype=ciphertext.data.dtype,
     )[:, None]
     for component in range(ciphertext.data.size(0)):
         torch.testing.assert_close(
@@ -401,8 +402,8 @@ def test_cpu_keyswitch_moddown_supports_more_than_eight_p_rows_and_strides() -> 
     None
 ):
     engine = _cpu_engine(p_count=9)
-    q_moduli = engine.config.q_moduli
-    p_moduli = engine.config.p_moduli
+    q_moduli = engine.parameters.moduli_of(engine.parameters.chain[-1])
+    p_moduli = engine.parameters.moduli_of(engine.parameters.spare_prime_ids)
     generator = torch.Generator().manual_seed(20260817)
     q_residues = torch.stack(
         [
@@ -428,10 +429,10 @@ def test_cpu_keyswitch_moddown_supports_more_than_eight_p_rows_and_strides() -> 
             for modulus in p_moduli
         ]
     ).unsqueeze(0)
-    inverse = moddown_inverse_tables(engine.rns_context("cpu"))[0]
+    inverse = moddown_inverse_tables(engine.rns_context("cpu"))[-1]
     parameters = (
         engine.rns_context("cpu")
-        .basis_parameters(0, include_p=True)
+        .basis_parameters(engine.parameters.chain[-1], include_p=True)
         .native_parameters
     )
 
@@ -439,7 +440,7 @@ def test_cpu_keyswitch_moddown_supports_more_than_eight_p_rows_and_strides() -> 
         q_residues,
         p_residues,
         inverse,
-        tuple(engine.config.moduli),
+        tuple(engine.parameters.primes),
         montgomery_radix=engine.rns_context("cpu").montgomery_parameters.R,
     )
     actual = ckks_ops.keyswitch_moddown_qp_to_q(
@@ -456,11 +457,11 @@ def test_cpu_keyswitch_moddown_supports_more_than_eight_p_rows_and_strides() -> 
 @pytest.mark.parametrize(
     "configuration",
     [
-        _small_config(p_count=1, max_depth=2),
-        Preset.slots16384_scale30_depth22,
-        _small_config(p_count=2, max_depth=2, narrow=True),
-        _small_config(p_count=4, max_depth=2),
-        _small_config(p_count=6, max_depth=2),
+        _small_parameters(p_count=1, max_consumed_levels=2),
+        Preset.slots16384_scale30_levels22,
+        _small_parameters(p_count=2, max_consumed_levels=2, narrow=True),
+        _small_parameters(p_count=4, max_consumed_levels=2),
+        _small_parameters(p_count=6, max_consumed_levels=2),
     ],
     ids=[
         "custom-p1",
@@ -471,23 +472,27 @@ def test_cpu_keyswitch_moddown_supports_more_than_eight_p_rows_and_strides() -> 
     ],
 )
 def test_cuda_multistep_moddown_matches_integer_reference(
-    configuration: Preset | CkksConfig,
+    configuration: Preset | CkksParameters,
 ) -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
 
     engine = Engine(configuration, allow_automatic_key_generation=False)
-    key_switch_depth_count = len(
+    key_switch_consumed_levels_count = len(
         moddown_inverse_tables(engine.rns_context("cpu"))
     )
-    depths = sorted(
-        {0, key_switch_depth_count // 2, key_switch_depth_count - 1}
+    consumption_counts = sorted(
+        {
+            0,
+            key_switch_consumed_levels_count // 2,
+            key_switch_consumed_levels_count - 1,
+        }
     )
-    p_count = engine.config.num_p_primes
-    for depth in depths:
-        generator = torch.Generator().manual_seed(20260819 + depth)
+    p_count = len(engine.parameters.spare_prime_ids)
+    for consumed_levels in consumption_counts:
+        generator = torch.Generator().manual_seed(20260819 + consumed_levels)
         basis = engine.rns_context("cpu").basis_parameters(
-            depth, include_p=True
+            engine.parameters.chain[-1 - (consumed_levels)], include_p=True
         )
         q_moduli = basis.moduli[:-p_count]
         p_moduli = basis.moduli[-p_count:]
@@ -517,7 +522,9 @@ def test_cuda_multistep_moddown_matches_integer_reference(
             ],
             dim=1,
         )
-        inverse = moddown_inverse_tables(engine.rns_context("cpu"))[depth]
+        inverse = moddown_inverse_tables(engine.rns_context("cpu"))[
+            -1 - consumed_levels
+        ]
         parameters = basis.native_parameters
         expected = _moddown_reference(
             q_residues,
@@ -641,11 +648,13 @@ def test_moddown_rounding_matches_integer_quotient(narrow, device):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
     engine = Engine(
-        _small_config(p_count=2, max_depth=0, narrow=narrow),
+        _small_parameters(p_count=2, max_consumed_levels=0, narrow=narrow),
         allow_automatic_key_generation=False,
     )
-    q_moduli = tuple(engine.config.q_moduli)
-    p_moduli = tuple(engine.config.p_moduli)
+    q_moduli = tuple(engine.parameters.moduli_of(engine.parameters.chain[-1]))
+    p_moduli = tuple(
+        engine.parameters.moduli_of(engine.parameters.spare_prime_ids)
+    )
     p_product = prod(p_moduli)
     q_product = prod(q_moduli)
     half = (p_product - 1) // 2
@@ -674,10 +683,10 @@ def test_moddown_rounding_matches_integer_quotient(narrow, device):
         device=device,
     ).unsqueeze(0)
     q, p = _gap_last_axis(q), _gap_last_axis(p)
-    inverse = moddown_inverse_tables(engine.rns_context("cpu"))[0].to(device)
+    inverse = moddown_inverse_tables(engine.rns_context("cpu"))[-1].to(device)
     parameters = (
         engine.rns_context("cpu")
-        .basis_parameters(0, include_p=True)
+        .basis_parameters(engine.parameters.chain[-1], include_p=True)
         .native_parameters.to(device)
     )
     offsets = torch.tensor(
@@ -743,10 +752,10 @@ def test_native_rns_ops_accept_batch_slices_of_component_major_values(
     engine = _cpu_engine()
     parameters = (
         engine.rns_context(device)
-        .basis_parameters(0, include_p=True)
+        .basis_parameters(engine.parameters.chain[-1], include_p=True)
         .native_parameters[:, :3]
     )
-    moduli = torch.tensor(engine.config.moduli[:3], dtype=torch.int64)
+    moduli = torch.tensor(engine.parameters.primes[:3], dtype=torch.int64)
     generator = torch.Generator().manual_seed(20261130)
 
     def residues(*shape: int) -> torch.Tensor:

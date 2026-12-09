@@ -1,53 +1,58 @@
 # Troubleshooting
 
-Docs: [Diagnose a value-state mismatch](https://fhelium.550w.host/how-to/diagnose-value-state-mismatch), [Diagnose Compile failures](https://fhelium.550w.host/how-to/diagnose-compile-failures), [Diagnose a Residency failure](https://fhelium.550w.host/how-to/diagnose-residency-failure), [Diagnose a distributed hang](https://fhelium.550w.host/how-to/diagnose-distributed-hang).
+## Locate a numerical discrepancy
 
-## Eager values and keys
+Compare the ordinary model, the plaintext circuit with the same approximations, and decrypted execution. If the first comparison fails, inspect polynomial intervals, quantization, masks, and client completion. If the second fails, compare stage outputs to find the first mismatch, then inspect packing, actual scale, basis, domain, and refresh range. Keep the original tolerance while finding the cause.
 
-| Message | Cause | Fix |
+| Symptom | Likely cause | Useful check or correction |
 | --- | --- | --- |
-| `ValueError: Ciphertext multiplication requires NTT/Montgomery inputs; convert with coefficient_domain_to_ntt_domain` | `multiply` on coefficient-domain operands | Convert both operands with `coefficient_domain_to_ntt_domain` |
-| `StateError: add operands disagree on depth: 0 and 1; align them before the operation` (also `prime_ids`, basis, domain, components) | Operands in different states | `mod_switch_to_depth(value, other.depth)` on the shallower operand; convert domains to match |
-| `ScaleMismatchError: add requires exactly equal scales: lhs.scale=..., rhs.scale=..., ratio=...` | Operands with different actual scales (`add`, `subtract`, `add_plaintext`, `sum_ciphertexts`, `sum_plaintext_products`) | Match rescale paths, or adjust one operand with `multiply_constant` and rescale |
-| `MaximumDepthError: Ciphertext modulus-chain depth is exhausted: depth=7, maximum_depth=7.` | More rescales than the preset provides | Larger-depth preset, fewer multiplicative levels, or bootstrapping |
-| `KeyError: 'engine.keys has no rotation key path for step S; it holds rotation steps [...]'` | Rotation whose step has no key and no path over the held steps, automatic generation disabled | Add the key: `engine.keys.add(engine.create_rotation_key(S, sk))`, or `engine.create_keys(compiled.required_keys(x))` |
-| `KeyError: 'engine.keys has no RelinearizationKey for Q rows of depth d on DEVICE ...'` | Product or `relinearize(v)` without a key in `engine.keys`, generation disabled | `engine.keys.add(engine.create_relinearization_key(sk, device=...))` |
-| `ValueError: Operator operands belong to different Engines` / `This Ciphertext has no Engine` | Operator on values of two Engines, or on a loaded value | `engine.attach(ct)` binds a value to one Engine |
-| `RuntimeError: Secret-key generation is disabled` | A missing key would be generated, but the Engine has no secret key | Provision the keys in `engine.keys` before evaluation |
-| `ValueError: <op> requires <Key> material on cuda:N, but the selected key is on ...` | Key on another device | Create keys with `device=`, `.to(device)`, or `Engine(allow_automatic_key_replication=True)` |
-| `ValueError: The periodic message must admit a shorter encoded axis` | `prepare_compressed_plaintext` with a full-length message that does not tile | Pass the period (e.g. 16 values) or use an uncompressed plaintext |
-| `NativeExtensionError` on import or first operation | Native library missing or ABI mismatch with installed PyTorch | `python scripts/check_env.py`; reinstall a matching wheel ([Installation](https://fhelium.550w.host/tutorial/installation)) |
-| Large decryption error | Scale too small, or input outside the polynomial approximation interval | Check `value.scale`, input range vs `chebyshev_fit(..., domain=...)`, compare per stage with clear values |
+| A polynomial fails away from zero | Its normalized coordinate or interval is wrong | `chebyshev_fit(domain=(a,b))` expects evaluation at `(2*x-a-b)/(b-a)` |
+| Error appears only on certain examples/channels | Calibration range was exceeded | Inspect held-out pre-activation ranges and per-channel bounds |
+| Slot groups are permuted or mixed | Rotation direction, block wrapping, or layout conversion | Simulate masks and `torch.roll` on plaintext indices; verify pack/unpack equations |
+| Residual addition has wrong magnitude | Scale-label changes or folded units disagree | Reconstruct the physical message represented on each branch |
+| Large error begins after refresh | Input range/scale/period disagrees with the bootstrap plan | Compare against `source_basis`, expected scale, and sparse-message period |
 
-## Capture (`fhelium.compile.CaptureError`)
+## Values and keys
 
-| Message | Cause | Fix |
+| Error or symptom | Cause | Resolution |
 | --- | --- | --- |
-| `compile found <n> Engines reachable from the source and its arguments; select one with engine=` | Zero or several Engines among the arguments and the source's closure, globals, defaults, or instance | Pass `fc.compile(fn, engine=engine)` |
-| `compiled functions take at least one Ciphertext argument` | All arguments are plaintexts, Tensors, or scalars | Pass the encrypted input as an argument |
-| `captured outputs must be traced values, got <type>` (`TypeError`) | The function returns a captured key, plaintext, or Python object | Return ciphertexts computed from the arguments, in tuples or lists |
-| `Compiled argument <name> has unsupported type <type>` (`TypeError`) | An argument outside CKKS values, keys, Tensors, Engines, Python scalars, and containers of them | Pass that object through the closure or convert it |
+| `ScaleMismatchError` | Direct add/subtract/sum operands have unequal actual scales | Align their mathematical normalization and rescale path; inspect `value.scale` |
+| `StateError` naming `prime_ids`, domain, or components | Direct operands have incompatible states | Modulus-switch the higher-level operand, convert domains, or relinearize as the intended operation requires |
+| Multiplication requires NTT/Montgomery inputs | Direct `multiply` received coefficient-domain values | Apply `coefficient_domain_to_ntt_domain` to the operands |
+| `ChainEndError` | The path has exhausted its rescale transitions | Revisit the schedule, choose a longer chain, or insert a planned refresh |
+| Missing rotation/relinearization key | The inventory lacks a usable key/path/layout | Provision from `required_keys` or the algorithm's rotation/key requirements before serving |
+| Selected key is on another device | Material placement differs from the operand | Move keys, prepare on the correct device, or select automatic replication |
+| Operator operands belong to different Engines | Values have different attached contexts | Select the intended context and use `engine.attach` for compatible loaded values |
+| `NativeExtensionError` | Missing native library or binary identity mismatch | Run the environment helper and install a matching FHElium/PyTorch build |
 
-Capture runs the Python body once on traced ciphertexts: Python branches and loops are evaluated at capture time, and a Residency call or a branch on traced data inside the body does not become part of the schedule. Keep such decisions outside the compiled function.
+`engine.parameters.chain[level]` identifies a basis by remaining rescale count. When diagnosing scale errors, count the dropped/restored prime products rather than assuming one prime per level. [Value-state diagnosis](https://fhelium.550w.host/how-to/diagnose-value-state-mismatch) provides detailed examples.
 
-## Compiled calls, cache, export, load
+## Compilation and Graph execution
 
-| Message | Cause | Fix |
+| Symptom | Cause | Resolution |
 | --- | --- | --- |
-| `SpecializationMiss: No prepared specialization matches this invocation; ...` | `on_miss="error"` or loaded artifact; argument conditions (depth, scale, shape, scalar value) differ | `compiled.prepare(*args)` or export with that signature; check which argument differs |
-| `stats()["cache"] == {'ineligible': 'Unsupported Python cache syntax: ImportFrom'}` | Source outside the cacheable subset (also `Unsupported method call: <name>`, `Unsupported external callable`, `Dynamic call targets are not cached`) | Optional: move imports and unsupported calls out of the function; otherwise each process captures again |
-| Many specializations, slow first calls | A scalar argument varies by value, or inputs at different depths | Pass varying values as Tensors/plaintexts; normalize depth |
-| `ExportError: Schedules with Python calls cannot be exported: ...` | Operation without a native implementation in the schedule | Remove the Python-only operation or keep the callable in-process |
-| `ValueError: a call cannot run on declared keys; ...` / `the specialization reads declared keys without data; ...` | A call reads keys from `engine.declare_key` | Declared keys are for `prepare` and `fc.export`; call with generated keys of the same role and layout |
-| `ExportError: material <sym> is a compact key; export expanded keys` | An example call read a compact key | Expand it with `KeySwitchKey.expand` before export; `fc.load` accepts compact keys |
-| `ValueError: No supplied key matches artifact keys <sym> (<role>)` | `fc.load(keys=...)` missing a key or wrong layout | Supply the key the exporter used (same step, depth layout); save keys with `fh.save_value` |
-| `Artifact identity mismatch: <field>` | Different FHElium native build, Triton, Torch ABI, or CUDA runtime between export and load | Load with the same build, or re-export |
-| `Unsupported artifact schema version in <path>` | Artifact from another FHElium version | Re-export |
-| Steady latency higher than expected; `detached_outputs` grows | Previous result still referenced at the next call | `del out` before the next call or copy to host |
-| `fallback_reason`: `Graph execution requires Tensor inputs on one CUDA device` | A Tensor, ciphertext, or key argument is on the host | Move arguments to the device before the call |
-| `RuntimeError: the artifact was captured for process rank R; this process has rank S` | Exported function read `torch.distributed.get_rank()` | Export per rank, or stop reading the rank in the function |
-| `ValueError: supply the process group for artifact group '<sym>'` | Artifact uses a non-default process group | `fc.load(..., groups={'<sym>': group})` |
-| `RuntimeError: the artifact runs collectives or was captured for one process rank; initialize torch.distributed before loading it` | Loading before `init_process_group` | Initialize first |
-| Hang in `torch.distributed.destroy_process_group()` | Live CUDA Graphs of compiled callables or artifacts hold captured NCCL work; the direct call does not release them | Use `fhelium.distributed.shutdown(group)` or let the process exit; reload artifacts with `fc.load(groups=...)` after re-creating groups |
-| Cache hit binds the wrong process group | Groups created in a different order than in the process that stored the entry (cache records c10d names) | Create groups in the same order in every process |
-| Segment `choice == "direct"` | Replay not faster than direct execution, or capture unsafe (`fallback_reason`) | Usually fine; `graph=True` to force |
+| New inputs seem to run Eager | Default `on_miss="eager"` is compiling in the background | Wait with `compiled.wait()` and inspect stats, or use `on_miss="compile"` for controlled timing |
+| `SpecializationMiss` | `on_miss="error"` received an unprepared signature | Prepare the intended shape/state/scalar combination |
+| Many specializations | Varying Python scalar, CKKS state, shape, or per-layer callable instance | Pass changing data as Tensors/plaintexts and share programs by structure |
+| Capture finds zero or multiple Engines | Context discovery is ambiguous | Supply `fc.compile(..., engine=engine)` |
+| Capture cannot return a Python object | The return is outside supported traced value outputs | Return computed ciphertext values/containers and keep application metadata outside capture |
+| Persistent source cache is ineligible | The source uses unsupported dynamic syntax/calls | Inspect the reason in `stats()["cache"]`; simplify only if repeated capture matters |
+| Graph `fallback_reason` mentions host Tensor inputs | Some call/material inputs are on CPU | Stage them on the execution device, or use direct compiled execution intentionally |
+| Graph variants and memory grow | Material or in-place input addresses keep changing | Update fixed buffers with `copy_`, or disable Graphs for the streamed stage |
+| `detached_outputs` grows | Previous results remain live when output storage is reused | Release consumed outputs or include the required copies in the memory/timing budget |
+| Segment choice is `direct` | Automatic selection found direct execution faster | Inspect the segment measurements before forcing `graph=True` |
+
+Python branches and loops resolve during capture. Data-dependent routing, key selection, and Residency actions belong around calls; their selected data enters the program as arguments. [Compile diagnosis](https://fhelium.550w.host/how-to/diagnose-compile-failures) covers source and lowering errors.
+
+## Artifacts and distributed execution
+
+| Symptom | Cause | Resolution |
+| --- | --- | --- |
+| A call reads declared keys without data | A layout-only key reached execution | Bind generated keys of the declared layout |
+| No supplied key matches an artifact symbol | Role, step, or prime/digit layout differs | Supply compatible evaluation keys or a symbol mapping |
+| Export rejects a compact key | Export expects expanded material layouts | Expand the key before export |
+| Artifact identity/schema mismatch | Exporter and loader builds differ | Use a compatible build or re-export |
+| Artifact requires a process group | Collectives are unbound or initialization is missing | Initialize distributed execution and supply `groups` to `fc.load` |
+| Shutdown hangs with collective Graphs | Live programs retain collective resources | Use `fhelium.distributed.shutdown(group)` to release them before destroying groups |
+
+For deployment details, see [compile and deploy](compile-deploy.md). For memory-budget failures, inspect live keys, plaintexts, workspace, outputs, and Graph variants before changing a Residency budget.

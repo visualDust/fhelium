@@ -1,10 +1,10 @@
 # `fhelium-lower-ckks-to-rns`
 
-`fhelium-lower-ckks-to-rns` rewrites CKKS arithmetic, representation transitions and key switches as `fhelium_rns` and `fhelium_ntt` operations on residue Tensors. Each lowered operation reads `fhelium_rns.table` values that its operands' chain and prime ids describe: RNS parameters of the result rows, NTT operand tables, rescale tables from $B_d$ to $B_{d+1}$, Galois permutations, and key-switch table groups of a key layout at a depth. Equal table descriptions share one table value at the function entry.
+`fhelium-lower-ckks-to-rns` rewrites CKKS arithmetic, representation transitions and key switches as `fhelium_rns` and `fhelium_ntt` operations on residue Tensors. Each lowered operation reads `fhelium_rns.table` values that its operands' chain and prime ids describe: RNS parameters of the result rows, NTT operand tables, rescale tables from a basis $B$ to its target basis $B'$, Galois permutations, and key-switch table groups of a key layout for a source basis. Equal table descriptions share one table value at the function entry.
 
 ## Why it is needed
 
-A whole CKKS operation such as a rotation is one opaque Backend call. Lowered to residue operations, its stages become visible to the compiler: the automorphism, digit ModUp, NTT, key products, accumulation, inverse NTT, ModDown and final additions. Neighboring pointwise residue arithmetic and transforms can then be fused into generated kernels by [`fhelium-fuse-rns`](fuse-rns.md), and `cse` can merge stages that two operations share, such as equal NTT transitions and table values. Linking binds each lowered operation and table to Backend resources. Without lowering, every CKKS operation links to its whole Backend implementation and no fusion across operation boundaries is possible.
+A whole CKKS operation such as a rotation is one opaque Backend call. Lowered to residue operations, its stages become visible to the compiler: the automorphism, digit ModUp, NTT, key products, accumulation, inverse NTT, ModDown and final additions. Neighboring pointwise residue arithmetic and transforms can then be fused into generated kernels by [`fhelium-fuse-rns`](fuse-rns.md), and `fhelium-cse` can merge stages that two operations share, such as equal NTT transitions and table values. Linking binds each lowered operation and table to Backend resources. Without lowering, every CKKS operation links to its whole Backend implementation and no fusion across operation boundaries is possible.
 
 ## Transformation rules
 
@@ -17,7 +17,7 @@ A whole CKKS operation such as a rotation is one opaque Backend call. Lowered to
 | `to_montgomery`, `to_standard` | `standard_to_montgomery`, `montgomery_to_standard` |
 | `multiply_integer_scalar` | RNS integer product with an `integer_scalar` table |
 | `rescale` | RNS rescale from $B_d$ to $B_{d+1}$, $\Delta' = \Delta/\rho_d$ |
-| `mod_switch` to $t$ with $B_t \subseteq B_d$ | `restrict_depth` (row selection) |
+| `mod_switch` from $B$ to $B'$ with $B' \subseteq B$ | `restrict_basis` (row selection) |
 | `mod_switch` to $t > d$ with $B_t \not\subseteq B_d$ | Product by $k = \operatorname{round}(\Delta_t \rho/\Delta)$ with $\rho = \prod B_d / \prod B_t$, then one rescale from $B_d$ to $B_t$ |
 | `sum_batch` | `sum_standard_batch` over data axis $1 + \mathrm{dim}$ |
 | `sum_plaintext_products` | Montgomery weighted sum (grouped form with `group_count`; `plaintext_form` `stacked` or `table` for one plaintext operand) |
@@ -75,4 +75,4 @@ Each stage also reads its table values (Q and QP parameters, digit lift, NTT ope
 | --- | --- | --- |
 | `key-switches` | `true` | Lower key switches to RNS and NTT operations |
 
-`default_lowering` passes `key-switches=true`. The lowered operations implement the same residue arithmetic and rounding as the whole operations, and the pass is listed as residue-preserving. It runs after the CKKS restructuring passes of the lowering stage, because it lowers `sum_plaintext_products`, `rotation_sum` and the operand form chosen by [`fhelium-group-plaintext-operands`](group-plaintext-operands.md), and keeps the `rotate_many` groups of [`fhelium-hoist-rotations`](hoist-rotations.md) whole. `cse` follows it to merge equal RNS operations and tables, and [`fhelium-fuse-rns`](fuse-rns.md) then forms generated-kernel regions. After lowering, `required_keys` and `check_key_coverage` read the key uses of the key switches that run.
+`default_lowering` passes `key-switches=true`. The lowered operations implement the same residue arithmetic and rounding as the whole operations, and the pass is listed as residue-preserving. It runs after the CKKS restructuring passes of the lowering stage, because it lowers `sum_plaintext_products`, `rotation_sum` and the operand form chosen by [`fhelium-group-plaintext-operands`](group-plaintext-operands.md), and keeps the `rotate_many` groups of [`fhelium-hoist-rotations`](hoist-rotations.md) whole. `fhelium-cse` follows it to merge equal RNS operations and tables, and [`fhelium-fuse-rns`](fuse-rns.md) then forms generated-kernel regions. After lowering, `required_keys` and `check_key_coverage` read the key uses of the key switches that run.

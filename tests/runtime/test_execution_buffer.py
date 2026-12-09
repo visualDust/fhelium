@@ -30,7 +30,6 @@ def test_reusable_value_buffer_preserves_addresses_and_validates_before_copy() -
         "values": [
             Plaintext(
                 message=torch.tensor([1.0, 2.0]),
-                depth=0,
                 scale=16.0,
             )
         ],
@@ -45,7 +44,6 @@ def test_reusable_value_buffer_preserves_addresses_and_validates_before_copy() -
         "values": [
             Plaintext(
                 message=torch.tensor([3.0, 4.0]),
-                depth=0,
                 scale=16.0,
             )
         ],
@@ -63,18 +61,18 @@ def test_reusable_value_buffer_preserves_addresses_and_validates_before_copy() -
     assert buffer.signature == ValueTreeSignature.from_value(prototype)
     assert buffer.nbytes == value_tree_nbytes(prototype)
 
-    wrong_depth = {
+    wrong_basis = {
         "tensor": torch.full((4,), 99.0, dtype=torch.float64),
         "values": [
             Plaintext(
                 message=torch.tensor([5.0, 6.0]),
-                depth=1,
+                prime_ids=(1, 2),
                 scale=16.0,
             )
         ],
     }
     with pytest.raises(ExecutionInputError, match="value signature"):
-        buffer.copy_from(wrong_depth)
+        buffer.copy_from(wrong_basis)
     torch.testing.assert_close(buffer.value["tensor"], source["tensor"])
 
     buffer.close()
@@ -188,7 +186,7 @@ def test_copy_handle_retains_submitted_leaf_after_source_tree_mutation() -> (
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
 def test_signatures_ignore_residency_but_bind_exact_value_state() -> None:
     engine = Engine(
-        Preset.slots8192_scale40_depth7,
+        Preset.slots8192_scale40_levels7,
         allow_automatic_key_generation=False,
     )
     secret_key = engine.create_secret_key()
@@ -206,9 +204,11 @@ def test_signatures_ignore_residency_but_bind_exact_value_state() -> None:
 
     signature = ValueTreeSignature.from_value({"input": cuda_value})
     signature.validate({"input": cpu_value})
-    wrong_depth = replace(cpu_value, depth=cpu_value.depth + 1)
+    wrong_basis = replace(
+        cpu_value, prime_ids=tuple(i + 1 for i in cpu_value.prime_ids)
+    )
     with pytest.raises(ExecutionInputError, match="signature differs"):
-        signature.validate({"input": wrong_depth})
+        signature.validate({"input": wrong_basis})
 
     del cpu_value, cuda_value, public_key, secret_key, engine
     gc.collect()
@@ -241,7 +241,7 @@ def test_double_buffer_copies_wait_for_earlier_readers() -> None:
 
 
 def test_double_buffer_keeps_key_storage_form() -> None:
-    engine = Engine(Preset.slots8192_scale40_depth7, rng_seed=3)
+    engine = Engine(Preset.slots8192_scale40_levels7, rng_seed=3)
     secret = engine.create_secret_key(device="cpu")
     expanded = engine.create_rotation_key(1, secret, device="cpu")
     compact = expanded.compact()
@@ -267,7 +267,7 @@ def test_pin_value_tree_preserves_views_and_transfer_lifetime(
     tree = pin_value_tree(
         {
             "tensor": source,
-            "value": Plaintext(message=source.clone(), depth=0, scale=16.0),
+            "value": Plaintext(message=source.clone(), scale=16.0),
         }
     )
     pinned = tree["tensor"]

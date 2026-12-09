@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -127,7 +129,7 @@ void describe(std::ostringstream& out, const c10::IValue& value) {
 }
 
 constexpr const char* kFormat = "fhelium-artifact";
-constexpr const char* kSchemaVersion = "1";
+constexpr const char* kSchemaVersion = "3";
 
 // A copy of stored tensor `tensor` on `device` with its own storage; stored
 // tensors are views of the container's one host buffer.
@@ -169,6 +171,9 @@ struct Artifact::State {
   std::map<c10::DeviceIndex, c10::DeviceIndex> placement;
   DeviceMap devices;
   json manifest;
+  // The stored manifest text, which keeps integers wider than 64 bits (such
+  // as table scalars of recipes) that `manifest` holds as doubles.
+  std::string manifest_text;
   std::map<std::string, at::Tensor> tensors;  // on the host
   std::vector<KernelRecord> kernels;
   std::vector<at::Tensor> constants;
@@ -551,7 +556,8 @@ Artifact::Artifact(const std::string& path,
       version != metadata.end() && version->second == kSchemaVersion,
       "Unsupported artifact schema version in ",
       path);
-  s.manifest = json::parse(metadata.at("fhelium.manifest"));
+  s.manifest_text = metadata.at("fhelium.manifest");
+  s.manifest = json::parse(s.manifest_text);
   const auto runtime = json::parse(io::native_identity());
   const auto& identity = s.manifest.at("identity");
   for (const auto& [field, value] : runtime.items()) {
@@ -623,9 +629,9 @@ Artifact::Artifact(const std::string& path,
     KernelRecord record;
     record.name = item.at("name").get<std::string>();
     const auto& images = item.at("images");
-    std::string image;
+    json image;
     if (images.contains(architecture)) {
-      image = images.at(architecture).get<std::string>();
+      image = images.at(architecture);
       record.image_kind = architecture.rfind("sm_", 0) == 0 ? "cubin" : "hsaco";
     } else {
       TORCH_CHECK_VALUE(images.contains("ptx"),
@@ -634,12 +640,28 @@ Artifact::Artifact(const std::string& path,
                         " has no image for ",
                         architecture,
                         " and no PTX");
-      image = images.at("ptx").get<std::string>();
+      image = images.at("ptx");
       record.image_kind = "ptx";
     }
-    const auto& bytes = s.tensor(image);
-    const auto* begin = bytes.const_data_ptr<uint8_t>();
-    record.image.assign(begin, begin + bytes.numel());
+    if (image.is_string()) {
+      const auto& bytes = s.tensor(image.get<std::string>());
+      const auto* begin = bytes.const_data_ptr<uint8_t>();
+      record.image.assign(begin, begin + bytes.numel());
+    } else {
+      const auto binary = std::filesystem::path(path).parent_path() /
+                          s.manifest.at("kernel_library").get<std::string>() /
+                          (image.at("sha256").get<std::string>() + ".bin");
+      std::ifstream file(binary, std::ios::binary | std::ios::ate);
+      const auto size = file.tellg();
+      TORCH_CHECK_VALUE(
+          size >= 0, "Cannot read kernel image ", binary.string());
+      record.image.resize(static_cast<size_t>(size));
+      file.seekg(0);
+      file.read(reinterpret_cast<char*>(record.image.data()),
+                static_cast<std::streamsize>(record.image.size()));
+      TORCH_CHECK_VALUE(
+          file.good(), "Cannot read kernel image ", binary.string());
+    }
     record.num_warps = item.at("num_warps").get<int64_t>();
     record.warp_size = item.at("warp_size").get<int64_t>();
     record.num_ctas = item.at("num_ctas").get<int64_t>();
@@ -692,7 +714,7 @@ Artifact::Artifact(const std::string& path,
 
 Artifact::~Artifact() = default;
 
-std::string Artifact::manifest() const { return state_->manifest.dump(); }
+std::string Artifact::manifest() const { return state_->manifest_text; }
 
 DeviceMap Artifact::devices() const { return state_->devices; }
 

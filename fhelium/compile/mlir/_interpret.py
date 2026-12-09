@@ -2,7 +2,9 @@
 
 The interpreter is the reference semantics of the dialect: every operation
 calls the Engine method that it was captured from, and
-``fhelium_ckks.tensor_call`` calls its ATen operator. With ``check_types``,
+``fhelium_ckks.tensor_call`` calls its ATen operator and
+``fhelium_ckks.from_tensors`` forms the value of its result type around its
+operand Tensors. With ``check_types``,
 each result's Eager state is compared with its MLIR type.
 """
 
@@ -15,7 +17,7 @@ from typing import Any
 import torch
 
 from fhelium.eager import Engine
-from fhelium.values import Ciphertext, CompressedPlaintext
+from fhelium.values import Ciphertext, CompressedPlaintext, Plaintext
 
 from ._capture import CapturedFunction
 from ._ir import value_state
@@ -81,6 +83,47 @@ def _tensor_call(op, operands) -> list[object]:
     return outputs
 
 
+def _from_tensors(engine: Engine, op, tensors: list[Any]) -> object:
+    state: Any = value_state(op.results[0].type)
+    parameters = engine.parameters
+    prime_ids = state.prime_ids
+    if state.modulus_basis == "QP":
+        prime_ids += parameters.spare_prime_ids
+    if state.kind == "ciphertext":
+        return Ciphertext._from_fields(
+            data=tensors[0],
+            scale=state.scale,
+            prime_ids=prime_ids,
+            polynomial_domain=state.polynomial_domain,
+            modulus_basis=state.modulus_basis,
+            residue_representation=state.residue_representation,
+            engine=engine,
+        )
+    if state.kind == "compressed_plaintext":
+        return CompressedPlaintext._from_fields(
+            data=tensors[0],
+            implicit_data=tensors[1] if len(tensors) > 1 else None,
+            ring_dimension=parameters.ring.N,
+            compression_layout=state.compression_layout,
+            scale=state.scale,
+            polynomial_domain=state.polynomial_domain,
+            modulus_basis=state.modulus_basis,
+            residue_representation=state.residue_representation,
+            prime_ids=prime_ids,
+        )
+    rns = state.representation == "rns"
+    return Plaintext._from_fields(
+        message=None,
+        scale=state.scale,
+        data=tensors[0],
+        representation=state.representation,
+        polynomial_domain=state.polynomial_domain,
+        modulus_basis=state.modulus_basis if rns else None,
+        residue_representation=(state.residue_representation if rns else None),
+        prime_ids=prime_ids if rns else (),
+    )
+
+
 def _execute(
     engine: Engine, op, operands: list[Any], materials
 ) -> list[object]:
@@ -90,6 +133,8 @@ def _execute(
         return [materials[attributes["symbol"]]]
     if name == "tensor_call":
         return _tensor_call(op, operands)
+    if name == "from_tensors":
+        return [_from_tensors(engine, op, operands)]
     return eager_call(op.operation).execute(engine, operands)
 
 
@@ -99,7 +144,7 @@ def _check(op, values: list[Any]) -> None:
         if state.kind is None:
             continue
         actual = (
-            value.depth,
+            value.prime_ids[: len(state.prime_ids)],
             value.scale,
             value.polynomial_domain or "coefficient",
             value.residue_representation or "standard",
@@ -107,7 +152,7 @@ def _check(op, values: list[Any]) -> None:
             tuple(value.batch_shape),
         )
         expected = (
-            state.depth,
+            state.prime_ids,
             state.scale,
             state.polynomial_domain,
             state.residue_representation,

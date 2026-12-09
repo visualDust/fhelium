@@ -55,7 +55,7 @@ void forward_ntt_fixed_radix_stage_range_cuda(torch::Tensor residues,
                                               int64_t radix) {
   auto operand = view_rns_batch_3d(residues, "residues");
   const auto device_id = residues.device().index();
-  cudaSetDevice(device_id);
+  fhelium::gpu::set_device(device_id);
   auto stream = at::cuda::getCurrentCUDAStream(device_id);
   AT_DISPATCH_INTEGRAL_TYPES(
       residues.scalar_type(), "forward_ntt_fixed_radix_stage_range_cuda", ([&] {

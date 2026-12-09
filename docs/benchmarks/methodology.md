@@ -25,12 +25,10 @@ experiments isolating GPU architecture alone.
 ## Configuration and sampling
 
 The current suite uses the single-prime suffix chain
-`CkksConfig.catalog_suffix_chain(logN=16, scale_bits=50, depth=27, p_count=4)`:
-ring dimension $N=65{,}536$, 28 Q primes and four P primes of the packaged
-prime catalog with int64 residues, scale $2^{50}$ at every depth and maximum
-depth 27. The report records this configuration as
-`slots32768-scale50-depth27-int64` and embeds the complete Q primes, depth
-bases and P primes as its identity. Depth selects the active Q basis; it is
+`assemble_chain(ring=Ring(logN=16), rescales=(50,) * 27, terminal=50, auxiliary=(4, 60), scale=2.0**50)`:
+ring dimension $N=65{,}536$, 28 chain primes of 50 bits and four 60-bit auxiliary primes
+with int64 residues, scale $2^{50}$ on every basis and 27 rescales. The report records this configuration as
+`slots32768-scale50-depth27-int64` and embeds the prime pool and chain bases as its identity. The entry depth of a cell is the chain position of its input basis; it is
 not a count of multiplications already performed.
 
 | Dimension | Values |
@@ -171,4 +169,3 @@ semantics; old results are not silently relabeled.
 Additional measurements remain separately dated reports attached to their
 hardware record. The website shows qualified summaries, not raw log downloads.
 See [Run and submit results](/benchmarks/run-and-submit) for collection and review.
-

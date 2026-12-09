@@ -11,7 +11,7 @@ python examples/02_eager_key_materials.py --device cuda:0 --rotations=1,2,4
 ## 1. Generate keys on demand
 
 ```python
-client = Engine(config)
+client = Engine(parameters)
 x = client.encrypt_message(message)
 y = (x * x).roll(3)
 ```
@@ -23,25 +23,29 @@ The product needs a relinearization key and the roll a rotation key for step 3. 
 ```python
 keys = client.create_keys(
     EvaluationKeyRequirements(
-        rotations={step: frozenset({0}) for step in (1, 2, 4)},
-        relinearization=frozenset({0}),
+        rotations={step: frozenset({client.parameters.chain[-1]}) for step in (1, 2, 4)},
+        relinearization=frozenset({client.parameters.chain[-1]}),
     ),
     device=device,
 )
-keys.add(client.create_rotation_key(1, client.secret_key, source_depth=depth, device=device))
+keys.add(
+    client.create_rotation_key(
+        1, client.secret_key, source_basis=client.parameters.chain[level], device=device
+    )
+)
 ```
 
-The requirements map each role to the depths at which it is used, here depth 0, and `create_keys` generates each key for a Q basis that contains the rows of all its use depths, here the depth-0 basis. The second rotation key for step 1 is generated for the Q basis of a later depth and stores fewer rows. A compiled function reports the requirements of a call, with the depths of its key switches, through `compiled.required_keys(...)`.
+The requirements map each role to the Q bases on which it is used, here the highest-level chain basis, and `create_keys` generates each key for a Q basis that contains the rows of all its use bases, here the highest-level chain basis. The second rotation key for step 1 is generated for a later chain basis and stores fewer rows. A compiled function reports the requirements of a call, with the bases of its key switches, through `compiled.required_keys(...)`.
 
 ## 3. Evaluate without the secret key
 
 ```python
-server = Engine(client.config, keys=keys, allow_automatic_key_generation=False)
-source = server.attach(client.encrypt_message(message, depth=depth))
+server = Engine(client.parameters, keys=keys, allow_automatic_key_generation=False)
+source = server.attach(client.encrypt_message(message, basis=client.parameters.chain[level]))
 rotated = source.roll(1)
 ```
 
-The server shares the provisioned set and generates nothing. `attach` binds the received ciphertext to the server, so its operators run there. The rotation at the later depth selects the smaller key for step 1. `server.rotation_key(5)` asks for the key of a step the set lacks and raises `KeyError` naming the step and the steps the set holds; `source.roll(5)` raises the same error.
+The server shares the provisioned set and generates nothing. `attach` binds the received ciphertext to the server, so its operators run there. The rotation on the later basis selects the smaller key for step 1. `server.rotation_key(5)` asks for the key of a step the set lacks and raises `KeyError` naming the step and the steps the set holds; `source.roll(5)` raises the same error.
 
 ## 4. Inspect key sizes
 

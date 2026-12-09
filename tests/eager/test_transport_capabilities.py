@@ -20,7 +20,7 @@ from fhelium.serialization import dump_tensors, load_tensors
 from fhelium.utils.rotation import rotation_galois_element
 from fhelium.values import Ciphertext, PublicKey
 
-PRESET = Preset.slots8192_scale40_depth7
+PRESET = Preset.slots8192_scale40_levels7
 
 
 def _message(engine: Engine) -> torch.Tensor:
@@ -40,7 +40,15 @@ def test_bytes_match_value_files(tmp_path) -> None:
     assert stream.getvalue() == data
     for loaded in (fh.loads(data), fh.load_value(io.BytesIO(data))):
         assert torch.equal(loaded.data, value.data)
-        assert loaded.scale == value.scale and loaded.depth == value.depth
+        assert loaded.scale == value.scale and (
+            len(engine.parameters.chain)
+            - 1
+            - engine.parameters.chain.level(loaded.prime_ids)
+        ) == (
+            len(engine.parameters.chain)
+            - 1
+            - engine.parameters.chain.level(value.prime_ids)
+        )
     tensors, metadata = load_tensors(
         dump_tensors({"share": value.data[0]}, {"round": 2})
     )
@@ -50,10 +58,10 @@ def test_bytes_match_value_files(tmp_path) -> None:
 
 def test_parameter_digest_is_checked_on_load() -> None:
     engine = Engine(PRESET, rng_seed=2)
-    other = Engine(Preset.slots16384_scale40_depth16)
+    other = Engine(Preset.slots16384_scale40_levels16)
     value = engine.encrypt_message(_message(engine))
     data = fh.dumps(value)
-    assert engine.parameter_digest == engine.config.parameter_digest()
+    assert engine.parameter_digest == engine.parameters.parameter_digest()
     assert engine.parameter_digest != other.parameter_digest
     assert torch.equal(fh.loads(data, parameters=engine).data, value.data)
     with pytest.raises(ParameterDigestMismatchError):
@@ -128,8 +136,8 @@ def test_flooded_decryption_matches_its_profile() -> None:
 
 def test_polynomial_sampling_and_automorphisms() -> None:
     engine = Engine(PRESET, rng_seed=5)
-    rows = engine.config.q_prime_ids(0)
-    moduli = [engine.config.moduli[i] for i in rows]
+    rows = engine.parameters.chain[-1]
+    moduli = [engine.parameters.primes[i] for i in rows]
     sigma = 2.0**90
     wide = engine.sample_polynomial(
         "gaussian", basis=rows, domain="coefficient", sigma=sigma
@@ -151,7 +159,7 @@ def test_polynomial_sampling_and_automorphisms() -> None:
     ternary = engine.sample_polynomial(
         "ternary", basis="Q", domain="coefficient"
     )
-    q0 = engine.config.moduli[0]
+    q0 = engine.parameters.primes[0]
     assert set(ternary[0].tolist()) <= {0, 1, q0 - 1}
     assert engine.ntt_context("cpu").rns_context is engine.rns_context("cpu")
 
@@ -189,24 +197,24 @@ def _centered(residues: torch.Tensor, moduli: list[int]) -> list[int]:
 
 def test_scaled_basis_conversion_matches_integer_rounding() -> None:
     engine = Engine(PRESET, rng_seed=3)
-    config = engine.config
-    source = config.q_prime_ids(config.max_depth)
-    target = config.q_prime_ids(0)
-    bits = math.prod(config.moduli[i] for i in source).bit_length() - 3
+    parameters = engine.parameters
+    source = parameters.chain[0]
+    target = parameters.chain[-1]
+    bits = math.prod(parameters.primes[i] for i in source).bit_length() - 3
     x = engine.sample_polynomial(
         "uniform_integer", basis=source, domain="coefficient", bits=bits
     )
-    integers = _centered(x, [config.moduli[i] for i in source])
+    integers = _centered(x, [parameters.primes[i] for i in source])
     assert -(2**bits) <= min(integers) < -(2 ** (bits - 1))
     assert 2 ** (bits - 1) < max(integers) < 2**bits
     divisor = math.prod(
-        config.moduli[i]
-        for i in conversion_prime_ids(config.moduli, target, bits + 1)
+        parameters.primes[i]
+        for i in conversion_prime_ids(parameters.primes, target, bits + 1)
     )
-    moduli = [config.moduli[i] for i in target]
+    moduli = [parameters.primes[i] for i in target]
     for ratio in (
-        Fraction(config.scale_at(0))
-        / Fraction(config.scale_at(config.max_depth)),
+        Fraction(parameters.chain.scales[-1])
+        / Fraction(parameters.chain.scales[0]),
         Fraction(3, 7),
     ):
         y = engine.scaled_basis_conversion(

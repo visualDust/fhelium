@@ -15,7 +15,7 @@ from fhelium.eager import Engine
 def _engine(device):
     if device.startswith("cuda") and not torch.cuda.is_available():
         pytest.skip("requires CUDA")
-    engine = Engine(Preset.slots8192_scale40_depth7, rng_seed=41)
+    engine = Engine(Preset.slots8192_scale40_levels7, rng_seed=41)
     secret = engine.create_secret_key(device=device)
     public = engine.create_public_key(secret, device=device)
     keys = {
@@ -54,24 +54,24 @@ def test_captured_function_matches_eager_residues(device):
             engine.coefficient_domain_to_ntt_domain(a),
             engine.coefficient_domain_to_ntt_domain(b),
         )
-        product = engine.rescale_to_next_depth(
+        product = engine.rescale(
             engine.relinearize(product, keys["relinearization"])
         )
         rotated = engine.rotate_with_key(product, keys[3], output_domain="ntt")
         plain = engine.coefficient_domain_to_ntt_domain(
             engine.standard_residues_to_montgomery_residues(
                 engine.integer_coefficients_to_rns(
-                    engine.encode(w, depth=rotated.depth, device=device)
+                    engine.encode(w, basis=rotated.prime_ids, device=device)
                 )
             )
         )
-        masked = engine.rescale_to_next_depth(
+        masked = engine.rescale(
             engine.ntt_domain_to_coefficient_domain(
                 engine.multiply_plaintext(rotated, plain)
             )
         )
-        aligned = engine.mod_switch_to_depth(
-            engine.rotate_with_key(a, keys[-5]), masked.depth
+        aligned = engine.mod_switch(
+            engine.rotate_with_key(a, keys[-5]), masked.prime_ids
         )
         total = engine.add(product, engine.rotate_with_key(product, keys[3]))
         return masked, (aligned, total), product.clone()
@@ -86,7 +86,7 @@ def test_captured_function_matches_eager_residues(device):
     actual = fm.execute(captured, engine, (x, y), check_types=True)
     flat = lambda v: [v[0], *v[1], v[2]]  # noqa: E731
     for left, right in zip(flat(actual), flat(expected), strict=True):
-        assert (left.depth, left.scale) == (right.depth, right.scale)
+        assert (left.prime_ids, left.scale) == (right.prime_ids, right.scale)
         assert torch.equal(left.data, right.data)
 
 
@@ -95,17 +95,18 @@ def _logical(engine, arguments, materials, body):
 
     context = fm.create_context()
     with context, ir.Location.unknown():
-        chain = fm.chain_attribute(context, engine.config)
         types = [
-            fm.ciphertext_type(chain, depth=value.depth, scale=value.scale)
+            fm.ciphertext_type(
+                context, prime_ids=value.prime_ids, scale=value.scale
+            )
             if not isinstance(value, torch.Tensor)
             else ir.RankedTensorType.get(list(value.shape), ir.F64Type.get())
             for value in arguments
         ]
         module = ir.Module.create()
+        fm.set_module_parameters(module.operation, engine.parameters)
         with ir.InsertionPoint(module.body):
             function = func.FuncOp("entry", ir.FunctionType.get(types, []))
-            function.attributes["fhelium_ckks.chain"] = chain
             block = function.add_entry_block()
             with ir.InsertionPoint(block):
                 results = body(*block.arguments)
@@ -114,7 +115,11 @@ def _logical(engine, arguments, materials, body):
                 ir.FunctionType.get(types, [r.type for r in results])
             )
     return fm.CapturedFunction(
-        context, module, engine.config, materials, tuple(range(len(results)))
+        context,
+        module,
+        engine.parameters,
+        materials,
+        tuple(range(len(results))),
     )
 
 
@@ -175,7 +180,7 @@ def test_managed_operations_match_eager_operators(device):
     stream.copy_(start)
     actual = fm.execute(captured, engine, (x, y, w), check_types=True)
     for left, right in zip(actual, expected, strict=True):
-        assert (left.depth, left.scale) == (right.depth, right.scale)
+        assert (left.prime_ids, left.scale) == (right.prime_ids, right.scale)
         assert torch.equal(left.data, right.data)
     message = engine.decrypt_message(actual[0], secret, is_real=True)
     a, b = (_message(engine, device, seed) for seed in (4, 5))
@@ -194,7 +199,7 @@ def test_placement_all_rewrites_written_operations(device):
     )
 
     def body(a, b):
-        product = engine.rescale_to_next_depth(
+        product = engine.rescale(
             engine.relinearize(
                 engine.multiply(
                     engine.coefficient_domain_to_ntt_domain(a),
@@ -225,7 +230,7 @@ def test_placement_all_rewrites_written_operations(device):
 @pytest.mark.parametrize("device", ["cpu", "cuda:0"])
 def test_key_switches_of_two_digit_layouts_match_eager(device):
     engine, secret, public, keys = _engine(device)
-    q = engine.config.q_bases[0]
+    q = engine.parameters.chain[-1]
     pairs = engine.create_rotation_key(
         1,
         secret,
@@ -240,8 +245,11 @@ def test_key_switches_of_two_digit_layouts_match_eager(device):
         return engine.rotate_with_key(engine.rotate_with_key(a, first), second)
 
     expected = body(x, pairs, keys[3])
-    actual = fc.compile(body, cache=False)(x, pairs, keys[3])
-    assert (actual.depth, actual.scale) == (expected.depth, expected.scale)
+    actual = fc.compile(body, cache=False, on_miss="compile")(x, pairs, keys[3])
+    assert (actual.prime_ids, actual.scale) == (
+        expected.prime_ids,
+        expected.scale,
+    )
     assert torch.equal(actual.data, expected.data)
 
 
@@ -257,7 +265,7 @@ def test_outlined_preparation_rebinds_public_tensors(device):
             engine.standard_residues_to_montgomery_residues(
                 engine.integer_coefficients_to_rns(
                     engine.encode(
-                        torch.roll(w, 1) * 0.5, depth=a.depth, device=device
+                        torch.roll(w, 1) * 0.5, basis=a.prime_ids, device=device
                     )
                 )
             )
@@ -265,7 +273,7 @@ def test_outlined_preparation_rebinds_public_tensors(device):
         product = engine.multiply_plaintext(
             engine.coefficient_domain_to_ntt_domain(a), plain
         )
-        return (engine.rescale_to_next_depth(product),)
+        return (engine.rescale(product),)
 
     stream = engine._rng_for(device).seed
     start = stream.clone()
@@ -333,7 +341,7 @@ def test_compiled_function_reuses_disk_entries_and_rebinds(tmp_path):
         plain = engine.coefficient_domain_to_ntt_domain(
             engine.standard_residues_to_montgomery_residues(
                 engine.integer_coefficients_to_rns(
-                    engine.encode(w * 0.5, depth=a.depth, device=device)
+                    engine.encode(w * 0.5, basis=a.prime_ids, device=device)
                 )
             )
         )
@@ -343,7 +351,7 @@ def test_compiled_function_reuses_disk_entries_and_rebinds(tmp_path):
         rotated = engine.rotate_with_key(
             engine.ntt_domain_to_coefficient_domain(product), keys[3]
         )
-        return engine.rescale_to_next_depth(
+        return engine.rescale(
             engine.coefficient_domain_to_ntt_domain(rotated)
         ), engine.add(a, a)
 
@@ -360,7 +368,7 @@ def test_compiled_function_reuses_disk_entries_and_rebinds(tmp_path):
 
     paths = []
     for _ in range(2):
-        function = fc.compile(body, cache=tmp_path)
+        function = fc.compile(body, cache=tmp_path, on_miss="compile")
         weights = _message(engine, device, 12)
         check(function, weights)
         check(function, weights)
@@ -399,7 +407,14 @@ def test_written_sums_compile_like_structured_sums():
         )
         for seed in range(3)
     ]
-    depth, scale = terms[0].depth, terms[0].scale
+    consumed_levels, scale = (
+        (
+            len(engine.parameters.chain)
+            - 1
+            - engine.parameters.chain.level(terms[0].prime_ids)
+        ),
+        terms[0].scale,
+    )
     generator = torch.Generator().manual_seed(9)
     rows = [
         list(
@@ -408,9 +423,13 @@ def test_written_sums_compile_like_structured_sums():
                 * torch.randn(
                     3, 256, generator=generator, dtype=torch.float64
                 ).to("cuda:0"),
-                depth=depth,
-                scale=engine.config.scale_at(depth + 1)
-                * float(engine.config.rescale_divisor(depth))
+                basis=engine.parameters.chain[-1 - (consumed_levels)],
+                scale=engine.parameters.chain.scales[-1 - (consumed_levels + 1)]
+                * float(
+                    engine.parameters.rescale_divisor(
+                        engine.parameters.chain[-1 - (consumed_levels)]
+                    )
+                )
                 / scale,
                 polynomial_domain="ntt",
                 device="cuda:0",
@@ -430,7 +449,7 @@ def test_written_sums_compile_like_structured_sums():
         total = sums[0]
         for value, step in zip(sums[1:], (3, -5), strict=True):
             total = engine.add(total, engine.rotate_with_key(value, keys[step]))
-        return engine.rescale_to_next_depth(total)
+        return engine.rescale(total)
 
     def structured(xs, rows):
         sums = [
@@ -442,7 +461,7 @@ def test_written_sums_compile_like_structured_sums():
         total = engine.sum_rotations(
             [(sums[0], None), (sums[1], keys[3]), (sums[2], keys[-5])]
         )
-        return engine.rescale_to_next_depth(total)
+        return engine.rescale(total)
 
     expected = {
         "multiply_plaintext": 0,
@@ -452,10 +471,15 @@ def test_written_sums_compile_like_structured_sums():
     }
     assert _recovered(engine, written, (terms, rows)) == expected
     assert _recovered(engine, structured, (terms, rows)) == expected
-    actual = fc.compile(written, cache=False)(terms, rows)
-    reference = fc.compile(structured, cache=False)(terms, rows)
+    actual = fc.compile(written, cache=False, on_miss="compile")(terms, rows)
+    reference = fc.compile(structured, cache=False, on_miss="compile")(
+        terms, rows
+    )
     assert torch.equal(actual.data, reference.data)
-    assert (actual.depth, actual.scale) == (reference.depth, reference.scale)
+    assert (actual.prime_ids, actual.scale) == (
+        reference.prime_ids,
+        reference.scale,
+    )
 
 
 def test_rotations_of_one_source_stay_written():
@@ -486,7 +510,11 @@ def test_grouped_plaintext_operands_match_plaintext_lists():
         )
         for seed in range(3)
     ]
-    depth = xs[0].depth
+    consumed_levels = (
+        len(engine.parameters.chain)
+        - 1
+        - engine.parameters.chain.level(xs[0].prime_ids)
+    )
     generator = torch.Generator().manual_seed(9)
 
     def plaintexts(count):
@@ -495,7 +523,7 @@ def test_grouped_plaintext_operands_match_plaintext_lists():
             * torch.randn(
                 count, 256, generator=generator, dtype=torch.float64
             ).to("cuda:0"),
-            depth=depth,
+            basis=engine.parameters.chain[-1 - (consumed_levels)],
             polynomial_domain="ntt",
             device="cuda:0",
         )
@@ -516,8 +544,10 @@ def test_grouped_plaintext_operands_match_plaintext_lists():
             )
         )
 
-    grouped = fc.compile(table, cache=False)
-    reference = fc.compile(table, cache=False, lowering=separate)
+    grouped = fc.compile(table, cache=False, on_miss="compile")
+    reference = fc.compile(
+        table, cache=False, lowering=separate, on_miss="compile"
+    )
     for _ in range(2):
         rows = [list(plaintexts(3).unbind_batch()) for _ in range(2)]
         assert torch.equal(grouped(xs, rows).data, reference(xs, rows).data)
@@ -525,6 +555,62 @@ def test_grouped_plaintext_operands_match_plaintext_lists():
     assert record["rebinds"] == 1
     plain = plaintexts(3)
     assert torch.equal(
-        fc.compile(stacked, cache=False)(xs, plain).data,
-        fc.compile(stacked, cache=False)(xs, list(plain.unbind_batch())).data,
+        fc.compile(stacked, cache=False, on_miss="compile")(xs, plain).data,
+        fc.compile(stacked, cache=False, on_miss="compile")(
+            xs, list(plain.unbind_batch())
+        ).data,
     )
+
+
+def test_rebinding_plaintext_tables_in_a_captured_graph():
+    """A Graph that captures calls of one specialization with different plaintext items replays each call with its own items."""
+
+    engine, _, public, _ = _engine("cuda:0")
+    xs = [
+        engine.coefficient_domain_to_ntt_domain(
+            engine.encrypt_message(
+                _message(engine, "cuda:0", seed), public, device="cuda:0"
+            )
+        )
+        for seed in range(3)
+    ]
+    generator = torch.Generator().manual_seed(9)
+
+    def rows():
+        return [
+            list(
+                engine.prepare_compressed_plaintext(
+                    0.01
+                    * torch.randn(
+                        3, 256, generator=generator, dtype=torch.float64
+                    ).to("cuda:0"),
+                    basis=engine.parameters.chain[
+                        (
+                            -1
+                            - (
+                                len(engine.parameters.chain)
+                                - 1
+                                - engine.parameters.chain.level(xs[0].prime_ids)
+                            )
+                        )
+                    ],
+                    polynomial_domain="ntt",
+                    device="cuda:0",
+                ).unbind_batch()
+            )
+            for _ in range(2)
+        ]
+
+    def table(xs, rows):
+        return engine.sum_plaintext_product_groups(xs, rows)
+
+    first, second = rows(), rows()
+    grouped = fc.compile(table, cache=False, graph=False, on_miss="compile")
+    expected = [grouped(xs, first).data.clone(), grouped(xs, second).data]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, capture_error_mode="relaxed"):
+        outputs = [grouped(xs, binding) for binding in (first, second, first)]
+    graph.replay()
+    torch.cuda.synchronize()
+    for output, reference in zip(outputs, expected + expected[:1]):
+        assert torch.equal(output.data, reference)

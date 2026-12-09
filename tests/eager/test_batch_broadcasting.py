@@ -26,13 +26,13 @@ def engine(request: pytest.FixtureRequest) -> Iterator[Engine]:
         pytest.skip("CUDA is not available")
     previous_device = torch.get_default_device()
     torch.set_default_device(device)
-    yield Engine(fh.Preset.slots8192_scale40_depth7, rng_seed=7)
+    yield Engine(fh.Preset.slots8192_scale40_levels7, rng_seed=7)
     torch.set_default_device(previous_device)
 
 
 def _residues(engine: Engine, like, shape) -> torch.Tensor:
     prime_ids = like.prime_ids
-    moduli = torch.tensor([engine.config.moduli[i] for i in prime_ids])
+    moduli = torch.tensor([engine.parameters.primes[i] for i in prime_ids])
     values = torch.randint(0, 2**62, (*shape[:-2], len(prime_ids), shape[-1]))
     return (values % moduli[:, None]).to(like.data.dtype)
 
@@ -70,7 +70,6 @@ def _plaintext(
         data[..., ::repeat] = compact
     dense = fh.Plaintext(
         message=None,
-        depth=seed.depth,
         scale=seed.scale,
         data=data,
         representation="rns",
@@ -108,7 +107,6 @@ def _materialized(value, batch):
     data = value.data.expand(*batch, *value.data.shape[-2:]).contiguous()
     return fh.Plaintext(
         message=None,
-        depth=value.depth,
         scale=value.scale,
         data=data,
         representation="rns",

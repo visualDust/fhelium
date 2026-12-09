@@ -1,0 +1,75 @@
+{
+  "title": "Llama 3 8B (vanilla)",
+  "source": "https://github.com/550W-HOST/fhelium-vanilla-apps/tree/main/llama3_8b",
+  "input": "128-token prompt",
+  "note": "Weights loaded as int8",
+  "contributors": [
+    {
+      "name": "550W",
+      "url": "https://550w.host/",
+      "avatar": "https://github.com/550W-HOST.png?size=64"
+    },
+    {
+      "name": "Gavin Gong",
+      "url": "https://github.com/VisualDust",
+      "avatar": "https://github.com/VisualDust.png?size=64"
+    }
+  ],
+  "fhelium": {
+    "version": "0.70.0"
+  },
+  "hardware": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition, 300 W",
+  "environment": {
+    "GPU": {
+      "Model": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "Memory": "96 GB GDDR7",
+      "Power limit": "300 W",
+      "Maximum SM clock": "3,090 MHz",
+      "Driver": "595.112.07"
+    },
+    "Interconnect": {
+      "Host link": "PCIe 5.0 x16",
+      "Host-to-device bandwidth": "57.0 GB/s pinned, 29.5 GB/s pageable"
+    },
+    "CPU": {
+      "Model": "AMD Ryzen Threadripper PRO 9965WX",
+      "Cores": "24 cores, 48 threads",
+      "Maximum frequency": "5.49 GHz"
+    },
+    "Host memory": {
+      "Capacity": "512 GB",
+      "Type": "DDR5-6400",
+      "Channels": "8",
+      "NUMA nodes": "1"
+    },
+    "Software": {
+      "OS": "Ubuntu 24.04.5 LTS",
+      "Python": "3.13.9",
+      "PyTorch": "2.15.0+cu132",
+      "CUDA": "13.2",
+      "Triton": "3.9.0"
+    }
+  },
+  "performance": [
+    {
+      "key": "Prefill",
+      "value": "132.81 s",
+      "description": "Median latency of a 128-token prefill with the compiled program; int8 weights stream from pinned host memory"
+    },
+    {
+      "key": "Decode",
+      "value": "25.63 s/token",
+      "description": "Median time per generated token with the compiled program, after a 128-token prompt; encoded plaintexts stream from pinned host memory"
+    },
+    {
+      "key": "GPU memory",
+      "value": "54.27 GB",
+      "description": "Peak reserved GPU memory of Compiled decode at 128-token context; encoded plaintexts stay in pinned host memory and stream through two GPU buffers"
+    },
+    {
+      "key": "Accuracy",
+      "value": "46.36%",
+      "description": "Next-token top-1 accuracy on 1,016 WikiText-2 test positions: encrypted 46.36%, plaintext 46.26%"
+    }
+  ]
+}

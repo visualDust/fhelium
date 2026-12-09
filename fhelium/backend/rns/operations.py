@@ -90,14 +90,14 @@ class NativeBatchSumImplementation(_TensorOperandImplementation):
 
 @dataclass(frozen=True)
 class NativeRnsTransitionImplementation(_TensorOperandImplementation):
-    """Execute residue conversion, depth restriction, and scale metadata ops."""
+    """Execute residue conversion, basis restriction, and scale metadata ops."""
 
     name: str = "native-rns-transition"
     supports_in_place: bool = True
     operations: tuple[str, ...] = (
         "fhelium_rns.standard_to_montgomery",
         "fhelium_rns.montgomery_to_standard",
-        "fhelium_rns.restrict_depth",
+        "fhelium_rns.restrict_basis",
         "fhelium_rns.reinterpret_scale",
     )
 
@@ -121,17 +121,17 @@ class NativeRnsTransitionImplementation(_TensorOperandImplementation):
             else:
                 rns_ops.from_montgomery_(data, parameters)
             return (data,)
-        if invocation.operation == "fhelium_rns.restrict_depth":
+        if invocation.operation == "fhelium_rns.restrict_basis":
             expected_prime_ids = invocation.result_prime_ids[0]
             if expected_prime_ids is None:
                 raise ValueError(
-                    "Depth restriction requires a physical result row count"
+                    "Basis restriction requires a physical result row count"
                 )
             result_rows = len(expected_prime_ids)
             source_rows = source.size(-2)
             if not 0 < result_rows <= source_rows:
                 raise ValueError(
-                    "Depth restriction result rows must be within the source "
+                    "Basis restriction result rows must be within the source "
                     "Tensor extent"
                 )
             source_ids = (

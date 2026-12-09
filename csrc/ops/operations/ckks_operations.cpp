@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "../common/backend_dispatch.h"
 #include "../common/overlap.h"
 #include "../common/workspace.h"
 #include "composition.h"
@@ -244,8 +245,8 @@ at::Tensor accumulate_rotations(const at::Tensor& prepared,
   }
   // The grouped product kernel overwrites every accumulator and reads the
   // digits once for all rotations; the per-digit path accumulates into zeros.
-  const bool grouped =
-      prototype.is_cuda() && ordered && options.key_q_rows.empty();
+  const bool grouped = fhelium::detail::on_gpu(prototype) && ordered &&
+                       options.key_q_rows.empty();
   at::Tensor accumulators;
   if (buffer.defined()) {
     accumulators = buffer;

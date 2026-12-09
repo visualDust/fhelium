@@ -15,7 +15,7 @@ classifiers = [
     "Topic :: Security :: Cryptography",
 ]
 dependencies = [
-    "fhelium>=0.60.1",
+    "fhelium>=0.70.0",
     "numpy>=2.5.1",
 ]
 

@@ -45,7 +45,7 @@ def lagrange_coefficient(
 class Party:
     r"""One participant of a multiparty CKKS protocol instance.
 
-    The party holds its additive secret share $s_i$ (the joint secret is $s=\sum_i s_i$), after threshold dealing its Shamir share $\sum_k f_k(\alpha_i)$, and the one-time state of the relinearization-key rounds and refreshes. Each method returns a message for the application to deliver; the secret material never leaves the object except in :class:`ThresholdShare` messages addressed to another party. ``secret_key`` supplies $s_i$ as a depth-zero QP NTT/Montgomery :class:`~fhelium.SecretKey`; by default the Engine samples a ternary share on ``device``.
+    The party holds its additive secret share $s_i$ (the joint secret is $s=\sum_i s_i$), after threshold dealing its Shamir share $\sum_k f_k(\alpha_i)$, and the one-time state of the relinearization-key rounds and refreshes. Each method returns a message for the application to deliver; the secret material never leaves the object except in :class:`ThresholdShare` messages addressed to another party. ``secret_key`` supplies $s_i$ as a first-chain-basis QP NTT/Montgomery :class:`~fhelium.SecretKey`; by default the Engine samples a ternary share on ``device``.
 
     Output protocols take an online set ``active`` of at least $t$ parties. With every party online, party $i$ uses $s'_i=s_i$; otherwise it uses $s'_i=\lambda_i(T)\sum_k f_k(\alpha_i)$, and $\sum_{i\in T}s'_i=s$ modulo every prime.
     """
@@ -282,7 +282,7 @@ class Party:
             )
         points = [self.descriptor.evaluation_point(name) for name in active]
         point = self.descriptor.evaluation_point(self.party_id)
-        moduli = self.engine.config.moduli
+        moduli = self.engine.parameters.primes
         radix = self.engine.rns_context(self.device).montgomery_parameters.R
         scalars = torch.tensor(
             [
@@ -353,7 +353,7 @@ class Party:
         return DecryptionShare(
             **self._message(),
             active=selected,
-            depth=ciphertext.depth,
+            prime_ids=ciphertext.prime_ids,
             data=data,
         )
 
@@ -367,7 +367,7 @@ class Party:
     ) -> PublicKeySwitchShare:
         r"""Return the PCKS share re-encrypting $c_1 s'_i$ under the target key $(p'_0,p'_1)$.
 
-        $(u_ip'_0+e_{0,i},\,u_ip'_1+e_{1,i})$ is a fresh public-key encryption of zero at the ciphertext depth.
+        $(u_ip'_0+e_{0,i},\,u_ip'_1+e_{1,i})$ is a fresh public-key encryption of zero on the ciphertext basis.
         """
 
         selected = self.descriptor.active_set(active)
@@ -379,7 +379,7 @@ class Party:
         )
         zero = self.engine.encrypt(
             self.engine.encode(
-                slots, depth=ciphertext.depth, scale=ciphertext.scale
+                slots, basis=ciphertext.prime_ids, scale=ciphertext.scale
             ),
             public_key,
             output_domain="coefficient",
@@ -390,7 +390,7 @@ class Party:
         return PublicKeySwitchShare(
             **self._message(),
             active=selected,
-            depth=ciphertext.depth,
+            prime_ids=ciphertext.prime_ids,
             h0=h0,
             h1=zero.c1.contiguous(),
         )
@@ -403,13 +403,13 @@ class Party:
         message_bits: float,
         flooding: FloodingProfile | None,
         active: Sequence[str] | None = None,
-        target_depth: int = 0,
+        target_basis: Sequence[int] | None = None,
         target_scale: float | None = None,
         statistical_security: int = 40,
     ) -> RefreshShare:
-        r"""Return the collective refresh share moving a ciphertext to ``target_depth``.
+        r"""Return the collective refresh share moving a ciphertext to the Q basis ``target_basis`` (default: the first chain basis).
 
-        The party samples a mask $M_i$ uniform on $[-2^b,2^b)$ from its Engine's ChaCha20 stream with $b=\max(\mathtt{message\_bits},\log_2\sigma+4)+\lambda$, where ``message_bits`` bounds $\log_2$ of the phase coefficients $|\Delta_\mathrm{in}m+e|$, $\sigma$ is the flooding standard deviation and $\lambda$ is ``statistical_security``. The masked decryption share $h_{0,i}=c_1 s'_i-M_i+e^{\mathrm{flood}}_i$ is modulo the input primes $q_\ell$, and the re-encryption share $h_{1,i}=-a s'_i+\lfloor rM_i\rceil+e_i$ with $r=\Delta_\mathrm{out}/\Delta_\mathrm{in}$ is modulo the target primes, where $a$ is the CRS uniform of refresh ``nonce`` and $e_i$ is fresh key-generation noise. ``target_scale`` defaults to the configured scale of ``target_depth``. $\lfloor rM_i\rceil$ and the combination's $\lfloor rx\rceil$ are computed by :meth:`fhelium.eager.Engine.scaled_basis_conversion`, which needs catalog primes outside the target rows with product above $2^{b+\lceil\log_2(|T|+1)\rceil}$. Combination requires $q_\ell>2^{b+1}|T|$ for the online set $T$; a party uses each ``nonce`` once.
+        The party samples a mask $M_i$ uniform on $[-2^b,2^b)$ from its Engine's ChaCha20 stream with $b=\max(\mathtt{message\_bits},\log_2\sigma+4)+\lambda$, where ``message_bits`` bounds $\log_2$ of the phase coefficients $|\Delta_\mathrm{in}m+e|$, $\sigma$ is the flooding standard deviation and $\lambda$ is ``statistical_security``. The masked decryption share $h_{0,i}=c_1 s'_i-M_i+e^{\mathrm{flood}}_i$ is modulo the input primes $q_\ell$, and the re-encryption share $h_{1,i}=-a s'_i+\lfloor rM_i\rceil+e_i$ with $r=\Delta_\mathrm{out}/\Delta_\mathrm{in}$ is modulo the target primes, where $a$ is the CRS uniform of refresh ``nonce`` and $e_i$ is fresh key-generation noise. ``target_scale`` defaults to the chain scale of ``target_basis``. $\lfloor rM_i\rceil$ and the combination's $\lfloor rx\rceil$ are computed by :meth:`fhelium.eager.Engine.scaled_basis_conversion`, which needs catalog primes outside the target rows with product above $2^{b+\lceil\log_2(|T|+1)\rceil}$. Combination requires $q_\ell>2^{b+1}|T|$ for the online set $T$; a party uses each ``nonce`` once.
         """
 
         selected = self.descriptor.active_set(active)
@@ -417,7 +417,7 @@ class Party:
             raise RuntimeError(
                 f"refresh nonce {nonce} was already used by this party"
             )
-        config = self.engine.config
+        parameters = self.engine.parameters
         flood_bits = (
             0.0 if flooding is None else math.log2(flooding.sigma) + _TAIL_BITS
         )
@@ -425,16 +425,21 @@ class Party:
             math.ceil(max(message_bits, flood_bits)) + statistical_security
         )
         input_bits = math.log2(
-            math.prod(config.moduli[i] for i in ciphertext.prime_ids)
+            math.prod(parameters.primes[i] for i in ciphertext.prime_ids)
         )
         if input_bits <= mask_bits + 1 + math.log2(len(selected)):
             raise ValueError(
                 f"refresh masks need {mask_bits + 1 + math.ceil(math.log2(len(selected)))} "
-                f"bits of input modulus, but depth {ciphertext.depth} has {input_bits:.1f}"
+                f"bits of input modulus, but the ciphertext basis has {input_bits:.1f}"
             )
         self._refresh_nonces.add(nonce)
+        target_ids = (
+            parameters.chain[-1]
+            if target_basis is None
+            else tuple(target_basis)
+        )
         scale = (
-            config.scale_at(target_depth)
+            parameters.chain.scale(target_ids)
             if target_scale is None
             else target_scale
         )
@@ -442,7 +447,6 @@ class Party:
         share = self._share_for(selected)
         batch = tuple(ciphertext.batch_shape)
         input_ids = ciphertext.prime_ids
-        target_ids = config.q_prime_ids(target_depth)
         mask = self.engine.sample_polynomial(
             "uniform_integer",
             basis=input_ids,
@@ -463,19 +467,18 @@ class Party:
             prime_ids=target_ids,
             count=math.prod(batch),
             device=self.device,
-        ).reshape(*batch, len(target_ids), config.N)
+        ).reshape(*batch, len(target_ids), parameters.ring.N)
         rows = ring.secret_rows(share, target_ids).expand(a.shape).contiguous()
         product = rns.montgomery_mul(a, rows, prime_ids=target_ids)
         product = ring.ntt_to_coefficient(
             self.engine,
             product,
             product,
-            depth=target_depth,
             prime_ids=target_ids,
         )[0]
         error = self.engine.sample_polynomial(
             "gaussian",
-            sigma=config.sigma,
+            sigma=parameters.ring.sigma,
             basis=target_ids,
             domain="coefficient",
             device=self.device,
@@ -497,8 +500,8 @@ class Party:
             **self._message(),
             active=selected,
             nonce=nonce,
-            depth=ciphertext.depth,
-            target_depth=target_depth,
+            prime_ids=ciphertext.prime_ids,
+            target_basis=target_ids,
             target_scale=float(scale),
             mask_bits=mask_bits,
             h0=h0,

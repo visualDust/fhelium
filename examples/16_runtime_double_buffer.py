@@ -20,8 +20,8 @@ from fhelium.eager import Engine
 from fhelium.runtime import DoubleBuffer
 
 # Preserve the established CKKS configuration and absolute error criterion.
-_WORKLOAD_PRESET = fh.Preset.slots32768_scale40_depth34
-_WORKLOAD_DEPTH = 20
+_WORKLOAD_PRESET = fh.Preset.slots32768_scale40_levels34
+_WORKLOAD_LEVEL = 14
 _VALIDATION_ATOL = 1e-5
 _PLAINTEXTS_PER_TILE = 4
 
@@ -45,7 +45,9 @@ def main() -> None:
     message = torch.linspace(
         -0.01, 0.01, args.message_size, dtype=torch.float64, device=device
     )
-    source = engine.encrypt_message(message, public_key, depth=_WORKLOAD_DEPTH)
+    source = engine.encrypt_message(
+        message, public_key, basis=engine.parameters.chain[_WORKLOAD_LEVEL]
+    )
     source_ntt = engine.coefficient_domain_to_ntt_domain(source)
 
     @fc.compile(graph="auto")
@@ -62,7 +64,7 @@ def main() -> None:
             accumulator = engine.add(
                 accumulator, engine.multiply_plaintext(current, weight)
             )
-        return engine.rescale_to_next_depth(
+        return engine.rescale(
             engine.ntt_domain_to_coefficient_domain(accumulator)
         )
 
@@ -73,7 +75,10 @@ def main() -> None:
     host_tiles = []
     for factor in factors:
         prototype = engine.prepare_plaintext_for_multiplication(
-            engine.encode(factor / _PLAINTEXTS_PER_TILE, depth=_WORKLOAD_DEPTH)
+            engine.encode(
+                factor / _PLAINTEXTS_PER_TILE,
+                basis=engine.parameters.chain[_WORKLOAD_LEVEL],
+            )
         ).cpu()
         host_tiles.append(
             tuple(prototype.pin_memory() for _ in range(_PLAINTEXTS_PER_TILE))

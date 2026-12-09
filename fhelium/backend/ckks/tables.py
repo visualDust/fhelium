@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from fhelium.config import CkksConfig
-from dataclasses import dataclass, field
+from fhelium.config import CkksParameters
+from fhelium.config.ckks import Ring
+from dataclasses import dataclass, field, replace
 from collections.abc import Mapping
 from fractions import Fraction
 from typing import TYPE_CHECKING, cast
@@ -19,34 +20,34 @@ if TYPE_CHECKING:
     from fhelium.backend.ntt.context import NttContext
 
 
-def encapsulation_configs(
-    config: CkksConfig,
-    source_depth: int,
+def encapsulation_parameters(
+    parameters: CkksParameters,
+    source_basis: tuple[int, ...],
     low_p_moduli: tuple[int, ...],
     return_prime: int,
     return_p_moduli: tuple[int, ...],
-) -> tuple[CkksConfig, CkksConfig]:
+) -> tuple[CkksParameters, CkksParameters]:
     """Describe the low switch basis and guard-prime return basis.
 
-    The low basis is the source-depth Q basis with ``low_p_moduli``; the return
-    basis is [guard, full Q] with ``return_p_moduli``.
+    The low basis is the source Q basis with ``low_p_moduli``; the return
+    basis is [guard, every chain prime] with ``return_p_moduli``.
     """
-    source_q = config.active_q_moduli(source_depth)
+    ring: Ring = replace(parameters.ring, enforce_security_budget=False)
 
     def auxiliary(groups, p_moduli):
-        return CkksConfig.suffix_chain(
-            logN=config.logN,
-            scale=config.scales[0],
-            sigma=config.sigma,
-            security_bits=config.security_bits,
-            enforce_security_budget=False,
-            q_depth_groups=groups,
-            p_moduli=p_moduli,
+        return CkksParameters.suffix_chain(
+            ring=ring,
+            groups=groups,
+            auxiliary=p_moduli,
+            scale=parameters.chain.scales[-1],
         )
 
     return (
-        auxiliary((source_q,), low_p_moduli),
-        auxiliary(((return_prime,), config.q_moduli), return_p_moduli),
+        auxiliary((parameters.moduli_of(source_basis),), low_p_moduli),
+        auxiliary(
+            ((return_prime,), parameters.moduli_of(parameters.chain.prime_ids)),
+            return_p_moduli,
+        ),
     )
 
 
@@ -54,8 +55,8 @@ def prepare_encapsulated_raise_operands(
     rns_context,
     ntt_context,
     *,
-    source_depth: int,
-    target_depth: int,
+    source_basis: tuple[int, ...],
+    target_basis: tuple[int, ...],
     low_p_moduli: tuple[int, ...],
     return_prime: int,
     return_p_moduli: tuple[int, ...],
@@ -68,27 +69,27 @@ def prepare_encapsulated_raise_operands(
     preparation context is retained by the returned numerical operands.
     """
 
-    low_config, return_config = encapsulation_configs(
-        rns_context.config,
-        source_depth,
+    low_parameters, return_parameters = encapsulation_parameters(
+        rns_context.parameters,
+        source_basis,
         low_p_moduli,
         return_prime,
         return_p_moduli,
     )
-    config = rns_context.config
+    parameters = rns_context.parameters
     policy = ntt_context.ntt_backend_name
-    target_ids = rns_context.rns_layout.prime_ids(target_depth)
+    target_ids = target_basis
     names, values = ckks_ops.encapsulation_table_set(
         rns_context.rns_parameter_tensor,
-        list(config.moduli),
-        config.logN,
+        list(parameters.primes),
+        parameters.ring.logN,
         policy,
-        config.scales[0],
-        list(config.active_q_moduli(source_depth)),
+        parameters.chain.scales[-1],
+        list(parameters.moduli_of(source_basis)),
         list(low_p_moduli),
         return_prime,
         list(return_p_moduli),
-        list(config.q_moduli),
+        list(parameters.moduli_of(parameters.chain.prime_ids)),
         list(target_ids),
         rounding,
     )
@@ -96,13 +97,16 @@ def prepare_encapsulated_raise_operands(
         rns_context, dict(zip(names, values, strict=True))
     )
     tensors["return_parameters"] = tensors["return_forward_0"]
+    low_basis = low_parameters.chain[-1]
     low_facts = key_decomposition_facts(
-        low_config,
-        0,
-        tuple(range(low_config.total_num_primes)),
+        low_parameters,
+        low_basis,
+        tuple(range(len(low_parameters.primes))),
         tuple(
             spec.prime_ids
-            for spec in RnsLayout.from_config(low_config).digit_specs(0)
+            for spec in RnsLayout.from_parameters(low_parameters).digit_specs(
+                low_basis
+            )
         ),
     )
     low_facts.update(
@@ -114,7 +118,7 @@ def prepare_encapsulated_raise_operands(
         "low_" + name: value
         for name, value in key_switch_runtime_attributes(low_facts).items()
     }
-    q_count = config.num_q_primes
+    q_count = len(parameters.chain.prime_ids)
     facts.update(
         ntt_backend=policy,
         q_count=q_count,
@@ -165,8 +169,8 @@ class KeySwitchTables:
         rns = self.rns_context
         names, values = ckks_ops.key_switch_table_set(
             rns.rns_parameter_tensor,
-            list(rns.config.moduli),
-            rns.config.logN,
+            list(rns.parameters.primes),
+            rns.parameters.ring.logN,
             list(q_ids),
             list(p_ids),
             [value for digit in digits for value in digit],
@@ -187,7 +191,6 @@ class KeySwitchTables:
         p_ids: tuple[int, ...],
         *,
         rounding: str = "nearest",
-        depth: int | None = None,
         basis_conversion: str = "exact",
     ) -> dict[str, torch.Tensor]:
         """Prepare quotient data for the represented ordered Q and P rows.
@@ -211,7 +214,7 @@ class KeySwitchTables:
 
     def tensor_operands(
         self,
-        depth: int,
+        basis: tuple[int, ...],
         *,
         moddown_rounding: str = "nearest",
         basis_conversion: str = "exact",
@@ -231,7 +234,7 @@ class KeySwitchTables:
                 "basis_conversion must be exact, crt, or normalized_crt"
             )
         cache_key = (
-            depth,
+            basis,
             moddown_rounding,
             basis_conversion,
             rescale,
@@ -249,12 +252,13 @@ class KeySwitchTables:
                     "Key digit supports are required with key prime rows"
                 )
             digit_prime_ids = tuple(
-                spec.prime_ids for spec in rns.rns_layout.digit_specs(0)
+                spec.prime_ids
+                for spec in rns.rns_layout.digit_specs(rns.parameters.chain[-1])
             )
         if key_prime_ids is None:
-            key_prime_ids = rns.rns_layout.prime_ids(0, include_p=True)
+            key_prime_ids = rns.rns_layout.qp_prime_ids
         facts = key_decomposition_facts(
-            rns.config, depth, key_prime_ids, digit_prime_ids
+            rns.parameters, basis, key_prime_ids, digit_prime_ids
         )
         facts["moddown_rounding"] = moddown_rounding
         q_ids = cast(tuple[int, ...], facts["q_prime_ids"])
@@ -266,7 +270,7 @@ class KeySwitchTables:
         if rescale:
             from fhelium.backend.rns._preparation import joint_rescale_facts
 
-            joint = joint_rescale_facts(rns.config, depth, q_ids)
+            joint = joint_rescale_facts(rns.parameters, q_ids)
             drop_ids = cast(tuple[int, ...], joint["joint_drop_prime_ids"])
             target_ids = cast(tuple[int, ...], joint["joint_target_prime_ids"])
             facts.update(
@@ -302,12 +306,12 @@ class KeySwitchTables:
                         output_domain == "coefficient",
                     ),
                 ]
-            for basis, ids, inverse in transforms:
+            for label, ids, inverse in transforms:
                 direction = "inverse" if inverse else "forward"
                 for index, tensor in enumerate(
                     self.ntt_context.tensor_operands(ids, inverse=inverse)
                 ):
-                    tensors[f"{basis}_{direction}_{index}"] = tensor
+                    tensors[f"{label}_{direction}_{index}"] = tensor
         facts["basis_conversion"] = basis_conversion
         if self.ntt_context is not None:
             facts["ntt_backend"] = self.ntt_context.ntt_backend_name
@@ -321,8 +325,8 @@ class RotationSumTables:
 
     Without rescaling, the ``sum_`` tables divide the QP sum by P. With
     rescaling, the ``joint_`` tables divide it by $PD$ and restore the primes
-    $R$ that the next depth adds, so that the output basis is the next depth's
-    basis and the actual scale is divided by ``rescale_divisor`` $=D/R$.
+    $R$ that the next chain basis adds, so that the output basis is the next
+    chain basis and the actual scale is divided by ``rescale_divisor`` $=D/R$.
     """
 
     tensors: Mapping[str, torch.Tensor]
@@ -336,7 +340,7 @@ class RotationSumTables:
 
 def prepare_rotation_sum_tables(
     tables: KeySwitchTables,
-    depth: int,
+    basis: tuple[int, ...],
     *,
     rescale: bool = False,
     rounding: str = "nearest",
@@ -354,9 +358,9 @@ def prepare_rotation_sum_tables(
             "Rotation-sum quotient rounding must be floor or nearest"
         )
     rns = tables.rns_context
-    config = rns.config
+    parameters = rns.parameters
     base, facts = tables.tensor_operands(
-        depth,
+        basis,
         moddown_rounding=rounding,
         basis_conversion=basis_conversion,
         key_prime_ids=key_prime_ids,
@@ -365,7 +369,7 @@ def prepare_rotation_sum_tables(
     tensors = dict(base)
     if rescale:
         joint, facts = tables.tensor_operands(
-            depth,
+            basis,
             moddown_rounding=rounding,
             basis_conversion=basis_conversion,
             rescale=True,
@@ -381,8 +385,8 @@ def prepare_rotation_sum_tables(
     else:
         names, values = ckks_ops.rotation_sum_table_set(
             rns.rns_parameter_tensor,
-            list(config.moduli),
-            config.logN,
+            list(parameters.primes),
+            parameters.ring.logN,
             list(cast(tuple[int, ...], facts["q_prime_ids"])),
             list(cast(tuple[int, ...], facts["p_prime_ids"])),
             rounding,
@@ -395,7 +399,7 @@ def prepare_rotation_sum_tables(
             **key_switch_runtime_attributes(facts),
             "moddown_rounding": rounding,
         },
-        rescale_divisor=config.rescale_divisor(depth)
+        rescale_divisor=parameters.rescale_divisor(basis)
         if rescale
         else Fraction(1),
     )

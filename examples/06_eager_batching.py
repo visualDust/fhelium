@@ -10,7 +10,7 @@ submit that batch or to evaluate its members one at a time.
 
 Example:
     python examples/06_eager_batching.py \
-        --preset slots8192-scale40-depth7 --depth 0 --batch-sizes 1,4,8
+        --preset slots8192-scale40-levels7 --level 0 --batch-sizes 1,4,8
 """
 
 from __future__ import annotations
@@ -157,8 +157,8 @@ def peak_allocated_mib(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    add_engine_args(parser, default_preset="slots8192-scale40-depth7")
-    parser.add_argument("--depth", type=int, default=0)
+    add_engine_args(parser, default_preset="slots8192-scale40-levels7")
+    parser.add_argument("--level", type=int)
     parser.add_argument("--size", type=int, default=8)
     parser.add_argument(
         "--batch-sizes",
@@ -170,6 +170,8 @@ def main() -> None:
     args = parser.parse_args()
 
     engine = make_engine(args)
+    if args.level is None:
+        args.level = len(engine.parameters.chain) - 1
     device = torch.device(args.device)
     if device.type == "cuda":
         # The shared synchronization helper and allocator statistics follow
@@ -179,9 +181,9 @@ def main() -> None:
         parser.error(
             f"--size must be positive and divide num_slots={engine.num_slots}"
         )
-    if not 0 <= args.depth < engine.max_depth:
+    if not 0 < args.level < len(engine.parameters.chain):
         parser.error(
-            f"--depth must be below max_depth={engine.max_depth}, which "
+            f"--level must be a positive level at most {len(engine.parameters.chain) - 1}, which "
             "leaves the rescale of the matrix product"
         )
     if args.warmup < 0 or args.runs <= 0:
@@ -196,14 +198,14 @@ def main() -> None:
         for step in linear.plan(transform).required_rotation_offsets(transform)
     )
 
-    config = engine.config
-    layout = config.key_layout(args.depth)
-    active_q_rows = len(config.q_prime_ids(args.depth))
-    active_qp_rows = active_q_rows + len(layout.p_prime_ids)
-    qp_digit_bytes = active_qp_rows * config.N * engine.dtype.itemsize
+    parameters = engine.parameters
+    layout = parameters.key_layout(parameters.chain[args.level])
+    active_q_rows = len(layout.source_ids)
+    active_qp_rows = active_q_rows + len(layout.auxiliary_ids)
+    qp_digit_bytes = active_qp_rows * parameters.ring.N * engine.dtype.itemsize
     print(
         "Homogeneous batching benchmark\n"
-        f"  preset={args.preset}, depth={args.depth}, "
+        f"  preset={args.preset}, level={args.level}, "
         f"device={args.device}\n"
         f"  active rows: Q={active_q_rows}, QP={active_qp_rows}\n"
         "  one extended QP digit per message: "
@@ -221,7 +223,7 @@ def main() -> None:
         source = engine.encrypt_message(
             periodic_slots(vectors, engine.num_slots),
             public_key,
-            depth=args.depth,
+            basis=engine.parameters.chain[args.level],
         )
         # unbind_batch returns views. Clone here so the loop represents
         # independently owned, ordinary unbatched request values.

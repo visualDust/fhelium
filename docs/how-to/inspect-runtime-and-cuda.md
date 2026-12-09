@@ -2,42 +2,76 @@
 
 Use the `fhelium` command-line interface to record the installed package version, inspect CUDA devices, and verify peer topology before running a benchmark or distributed workload.
 
-FHElium exposes related observations with different responsibilities:
+`fhelium.compile.Platform.local()` constructs the machine graph from the native runtime's hardware observations. It includes CPU/NUMA memories, visible GPUs, PCI and NVLink segments, peer access and transfer routes. Live memory availability is provided separately by `fhelium.runtime.MemorySnapshot`; `fhelium.native.native_status()` reports operator-extension discovery and ABI loading.
 
-- `fhelium.runtime.CpuTopology` reads the host CPU model and processor counts;
-- `fhelium.runtime.CudaTopology` reads process-visible CUDA devices and directional peer-access capability;
-- `fhelium.runtime.MemorySnapshot` reads current host or CUDA memory capacity and availability;
-- `fhelium.native.native_status()` reports native-extension discovery, ABI validation, and loading;
-- `fhelium.native.cuda` uses the compiled CUDA extension for device inspection and may run an opt-in peer-bandwidth probe.
+## Inspect the machine graph
 
-## Prerequisites
-
-Use the same process environment and installed FHElium package that will execute the workload. CUDA topology describes process-visible devices; native availability additionally depends on the installed extension and its ABI.
-
-## Inspect CPU and CUDA topology
-
-```python
-from fhelium.runtime import CpuTopology, CudaTopology
-
-cpu = CpuTopology.probe()
-cuda = CudaTopology.probe()
-
-print(cpu.as_dict())
-print(cuda.as_dict())
+```bash
+fhelium platform show
+fhelium platform show --json > platform.json
+fhelium platform list
 ```
 
-`CudaTopology` contains all process-visible CUDA devices and the directional peer-access matrix:
+The human-readable output lists components, nodes, physical segments and routes, with each field's source. GPU nodes carry physical PCI addresses; `platform.device_nodes()` maps process-visible CUDA indices to these instances, including sparse `CUDA_VISIBLE_DEVICES` selections. Listing the machine queries hardware and existing calibration; transfer measurements are requested through `platform calibrate`.
 
 ```python
-for device in cuda.devices:
-    print(device.device, device.name, device.compute_capability)
+from fhelium import compile as fc
+from fhelium.native.runtime import query_machine
 
-print(cuda.peer_access)
+observed = query_machine()
+platform = fc.Platform.local()
+print(observed["host"])
+print(observed["peers"])
+print(platform.dumps())
 ```
 
-CUDA indices follow the process-visible order after variables such as `CUDA_VISIBLE_DEVICES` are applied. `CpuTopology.probe()` does not inspect or initialize CUDA. Call `CudaTopology.probe()` only when CUDA inventory is needed. Callable input specialization records operand placement; it does not require a separate topology probe for each callable or own a default execution device.
+The native runtime is included in CPU-only builds, where the GPU device and peer lists are empty. Its CUDA and HIP backends add GPU observations to the host inventory.
 
-In `peer_access[source][destination]`, the row is the source device and the column is the destination device. FHElium records diagonal entries as `True`; off-diagonal entries come from `torch.cuda.can_device_access_peer(source, destination)`. The matrix does not allocate buffers or measure bandwidth.
+## Reuse calibration
+
+Normal compilation uses `fc.compile` without a Target argument. Local Target values combine generic defaults, runtime device properties and local calibration, in that order. The package contains no machine-specific calibration tables.
+
+After calibrating one machine, export its Target values, Platform graph and cost tables together:
+
+```bash
+fhelium platform calibrate
+fhelium platform export calibration.json
+```
+
+Install the exported data on another machine with matching device identities and the same native build:
+
+```bash
+fhelium platform import calibration.json
+fhelium platform list
+```
+
+Import checks device and build identities before overwriting local calibration. The `targets/`, `cost/` and `platforms/` directories share `knobs.cache_dir` (`FHELIUM_CACHE_DIR`), whose default is `~/.cache/fhelium`. Setting the cache directory to `off` disables compile-cache persistence; calibration directories then use `~/.cache/fhelium`.
+
+For what-if analysis, save the source machine’s platform under a local name:
+
+```bash
+fhelium platform import calibration.json --name comparison
+fhelium platform show --name comparison
+```
+
+Names are stored under the cache root’s `platforms/` directory. `Platform.parse("comparison")`, `Target.parse("comparison")` and `fc.compile(target="comparison")` use those imported data. Named import records the exporting build identity for analysis and accepts data from another build.
+
+For a cluster, container, CI job or read-only home, point the process directly at an exported file or imported name:
+
+```bash
+FHELIUM_CALIBRATION=/shared/calibration.json FHELIUM_CACHE_DIR=/tmp/fhelium python serve.py
+FHELIUM_CALIBRATION=comparison FHELIUM_CACHE_DIR=off python serve.py
+```
+
+The second command resolves `comparison` in the default calibration directory because compile-cache persistence is disabled. Python assignment overrides the environment using the existing knobs mechanism:
+
+```python
+from fhelium import knobs
+
+knobs.calibration = "/shared/calibration.json"
+```
+
+`Target.local()` and `Platform.local()` read the selected record and its cost tables without installing them. Device or build mismatches raise an error. This setting declares the calibration source and suppresses the uncalibrated warning. Deleting `knobs.calibration` restores the environment setting.
 
 ## Read current memory availability
 
@@ -67,52 +101,17 @@ fhelium version
 
 Run the command in the same environment that will import FHElium. Package version is one part of the native application binary interface (ABI) record; also preserve the Python, PyTorch, CUDA, driver, and GPU information reported by the relevant tools.
 
-## Inspect CUDA devices
+## Measure transfer capabilities
 
-Print the device summary:
-
-```bash
-fhelium cuda info
-```
-
-Request details for one zero-based CUDA device:
+On an idle machine, measure CPU/GPU capabilities and transfer routes:
 
 ```bash
-fhelium cuda info --device 0
+fhelium platform calibrate --output platform.json
 ```
 
-Use machine-readable output in an experiment record or admission check:
+The calibrator saves the platform and a separate raw-sample report after discovery, device calibration, single-route fitting, shared-capacity isolation, kernel fitting, paired operation-price calibration and held-out validation. `--devices 0,1` selects physical NVML indices; PCI bus addresses are also accepted. `--all-routes` measures all selected routes instead of class representatives, `--rounds` controls repeats, and `--threads` restricts CPU measurements within the allowed affinity. `--no-store` writes the output and report without updating the local cache. Kernel fitting uses the just-calibrated platform in either mode. See [Platform models and transfer costs](../developer/platform-and-cost.md) for capacity rules, units and timing scope.
 
-```bash
-fhelium cuda info --json > results/cuda-info.json
-```
-
-The same device inspection is available to Python applications through the separate `fhelium.native.cuda` module:
-
-```python
-from fhelium.native.cuda import get_cuda_device_properties, get_cuda_info
-
-devices = get_cuda_device_properties()
-topology = get_cuda_info(test_p2p_bandwidth=False)
-```
-
-A visible GPU does not establish that the installed FHElium Torch operator extension matches the runtime ABI. If import or operator loading fails, compare the complete source-build environment in the [installation guide](../tutorial/installation.md) and inspect the [native runtime status API](../api/fhelium/native.md).
-
-## Inspect peer topology
-
-For a multi-GPU SPMD schedule, inspect peer-access relationships before assuming that direct device-to-device transfer is available:
-
-```bash
-fhelium cuda topo
-```
-
-Add the opt-in bandwidth probe only on an idle system where allocating and copying test buffers is acceptable:
-
-```bash
-fhelium cuda topo --bandwidth
-```
-
-Topology records device properties and peer-access capability for application scheduling. Use [Choose a multi-GPU partition](choose-multi-gpu-partition.md) for those partitioning requirements.
+For multi-GPU SPMD scheduling, use the observed peer access and physical routes together with the partitioning requirements in [Choose a multi-GPU partition](choose-multi-gpu-partition.md).
 
 ## Discover benchmark commands
 

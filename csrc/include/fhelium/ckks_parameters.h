@@ -1,16 +1,14 @@
 #pragma once
 
-//! CKKS parameter presets, the packaged prime catalog, and the security
-//! budget table.
+//! CKKS parameter presets, NTT prime search, and the security budget table.
 //!
 //! A parameter set defines CKKS over $\mathbb{Z}[X]/(X^N + 1)$ with
-//! $N = 2^{\mathtt{log\_n}}$, an ordered Q prime list, the active Q basis and
-//! default scale of every depth, and the catalog of primes reserved for
-//! key-switch auxiliary moduli. The basis $B_d$ of depth $d$ is an increasing
-//! list of Q prime ids. A rescale
-//! from depth $d$ to $d + 1$ divides by the dropped primes $B_d \setminus
-//! B_{d+1}$ and restores the primes $B_{d+1} \setminus B_d$. Every Q and P
-//! prime is odd and satisfies $q \equiv 1 \pmod{2N}$.
+//! $N = 2^{\mathtt{log\_n}}$, an ordered prime pool whose prime id is the
+//! position in the pool, and a modulus chain: an ordered sequence of bases,
+//! each an increasing list of prime ids, with a default scale per basis. A
+//! rescale from basis $B$ to $B'$ divides by the dropped primes
+//! $B \setminus B'$ and restores the primes $B' \setminus B$. Every prime is
+//! odd and satisfies $q \equiv 1 \pmod{2N}$.
 
 #include <c10/util/ArrayRef.h>
 
@@ -29,40 +27,41 @@ namespace fhelium::ckks {
 struct CkksParameters {
   /// $\log_2 N$.
   int64_t log_n = 0;
-  /// Ordered Q primes.
-  std::vector<int64_t> q_moduli;
-  /// Increasing Q prime ids of each depth's basis.
-  std::vector<std::vector<int64_t>> q_bases;
-  /// Default scale of each depth.
+  /// Ordered prime pool.
+  std::vector<int64_t> primes;
+  /// Increasing prime ids of each chain basis.
+  std::vector<std::vector<int64_t>> bases;
+  /// Default scale of each chain basis.
   std::vector<double> scales;
-  /// Primes reserved for key-switch auxiliary moduli.
-  std::vector<int64_t> p_moduli;
 };
 
-/// Returns the catalog's ordered scaling-prime candidates of width
-/// `prime_bits` for ring dimension `ring_dimension`.
+/// Returns `count` NTT primes $q \equiv 1 \pmod{2N}$ for ring dimension
+/// `ring_dimension`, skipping `exclude`.
 ///
-/// Every candidate is an NTT prime of the given bit width. The catalog
-/// covers widths 20 to 50 in steps of 5 and $N = 2^{12}, \dots, 2^{17}$,
-/// except width 20 at $N = 2^{17}$.
-FHELIUM_API std::vector<int64_t> scaling_primes(int64_t prime_bits,
-                                                int64_t ring_dimension);
-
-/// Returns the catalog's ordered special-prime candidates of width
-/// `prime_bits` (28 or 60) for ring dimension `ring_dimension`.
-FHELIUM_API std::vector<int64_t> special_primes(int64_t prime_bits,
-                                                int64_t ring_dimension);
+/// With $t = 2^{\mathtt{bits}}$, `direction` selects the search order:
+/// `"down"` returns the largest primes below $t$ in decreasing order, `"up"`
+/// the smallest primes above $t$ in increasing order, and `"nearest"` the
+/// primes in increasing distance from $t$, testing the candidate below
+/// before the one above at each distance. `"balanced"` requires an integer
+/// `bits` and alternates between primes above and below $t$, starting
+/// opposite the nearer one, so that the running product of $t/q$ stays near
+/// one. `bits` may be fractional for the other directions.
+FHELIUM_API std::vector<int64_t> ntt_primes(double bits,
+                                            int64_t ring_dimension,
+                                            int64_t count,
+                                            std::string_view direction,
+                                            c10::ArrayRef<int64_t> exclude);
 
 /// Returns the names of the built-in presets.
 FHELIUM_API std::vector<std::string> preset_names();
 
-/// Resolves the built-in preset `name` to its primes.
+/// Resolves the built-in preset `name` to its prime pool and chain.
 ///
 /// Every preset uses NTT primes below $2^{30}$: main primes near $2^{30}$
 /// and terminal primes near $2^{25}$. Adjacent bases differ by a rescale
-/// ratio $D/R$ near the scale, and the maximum-depth basis holds about
-/// $s + 10$ bits for scale $2^s$. `scripts/generate_ckks_presets.py`
-/// generates the table.
+/// ratio $D/R$ near the scale, and the last basis holds about $s + 10$ bits
+/// for scale $2^s$. The pool lists the chain primes followed by the primes
+/// reserved for key-switch auxiliary moduli.
 FHELIUM_API CkksParameters preset_parameters(std::string_view name);
 
 /// Checks that `moduli` are distinct odd integers above two with
@@ -80,31 +79,39 @@ FHELIUM_API int64_t modulus_bits(c10::ArrayRef<int64_t> moduli);
 FHELIUM_API std::vector<int64_t> key_digit_sizes(
     c10::ArrayRef<int64_t> q_moduli, c10::ArrayRef<int64_t> p_moduli);
 
-/// Prime rows of a hybrid key-switch layout: active Q rows, auxiliary P
-/// rows, and the Q rows of each digit.
+/// Prime rows of a hybrid key-switch layout: the source basis rows, the
+/// auxiliary rows, and the source rows of each digit.
 struct KeyLayout {
-  std::vector<int64_t> q_prime_ids;
-  std::vector<int64_t> p_prime_ids;
+  std::vector<int64_t> source_prime_ids;
+  std::vector<int64_t> auxiliary_prime_ids;
   std::vector<std::vector<int64_t>> digit_prime_ids;
 };
 
-/// Hybrid key-switch layout of the active Q rows `q_prime_ids` of a chain whose
-/// configured primes are `moduli` (Q and P, indexed by prime id).
+/// Hybrid key-switch layout of the source basis `source_prime_ids` over the
+/// prime pool `moduli` (indexed by prime id).
 ///
-/// The auxiliary primes P are the largest configured primes outside the
-/// active rows, ties to the lower id. With q active rows, p auxiliary primes,
-/// and k digits, one key switch lifts and multiplies k(q + p) rows and divides
-/// q + p rows by P; the layout minimizes the row work (k + 1)(q + p), then the
-/// key rows k(q + p), then p, where k is the number of greedy runs below P.
-/// The digits are k consecutive runs of the active rows that minimize the
-/// largest run product.
-/// Auxiliary primes are also drawn from outside `excluded_prime_ids`; a key
-/// whose P avoids the next depth's basis supports a key switch fused with the
-/// rescale into that basis.
+/// The auxiliary primes P are the largest pool primes outside the source
+/// basis and `excluded_prime_ids`, ties to the lower id. With q source rows,
+/// p auxiliary primes, and k digits, one key switch lifts and multiplies
+/// k(q + p) rows and divides q + p rows by P; the layout minimizes the row
+/// work (k + 1)(q + p), then the key rows k(q + p), then p, where k is the
+/// number of greedy runs below P. The digits are k consecutive runs of the
+/// source rows that minimize the largest run product. A key whose P avoids
+/// the basis that a rescale reaches supports a key switch fused with that
+/// rescale.
 FHELIUM_API KeyLayout
 plan_key_layout(c10::ArrayRef<int64_t> moduli,
-                c10::ArrayRef<int64_t> q_prime_ids,
+                c10::ArrayRef<int64_t> source_prime_ids,
                 c10::ArrayRef<int64_t> excluded_prime_ids);
+
+/// Digit sizes of the source basis `source_prime_ids` for the auxiliary
+/// primes `auxiliary_prime_ids`: the greedy number k of runs below
+/// $P=\prod$ auxiliary primes, split into k consecutive runs that minimize the
+/// largest run product, as in `plan_key_layout`.
+FHELIUM_API std::vector<int64_t> plan_key_digits(
+    c10::ArrayRef<int64_t> moduli,
+    c10::ArrayRef<int64_t> source_prime_ids,
+    c10::ArrayRef<int64_t> auxiliary_prime_ids);
 
 /// Returns the maximum bit width of the complete modulus in the built-in
 /// security table, or no value when no row matches.

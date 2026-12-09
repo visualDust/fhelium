@@ -29,6 +29,7 @@ from fhelium.eager import Engine
 from fhelium.values import Ciphertext, CompressedPlaintext, Plaintext
 from fhelium.values.keys import (
     ConjugationKey,
+    EvaluationKeyLayout,
     KeySwitchKey,
     RelinearizationKey,
     RotationKey,
@@ -122,7 +123,6 @@ def _tensor_layout(
 
 def _plaintext_state(value: Any) -> tuple:
     return (
-        value.depth,
         value.scale,
         value.polynomial_domain,
         value.residue_representation,
@@ -134,7 +134,6 @@ def _plaintext_state(value: Any) -> tuple:
 
 def _ciphertext_state(value: Any) -> tuple:
     return (
-        value.depth,
         value.scale,
         value.polynomial_domain,
         value.residue_representation,
@@ -183,7 +182,6 @@ def _layout(value: object, device: torch.device | None = None) -> object:
         )
     if isinstance(value, (Ciphertext, Plaintext, CompressedPlaintext)):
         fields = (
-            "depth",
             "scale",
             "polynomial_domain",
             "residue_representation",
@@ -211,13 +209,18 @@ _ROLES = {
 
 
 def _engine_key(engine: Engine, key: object) -> tuple | None:
-    """The role, rotation step and depth under which ``engine`` selected ``key`` from ``engine.keys``, or None."""
+    """The role, rotation step and Q basis under which ``engine`` selected ``key`` from ``engine.keys``, or None."""
 
     names = {role: name for name, role in _ROLES.items()}
-    bases = engine.config.q_bases
-    for (role, step, rows, _), selected in engine._selected.items():
-        if selected is key and rows in bases:
-            return (names[role], step, bases.index(rows))
+    for (
+        role,
+        step,
+        rows,
+        _,
+        rescale,
+    ), selected in engine._selected.items():
+        if selected is key:
+            return (names[role], step, rows, rescale)
     return None
 
 
@@ -239,12 +242,30 @@ def _step(value: Any, step: tuple) -> Any:
         return value.__self__
     if kind == "function":
         return value.__func__
+    if kind == "engine_key_layout":
+        engine, device = value
+        role, source, prime_ids, digits, rotation_step = argument
+        layout = EvaluationKeyLayout(
+            role,
+            tuple(source),
+            tuple(prime_ids),
+            tuple(tuple(rows) for rows in digits),
+            rotation_step,
+        )
+        key = engine.select_key_layout(layout, device=device)
+        if key is None:
+            raise KeyError(f"no key matching declared layout {layout}")
+        return key
     if kind == "engine_key":
         # The engine root pairs the Engine with the execution device.
         engine, device = value
-        role, rotation_step, depth = argument
+        role, rotation_step, rows, rescale = argument
         return engine._evaluation_key(
-            _ROLES[role], rotation_step, engine.config.q_bases[depth], device
+            _ROLES[role],
+            rotation_step,
+            tuple(rows),
+            device,
+            rescale=rescale,
         )
     raise KeyError(kind)
 
@@ -368,7 +389,7 @@ class MaterialGuard:
     Materials in ``captured.sources`` are read from the call arguments;
     other materials are located from ``function`` or, for evaluation keys
     that ``engine`` selected from ``engine.keys``, as the key it selects for
-    the same role, rotation step and depth on ``device``. Materials that are not located stay bound as captured. A
+    the same role, rotation step and Q basis on ``device``. Materials that are not located stay bound as captured. A
     declared key matches keys of its layout on ``device``, the execution
     device.
 
@@ -389,7 +410,39 @@ class MaterialGuard:
         self._bound: dict[str, weakref.ref] = {}
         self._device = device
         unlocated = {}
+        selected = {}
+
+        from fhelium._mlir import ir
+
+        from ._key_policy import _IMPLICIT, _materials
+
+        for op in _materials(captured.module):
+            if _IMPLICIT not in op.attributes:
+                continue
+            symbol = ir.StringAttr(op.attributes["symbol"]).value
+            key = cast(KeySwitchKey, captured.materials[symbol])
+            role = next(
+                (name for name, cls in _ROLES.items() if type(key) is cls),
+                None,
+            )
+            if role is not None:
+                q = tuple(i for rows in key.digit_prime_ids for i in rows)
+                selected[symbol] = (
+                    role,
+                    q,
+                    key.prime_ids,
+                    key.digit_prime_ids,
+                    getattr(key, "rotation_step", None),
+                )
         for symbol, value in captured.materials.items():
+            if symbol in selected:
+                self._add(
+                    symbol,
+                    "engine",
+                    [("engine_key_layout", selected[symbol])],
+                    value,
+                )
+                continue
             path = captured.sources.get(symbol)
             if path is not None:
                 self._add(symbol, "arguments", list(path), value)

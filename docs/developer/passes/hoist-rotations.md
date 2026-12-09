@@ -1,6 +1,6 @@
 # `fhelium-hoist-rotations`
 
-`fhelium-hoist-rotations` groups nonzero rotations of one ciphertext into `rotate_many` operations with `use_hoisting`, whose rotations share one key-switch decomposition of the source. Result $i$ of a `rotate_many` equals the `rotate` by `steps[i]` with `keys[i]`. The pass chooses the group size from a ring-row traffic model and, when given a memory limit, from the live ciphertext bytes of the function.
+`fhelium-hoist-rotations` groups nonzero rotations of one ciphertext into `rotate_many` operations with `use_hoisting`, whose rotations share one key-switch decomposition of the source. Result $i$ of a `rotate_many` equals the `rotate` by `steps[i]` with `keys[i]`. The pass chooses the group size from the estimated time and workspace of each size, subject to the live ciphertext memory budget.
 
 ## Why it is needed
 
@@ -17,13 +17,7 @@ Rotations with different sources, key layouts or options, rotations by 0, NTT-do
 
 ## Implementation
 
-The pass is a function pass in `csrc/compiler/lib/Dialect/CKKS/Transforms/HoistRotations.cpp`. With $L$ active Q rows, $D$ active digits and $K$ key rows, the traffic model counts the input ring rows of the shared part, $F = L + 5DK$, and of each rotation, $r = 3DK + 4K + 6L$. With group size $g$ each rotation moves $r + F/g$ rows, and doubling $g$ saves the fraction
-
-$$
-\frac{F/(2g)}{r + F/g} = \frac{F}{2(gr + F)}.
-$$
-
-With `max-group-size=0` the size is the smallest power of two at which this saving falls below 5%, computed for the first group of the block and capped at the longest group; one size applies to all groups of a block. A positive `max-group-size` sets the size.
+The pass is a function pass in `csrc/compiler/lib/Dialect/CKKS/Transforms/HoistRotations.cpp`. With `max-group-size=0`, the candidate sizes are 1, the powers of two below the longest group and the longest group. For size $g$, a group of $n$ rotations costs $\lfloor n/g \rfloor$ chunks of $g$ rotations and one chunk of the remainder. The cost of a chunk of one rotation is the estimated time of the `rotate` and that of a larger chunk the estimated time of its `rotate_many`, each in the operations that it executes: the `rotate` as expanded by [`fhelium-lower-ckks-to-rns`](lower-ckks-to-rns.md) and the `rotate_many` as the hoisted Backend implementation. The pass minimizes the summed time of all groups plus their maximum workspace bytes multiplied by the module's `fhelium.strategy.memory_price`; one size applies to all groups of a block. The estimates come from the cost provider that callable compilation registers ([Operation work](select-key-layouts.md#operation-work)). Without a provider, the pass uses the largest size that fits. A positive `max-group-size` sets the size.
 
 With `memory-limit`, the pass computes the live bytes of the block's ciphertexts at each operation with a difference array (arguments and operand-free definitions are counted as resident), and binary-searches the largest size at most the traffic size for which the live bytes stay within the limit with every chunk placed. A placed chunk adds its workspace at the placement, the ModUp of every key digit and, with more than one digit, one key-basis accumulator pair per rotation, $(D_k + 2p) K$ rows with $D_k$ the key's digit count and $p$ the chunk size (1 for one digit), and keeps each result live from the placement to its original position. A ciphertext occupies components × active rows × batch × $N$ × `residue-bytes` bytes. Each check is linear in the number of operations, so the search costs $O(n \log g)$. Groups are not formed when two rotations do not fit.
 
@@ -55,8 +49,8 @@ The `rotate_many` is placed before the first of the three uses and decomposes $c
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `max-group-size` | `0` | Rotations per group; `0` selects the traffic model |
-| `memory-limit` | `0` | Bytes available to live ciphertexts; `0` imposes no bound |
+| `max-group-size` | `0` | Rotations per group; `0` selects the size of minimum estimated cost |
+| `memory-limit` | `0` | Device bytes available to the block; `0` reads `device_memory` or 90% of Target capacity |
 | `residue-bytes` | `4` | Bytes of one residue |
 
 `default_lowering` sets `residue-bytes` to the residue size of the Ciphertext arguments and, when they lie on one CUDA device, `memory-limit` to 90% of that device's total memory, so the limit depends on the device rather than on its allocations at compile time. The pass is listed as changing residues: shared decomposition applies each automorphism to the lifted digits, which can change key-switch rounding relative to independent rotations; the decoded rotations and value states are preserved within the key-switch error bound. It follows [`fhelium-recover-structured-sums`](recover-structured-sums.md), which leaves rotations of one source to this pass, and precedes [`fhelium-lower-ckks-to-rns`](lower-ckks-to-rns.md), which keeps `rotate_many` as a whole operation linked to the hoisted Backend implementation.

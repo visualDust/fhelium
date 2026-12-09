@@ -434,10 +434,12 @@ _CONTEXT: list[Any] = []
 _CONTEXT_LOCK = threading.Lock()
 
 
-def fragment_function(fragment: Fragment) -> Callable[..., tuple[object, ...]]:
+def fragment_function(
+    fragment: Fragment, *, direct: bool = True
+) -> Callable[..., tuple[object, ...]]:
     """Return the function of a lowered Eager fragment.
 
-    The fragment is translated in one MLIR context that every fragment of the process shares. A fragment consisting of one operator call that returns its results calls the operator directly (:func:`~fhelium.backend.runner.direct_call`); every other fragment runs on a Runner whose temporaries return to the caching allocator after each call.
+    The fragment is translated in one MLIR context that every fragment of the process shares. With ``direct``, a fragment consisting of one operator call that returns its results calls the operator directly (:func:`~fhelium.backend.runner.direct_call`); every other fragment runs on a Runner whose temporaries return to the caching allocator after each call.
     """
     from fhelium._mlir import ir
 
@@ -452,9 +454,9 @@ def fragment_function(fragment: Fragment) -> Callable[..., tuple[object, ...]]:
             native = _translate(ir.Module.parse(text), ("fragment",), table)
     linked = _Module(native, table, {}, (), lambda value: value)
     schedule = linked.schedule(native.schedule("fragment", []))
-    direct = direct_call(schedule)
-    if direct is not None:
-        return direct
+    call = direct_call(schedule) if direct else None
+    if call is not None:
+        return call
     linked.link(schedule)
     return NativeScheduleFunction(linked, ("fragment", ()), schedule)
 

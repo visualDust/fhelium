@@ -3,6 +3,8 @@
 #include <ATen/core/Tensor.h>
 #include <fhelium/operation_tables.h>
 
+#include "../ntt/writeback.h"
+
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -18,6 +20,7 @@ enum class NttFamily { kIndexed, kCompact, kFixedRadix };
 
 struct NttPolicy {
   NttFamily family;
+  ntt::ForwardWriteback forward_writeback = nullptr;
 };
 
 // Resolves an FHElium NTT backend name.

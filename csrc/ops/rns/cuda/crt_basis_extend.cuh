@@ -21,8 +21,8 @@ __device__ __forceinline__ uint32_t crt_reduce_u64(uint64_t x,
 }
 
 // Coefficients per thread and per block of the CRT extension.
-constexpr int kCrtColumnsPerThread = 2;
-constexpr int kCrtBlockColumns = 256;
+using fhelium::work::kCrtBlockColumns;
+using fhelium::work::kCrtColumnsPerThread;
 
 // blockIdx.z selects a chunk of Targets destination rows, so that the chunks of
 // one coefficient tile run adjacently and share its source digits in L2;
@@ -211,10 +211,13 @@ static torch::Tensor crt_basis_extend_cuda_impl(
   }
   TORCH_CHECK(at::native::canUse32BitIndexMath(source),
               "CRT source exceeds 32-bit indexing");
-  const int targets = destinations <= 4 ? 4 : 16;
-  const size_t shared_bytes =
-      static_cast<size_t>(width) * targets * sizeof(int32_t);
-  TORCH_CHECK(shared_bytes <= 48 * 1024,
+  const int targets =
+      static_cast<int>(fhelium::work::crt_targets(destinations));
+  const fhelium::work::Planes planes{
+      source.size(0), source.size(1), source.size(2)};
+  const auto config = fhelium::work::crt_config(
+      planes, destinations, destinations - skip_row_count);
+  TORCH_CHECK(config.shared_bytes <= 48 * 1024,
               "CRT source rows exceed the shared coefficient chunk");
   TORCH_CHECK(
       source.size(2) % kCrtColumnsPerThread == 0 && source.stride(2) == 1 &&
@@ -248,33 +251,41 @@ static torch::Tensor crt_basis_extend_cuda_impl(
           output.stride(0) % 2 == 0 &&
           reinterpret_cast<uintptr_t>(output.data_ptr()) % 8 == 0,
       "CRT output requires contiguous, 8-byte aligned coefficient pairs");
-  const c10::cuda::CUDAGuard guard(source.device());
+  const c10::cuda::OptionalCUDAGuard guard(
+      fhelium::gpu::cuda_device(source.device()));
   auto stream = at::cuda::getCurrentCUDAStream(source.device().index());
-  dim3 grid(source.size(0),
-            (source.size(2) + kCrtBlockColumns - 1) / kCrtBlockColumns,
-            (destinations - skip_row_count + targets - 1) / targets);
   auto launch = [&](auto normalize_tag, auto targets_tag) {
     constexpr bool Normalize = decltype(normalize_tag)::value;
     constexpr int Targets = decltype(targets_tag)::value;
-    crt_basis_extend_kernel<Targets, Normalize>
-        <<<grid,
-           kCrtBlockColumns / kCrtColumnsPerThread,
-           shared_bytes,
-           stream>>>(
-            FHELIUM_CUDA_ACCESSOR32(output, int32_t, 3),
-            FHELIUM_CUDA_ACCESSOR32(source, int32_t, 3),
-            FHELIUM_CUDA_ACCESSOR32(source_parameters, int32_t, 2),
-            FHELIUM_CUDA_ACCESSOR32(target_parameters, int32_t, 2),
-            FHELIUM_CUDA_ACCESSOR32(matrix, int32_t, 2),
-            FHELIUM_CUDA_ACCESSOR32(target_reciprocals, int64_t, 1),
-            normalize ? source_normalizers->data_ptr<int32_t>() : nullptr,
-            normalize ? source_normalizers->stride(0) : 0,
-            normalize ? source_reciprocals->data_ptr<int64_t>() : nullptr,
-            normalize ? source_reciprocals->stride(0) : 0,
-            normalize ? target_offsets->data_ptr<int32_t>() : nullptr,
-            normalize ? target_offsets->stride(0) : 0,
-            static_cast<int>(skip_row_start),
-            static_cast<int>(skip_row_count));
+    fhelium_launch(
+        crt_basis_extend_kernel<Targets, Normalize>,
+        config,
+        stream,
+        [&](fhelium::describe::Work& work) {
+          const fhelium::describe::Operands operands{
+              source, matrix, target_parameters, output};
+          work.add(
+              fhelium::work::crt_basis_extend(Normalize,
+                                              planes,
+                                              destinations,
+                                              destinations - skip_row_count,
+                                              operands.bytes()),
+              operands);
+        },
+        FHELIUM_CUDA_ACCESSOR32(output, int32_t, 3),
+        FHELIUM_CUDA_ACCESSOR32(source, int32_t, 3),
+        FHELIUM_CUDA_ACCESSOR32(source_parameters, int32_t, 2),
+        FHELIUM_CUDA_ACCESSOR32(target_parameters, int32_t, 2),
+        FHELIUM_CUDA_ACCESSOR32(matrix, int32_t, 2),
+        FHELIUM_CUDA_ACCESSOR32(target_reciprocals, int64_t, 1),
+        normalize ? source_normalizers->data_ptr<int32_t>() : nullptr,
+        normalize ? source_normalizers->stride(0) : 0,
+        normalize ? source_reciprocals->data_ptr<int64_t>() : nullptr,
+        normalize ? source_reciprocals->stride(0) : 0,
+        normalize ? target_offsets->data_ptr<int32_t>() : nullptr,
+        normalize ? target_offsets->stride(0) : 0,
+        static_cast<int>(skip_row_start),
+        static_cast<int>(skip_row_count));
   };
   auto with_targets = [&](auto normalize_tag) {
     if (targets == 4)

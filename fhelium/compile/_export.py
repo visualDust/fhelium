@@ -21,13 +21,7 @@ from fhelium.values import (
     SecretKey,
 )
 
-from ._callable import _Fields, _flatten
-from ._specialization import (
-    ArgumentSignature,
-    CallSignature,
-    SpecializationMiss,
-    prepare_match,
-)
+from ._callable import _Fields, _compiling_for_export, _flatten
 from .mlir._cache import _decode_structure, _encode_structure, _state
 from .mlir._compile import _returned, _version
 from .mlir._ir import ValueState
@@ -43,14 +37,6 @@ if TYPE_CHECKING:
     from ._callable import CompiledCallable
 
 _KEYS = (SecretKey, PublicKey, KeySwitchKey)
-_SCALARS: dict[str, type] = {
-    "NoneType": type(None),
-    "bool": bool,
-    "int": int,
-    "float": float,
-    "complex": complex,
-    "str": str,
-}
 
 
 class ExportError(ValueError):
@@ -68,6 +54,10 @@ def _plain(value: object) -> object:
 
 
 def _frozen(value: object) -> object:
+    if isinstance(value, dict):
+        return MappingProxyType(
+            {key: _frozen(item) for key, item in value.items()}
+        )
     if isinstance(value, list):
         return tuple(_frozen(item) for item in value)
     return value
@@ -90,57 +80,8 @@ def key_layout(key: SecretKey | PublicKey | KeySwitchKey) -> dict[str, object]:
     return cast(dict[str, object], _plain(result))
 
 
-def _signature_record(signature: CallSignature) -> list[dict[str, object]]:
-    return [
-        {
-            "kind": argument.kind,
-            "properties": _plain(argument.properties),
-        }
-        for argument in signature.arguments
-    ]
-
-
-def _signature(
-    arguments: Sequence[Mapping[str, Any]], loaded: LoadedArtifact
-) -> CallSignature:
-    """The recorded call signature with the devices of its arguments placed as ``loaded`` places them."""
-
-    def property_value(name: str, value: object) -> object:
-        if (
-            name.endswith("device")
-            and isinstance(value, str)
-            and value.startswith("cuda")
-        ):
-            return str(loaded.place(value))
-        return _frozen(value)
-
-    return CallSignature(
-        tuple(
-            ArgumentSignature(
-                str(index),
-                item["kind"],
-                tuple(
-                    (name, property_value(name, value))
-                    for name, value in item["properties"]
-                ),
-            )
-            for index, item in enumerate(arguments)
-        )
-    )
-
-
-def _argument_type(kind: str) -> type:
-    import fhelium.values as values
-
-    if kind == "Tensor":
-        return torch.Tensor
-    if kind.startswith(("list[", "tuple[")):
-        return list if kind.startswith("list") else tuple
-    return _SCALARS.get(kind) or cast(type, getattr(values, kind))
-
-
 def _results(output: object) -> list[dict[str, object]]:
-    """Value-file type and metadata of each output leaf, in output order."""
+    """Value-file type and metadata of each value leaf, in order."""
     from torch.utils._pytree import tree_flatten
 
     from fhelium.serialization.value import ValueEnvelope
@@ -157,27 +98,18 @@ def _results(output: object) -> list[dict[str, object]]:
     return results
 
 
-def _encode_arguments(structure: object) -> object:
-    """The argument structure of a call as JSON."""
+def _check_arguments(structure: object) -> None:
+    """Reject object arguments: a loaded entry flattens tuples, lists and dictionaries only."""
     if structure is None or type(structure) is int:
-        return structure
+        return
     kind, *parts = cast(tuple, structure)
     if kind is _Fields:
         raise ExportError(
             "Artifacts take tuples, lists and dictionaries of arguments; "
             f"{parts[0].__name__} arguments are not exported"
         )
-    if kind is dict:
-        keys, items = parts
-        return {
-            "type": "dict",
-            "keys": list(keys),
-            "items": [_encode_arguments(i) for i in items],
-        }
-    return {
-        "type": kind.__name__,
-        "items": [_encode_arguments(i) for i in parts[0]],
-    }
+    for item in parts[-1]:
+        _check_arguments(item)
 
 
 def _table_symbol(kind: str, item: object, position: int) -> str:
@@ -187,21 +119,22 @@ def _table_symbol(kind: str, item: object, position: int) -> str:
     return f"table.{digest}.{position}"
 
 
+@_compiling_for_export()
 def export(
     function: CompiledCallable,
     path: str | os.PathLike[str],
     *,
-    signatures: Iterable[Sequence[object] | Mapping[str, object]],
+    signatures: Mapping[str, Sequence[object] | Mapping[str, object]],
     targets: Sequence[str] = (),
     overwrite: bool = False,
 ) -> None:
-    """Write the specializations of ``function`` for the example calls ``signatures`` to the artifact ``path``.
+    """Write fixed programs of ``function`` for the named example calls ``signatures`` to the artifact ``path``.
 
-    Each example is a sequence of positional arguments or a mapping of keyword arguments. ``function`` is compiled for it, without its caches and without running it, and the planned schedule of the linked function is stored as entry ``call<i>``, with ``call<i>.graphs`` planned with CUDA Graph segments for CUDA examples. The example keys may be declared without data (:meth:`fhelium.eager.Engine.declare_key`). The Ciphertext arguments are the entry's inputs and the constants it reads are artifact materials:
+    ``signatures`` maps each entry name to an example call, a sequence of positional arguments or a mapping of keyword arguments. ``function`` is compiled for the example, without its caches and without running it, and the planned schedule of the linked function is stored as entry ``<name>``, with ``<name>.graphs`` planned with CUDA Graph segments for CUDA examples. The manifest records the value states of each entry's Ciphertext inputs and results. The entries share the artifact's tables, kernel images and keys. The example keys may be declared without data (:meth:`fhelium.eager.Engine.declare_key`). The Ciphertext arguments are the entry's inputs and the constants it reads are artifact materials:
 
     - keys are ``caller`` materials with their role and prime and digit layout; the loader binds supplied keys that match them;
     - NTT, RNS and key-switching tables are ``built`` outputs of the ``tables`` entry, the registered builder operator calls that produce them on fresh Backend resources, which the loader runs once on its device; a table those calls do not reproduce is ``embedded``;
-    - when the preparation function (plaintext encoding and public Tensor work) reads materials located in the call arguments, such as a weight or mask Tensor argument, it is stored as the per-call entry ``call<i>.prepare``: its inputs are those argument payloads and the other materials it reads, which are ``embedded``, and its outputs are the prepared materials of the entry, with binding ``prepare``; the loaded function runs it on calls whose argument Tensors changed, rounding with the artifact's rounding state;
+    - when the preparation function (plaintext encoding and public Tensor work) reads materials located in the call arguments, such as a weight or mask Tensor argument, it is stored as the per-call entry ``<name>.prepare``: its inputs are those argument payloads and the other materials it reads, which are ``embedded``, and its outputs are the prepared materials of the entry, with binding ``prepare``; the loaded function runs it on calls whose argument Tensors changed, rounding with the artifact's rounding state;
     - other materials, including the prepared plaintexts of a preparation function that reads no call argument and the Plaintexts and Tensors located in the call arguments or read by the function, are ``embedded`` under their material symbols (``material_names``); the loaded function binds those located in the call arguments on each call, and :meth:`LoadedFunction.bind` replaces the others;
     - a weighted sum that reads its plaintexts through a table of their addresses (``fhelium-group-plaintext-operands``) reads a ``table`` material of the ``plaintext_tables`` section, which lists its member materials and batch items; the loader writes it when the members are bound and rewrites it at the same address when one is bound again.
 
@@ -354,7 +287,7 @@ def export(
             )
         return symbol
 
-    for index, example in enumerate(signatures):
+    for entry, example in signatures.items():
         args, kwargs = (
             ((), dict(example))
             if isinstance(example, Mapping)
@@ -363,7 +296,7 @@ def export(
         specialization, leaves, structure = function._compile(args, kwargs)
         if (
             engine is not None
-            and function._engine(leaves).config != engine.config
+            and function._engine(leaves).parameters != engine.parameters
         ):
             raise ExportError(
                 "the examples use Engines of different CKKS configurations"
@@ -376,7 +309,6 @@ def export(
             if isinstance(value, ProcessGroupExecutionResource)
             and value.group is None
         )
-        entry = f"call{index}"
         device = cast(
             Ciphertext, leaves[specialization.positions[0]]
         ).data.device
@@ -491,14 +423,15 @@ def export(
                 )
         except NativeExportError as error:
             raise ExportError(str(error)) from None
-        signature = function._signature(leaves, (None, structure))
+        _check_arguments(structure)
         signature_records.append(
             {
                 "name": entry,
                 "entry": entry,
                 "graphs": device.type == "cuda",
-                "arguments": _signature_record(signature),
-                "structure": _encode_arguments(structure),
+                "inputs": _results(
+                    [leaves[i] for i in specialization.positions]
+                ),
                 "positions": list(specialization.positions),
                 "located": located,
                 **(
@@ -528,7 +461,7 @@ def export(
             resources = fresh.get(device)
             if resources is None:
                 resources = fresh[device] = CkksDeviceResources(
-                    config=engine.config,
+                    parameters=engine.parameters,
                     rns_layout=engine._rns_layout,
                     device=device,
                     ntt_backend=engine._ntt_backend,
@@ -574,7 +507,7 @@ def export(
     }
     manifest["signatures"] = signature_records
     manifest["prepare"] = prepare
-    manifest["config"] = engine.config.dumps()
+    manifest["ckks_parameters"] = engine.parameters.dumps()
     manifest["parameters"] = list(function.__signature__.parameters)
     manifest["rank"] = _schedule_rank(function)
     manifest["default_groups"] = sorted(default_groups)
@@ -836,63 +769,26 @@ def _bind_key(loaded: LoadedArtifact, key: object) -> tuple[str, ...]:
     )
 
 
-@dataclass
-class _Stored:
-    """One specialization stored in an artifact."""
+@dataclass(frozen=True)
+class EntryStates:
+    """The value states of an artifact entry: the value-file type and metadata of each Ciphertext input, in argument order, and of each result, in output order."""
 
-    function: ArtifactFunction
-    signature: CallSignature
-    matches: Any
-    structure: object
-    positions: tuple[int, ...]
-    located: dict[str, tuple[list[tuple], int]]
-    results: Any
-    # The per-call preparation entry, the argument path and payload position of each caller Tensor it reads, and the materials it reads.
-    prepare: str | None = None
-    prepare_arguments: tuple[tuple[list[tuple], int], ...] = ()
-    prepare_materials: tuple[str, ...] = ()
-    prepared_versions: tuple | None = None
-
-    def refresh(self, artifact: Any, call: Sequence[object]) -> None:
-        """Run the per-call preparation entry when a Tensor it reads was replaced or modified since its last run."""
-        if self.prepare is None:
-            return
-        arguments = [
-            cast(torch.Tensor, _payload(_resolve(call, path))[position])
-            for path, position in self.prepare_arguments
-        ]
-        versions = tuple(
-            (id(tensor), _version(tensor))
-            for tensor in (
-                *arguments,
-                *(
-                    artifact.material(symbol)
-                    for symbol in self.prepare_materials
-                ),
-            )
-        )
-        if versions != self.prepared_versions:
-            artifact.refresh(self.prepare, arguments)
-            self.prepared_versions = versions
+    inputs: tuple[Mapping[str, object], ...]
+    outputs: tuple[Mapping[str, object], ...]
 
 
-class LoadedFunction:
-    """Call the specializations stored in an artifact.
+def _states(
+    records: Sequence[Mapping[str, object]],
+) -> tuple[Mapping[str, object], ...]:
+    return tuple(
+        cast(Mapping[str, object], _frozen(dict(record))) for record in records
+    )
 
-    A call flattens its arguments as the compiled callable does, selects the specialization whose recorded argument structure and conditions match the leaves and runs its entry through the artifact's Runners. Materials that the specialization located in the call arguments are bound from them first, and its per-call preparation entry, which encodes call-argument Tensors such as public masks or weights, runs when one of the Tensors it reads was replaced or modified (by Tensor version counter) since its last run.
 
-    :attr:`materials` describes the materials the artifact declares. A caller replaces one either in place, by writing into the Tensor :meth:`material` returns, or with :meth:`bind` and :meth:`bind_key`, which the entries read from their next run on; a Tensor with the previous address and layout keeps the captured CUDA Graphs, and another Tensor makes the entries capture them again. The caller orders these writes and bindings against running calls, for example by issuing them on the stream the calls run on.
-    """
+class _Bindings:
+    """Material access of a loaded artifact, shared by its entries."""
 
-    def __init__(
-        self,
-        loaded: LoadedArtifact,
-        specializations: tuple[_Stored, ...],
-        parameters: tuple[str, ...],
-    ) -> None:
-        self.artifact = loaded
-        self.specializations = specializations
-        self._parameters = parameters
+    artifact: LoadedArtifact
 
     @property
     def materials(self) -> Mapping[str, ArtifactMaterial]:
@@ -936,34 +832,110 @@ class LoadedFunction:
                 raise ValueError(" ".join(mismatched))
         return bound
 
+
+class LoadedFunction(_Bindings):
+    """One entry of an artifact: a fixed program for the value states recorded at export.
+
+    A call flattens its arguments as the compiled callable does and passes the payloads of the Ciphertext leaves at the recorded positions to the entry; a leaf may be a Ciphertext or its payload Tensor, and its CKKS state is not read. Results are Ciphertexts with the recorded result states (:attr:`states`). Materials that the export located in the call arguments are bound from them first, and the per-call preparation entry, which encodes call-argument Tensors such as public masks or weights, runs when one of the Tensors it reads was replaced or modified (by Tensor version counter) since its last run.
+
+    :attr:`materials` describes the materials the artifact declares. A caller replaces one either in place, by writing into the Tensor :meth:`material` returns, or with :meth:`bind` and :meth:`bind_key`, which every entry reads from its next run on; a Tensor with the previous address and layout keeps the captured CUDA Graphs, and another Tensor makes the entries capture them again. The caller orders these writes and bindings against running calls, for example by issuing them on the stream the calls run on.
+    """
+
+    def __init__(
+        self,
+        loaded: LoadedArtifact,
+        name: str,
+        function: ArtifactFunction,
+        record: Mapping[str, Any],
+        results: Any,
+        parameters: tuple[str, ...],
+        prepare_materials: tuple[str, ...],
+    ) -> None:
+        self.artifact = loaded
+        self.name = name
+        self._states = EntryStates(
+            _states(record["inputs"]), _states(record["results"])
+        )
+        self._function = function
+        self._results = results
+        self._parameters = parameters
+        self._positions = tuple(record["positions"])
+        self._located = {
+            symbol: (_path(steps), position)
+            for symbol, (steps, position) in record["located"].items()
+        }
+        self._prepare = record.get("prepare")
+        self._prepare_arguments = tuple(
+            (_path(steps), position)
+            for steps, position in record.get("prepare_arguments", ())
+        )
+        self._prepare_materials = prepare_materials
+        self._prepared_versions: tuple | None = None
+
+    @property
+    def states(self) -> EntryStates:
+        """The recorded input and output states of this fixed entry."""
+        return self._states
+
+    def _refresh(self, call: Sequence[object]) -> None:
+        """Run the per-call preparation entry when a Tensor it reads was replaced or modified since its last run."""
+        artifact = self.artifact.artifact
+        arguments = [
+            cast(torch.Tensor, _payload(_resolve(call, path))[position])
+            for path, position in self._prepare_arguments
+        ]
+        versions = tuple(
+            (id(tensor), _version(tensor))
+            for tensor in (
+                *arguments,
+                *(
+                    artifact.material(symbol)
+                    for symbol in self._prepare_materials
+                ),
+            )
+        )
+        if versions != self._prepared_versions:
+            artifact.refresh(self._prepare, arguments)
+            self._prepared_versions = versions
+
     def __call__(self, *args: object, **kwargs: object) -> Any:
         values = list(args)
         for name in self._parameters[len(args) :]:
             if name in kwargs:
                 values.append(kwargs[name])
         leaves: list[object] = []
-        structure = (
-            None
-            if not any(type(value) in (tuple, list, dict) for value in values)
-            else _encode_arguments(_flatten(tuple(values), leaves))
-        )
-        if structure is None:
-            leaves = values
+        _flatten(tuple(values), leaves)
         call = tuple(leaves)
-        for stored in self.specializations:
-            if stored.structure == structure and stored.matches(call):
-                for symbol, (path, position) in stored.located.items():
-                    tensor = _payload(_resolve(call, path))[position]
-                    if tensor is not self.artifact.artifact.material(symbol):
-                        self.artifact.artifact.bind(symbol, tensor)
-                stored.refresh(self.artifact.artifact, call)
-                payloads = [
-                    cast(Ciphertext, call[i]).data for i in stored.positions
-                ]
-                return _returned(stored.results, stored.function(*payloads))
-        raise SpecializationMiss(
-            "No specialization stored in the artifact matches these arguments"
-        )
+        for symbol, (path, position) in self._located.items():
+            tensor = _payload(_resolve(call, path))[position]
+            if tensor is not self.artifact.artifact.material(symbol):
+                self.artifact.artifact.bind(symbol, tensor)
+        if self._prepare is not None:
+            self._refresh(call)
+        payloads = [
+            cast(torch.Tensor, getattr(call[i], "data", call[i]))
+            for i in self._positions
+        ]
+        return _returned(self._results, self._function(*payloads))
+
+
+class LoadedModule(_Bindings, Mapping[str, LoadedFunction]):
+    """The entries of an artifact by name (:class:`LoadedFunction`), sharing its materials, tables and kernel images."""
+
+    def __init__(
+        self, loaded: LoadedArtifact, functions: Mapping[str, LoadedFunction]
+    ) -> None:
+        self.artifact = loaded
+        self._functions = dict(functions)
+
+    def __getitem__(self, name: str) -> LoadedFunction:
+        return self._functions[name]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._functions)
+
+    def __len__(self) -> int:
+        return len(self._functions)
 
 
 def _path(steps: Sequence[Sequence[object]]) -> list[tuple]:
@@ -981,13 +953,15 @@ def load(
     graph: bool | str = "auto",
     groups: Mapping[str, object] | None = None,
     seed: int | None = None,
-) -> LoadedFunction:
-    """Load an artifact written by :func:`export` and return its callable.
+) -> LoadedModule | LoadedFunction:
+    """Load an artifact written by :func:`export` and return its entries.
+
+    The result maps each exported entry name to a :class:`LoadedFunction`, the fixed program of that entry; an artifact with one entry returns that function.
 
     ``keys`` supplies the keys the artifact declares, as a mapping from material symbol or as key objects matched to the recorded roles and layouts. The artifact's key switches are built for the exported layouts, so a key object binds only to materials with the same prime rows and digit partition; when a key material stays unbound, the ValueError lists the layout fields in which the supplied keys of its role and step differ. ``device`` places the artifact's CUDA devices. A single CUDA device, such as ``"cuda:1"``, places the execution device, the device the Ciphertext arguments lay on in the example calls, on that device. A mapping from artifact CUDA devices to CUDA devices, such as ``{"cuda:0": "cuda:2", "cuda:1": "cuda:3"}``, places each device it names as ``torch.load(map_location=...)`` maps storage devices. Devices that ``device`` does not name keep their index, so an artifact of a function that also placed Tensors on ``cuda:1`` uses ``cuda:1`` again; without ``device``, the execution device is placed on the current CUDA device. An artifact that uses a CUDA device this process does not have, for example a two-GPU artifact loaded on a one-GPU machine, raises a ValueError that names the device to map. :attr:`LoadedFunction.devices` reports the placement. ``graph`` selects Graph execution as in :func:`fhelium.compile.compile`. ``groups`` maps the process-group symbols of the artifact's collectives to ``torch.distributed`` process groups; a group captured as the default process group binds the default group unless ``groups`` supplies one. An artifact captured from a source that reads the process rank runs only on the rank that exported it. Plaintext encoding and scalar arithmetic in the artifact round with one random stream per device, derived from ``seed`` as ``Engine(rng_seed=seed)`` derives it, or seeded from the operating system. The artifact's ``tables`` entry runs once while loading.
     """
     from fhelium.backend.runner import ArtifactFunction, LoadedArtifact
-    from fhelium.config import CkksConfig
+    from fhelium.config import CkksParameters
     from fhelium.native.artifact import read_container_header
 
     from .mlir._compile import _Results
@@ -1043,11 +1017,11 @@ def load(
     if seed is not None:
         loaded.artifact.seed_rounding(seed)
     loaded.artifact.prepare()
-    config = CkksConfig.parse(manifest["config"])
+    parameters = CkksParameters.parse(manifest["ckks_parameters"])
     graphs = bool(graph) and placed.type == "cuda"
-    specializations = []
+    argument_names = tuple(manifest["parameters"])
+    functions = {}
     for item in signatures:
-        signature = _signature(item["arguments"], loaded)
         entry = item["entry"]
         function = (
             ArtifactFunction(
@@ -1056,51 +1030,39 @@ def load(
             if graphs and item["graphs"]
             else ArtifactFunction(loaded, entry)
         )
-        specializations.append(
-            _Stored(
-                function,
-                signature,
-                prepare_match(
-                    signature,
-                    tuple(_argument_type(a.kind) for a in signature.arguments),
-                ),
-                item["structure"],
-                tuple(item["positions"]),
-                {
-                    symbol: (_path(steps), position)
-                    for symbol, (steps, position) in item["located"].items()
-                },
-                _Results(
-                    config,
-                    [
-                        (index, ValueState(*_state(state)))
-                        for index, state in enumerate(item["states"])
-                    ],
-                    _decode_structure(item["output_structure"]),
-                ),
-                prepare=item.get("prepare"),
-                prepare_arguments=tuple(
-                    (_path(steps), position)
-                    for steps, position in item.get("prepare_arguments", ())
-                ),
-                prepare_materials=tuple(
-                    source
-                    for source in manifest["prepare"][item["prepare"]]["inputs"]
-                    if isinstance(source, str)
-                )
-                if item.get("prepare")
-                else (),
+        functions[item["name"]] = LoadedFunction(
+            loaded,
+            item["name"],
+            function,
+            item,
+            _Results(
+                parameters,
+                [
+                    (index, ValueState(*_state(state)))
+                    for index, state in enumerate(item["states"])
+                ],
+                _decode_structure(item["output_structure"]),
+            ),
+            argument_names,
+            tuple(
+                source
+                for source in manifest["prepare"][item["prepare"]]["inputs"]
+                if isinstance(source, str)
             )
+            if item.get("prepare")
+            else (),
         )
-    return LoadedFunction(
-        loaded, tuple(specializations), tuple(manifest["parameters"])
-    )
+    if len(functions) == 1:
+        return next(iter(functions.values()))
+    return LoadedModule(loaded, functions)
 
 
 __all__ = [
     "ArtifactMaterial",
+    "EntryStates",
     "ExportError",
     "LoadedFunction",
+    "LoadedModule",
     "export",
     "key_layout",
     "load",

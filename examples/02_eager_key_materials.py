@@ -36,7 +36,7 @@ def key_rows(engine: Engine) -> list[list[object]]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    add_engine_args(parser, default_preset="slots8192-scale40-depth7")
+    add_engine_args(parser, default_preset="slots8192-scale40-levels7")
     parser.add_argument("--rotations", default="1,2,4")
     args = parser.parse_args()
     device = torch.device(args.device)
@@ -53,28 +53,35 @@ def main() -> None:
         key_rows(client),
     )
 
-    # Provisioning: generate a fixed set ahead of time for uses at depth 0,
+    # Provisioning: generate a fixed set ahead of time for uses at level 0,
     # including a second, smaller layout of the first rotation for
-    # ciphertexts at a later depth.
-    depth = client.max_depth // 2
+    # ciphertexts at a later level.
+    level = (len(client.parameters.chain) - 1) // 2
     keys = client.create_keys(
         EvaluationKeyRequirements(
-            rotations={step: frozenset({0}) for step in steps},
-            relinearization=frozenset({0}),
+            rotations={
+                step: frozenset({client.parameters.chain[-1]}) for step in steps
+            },
+            relinearization=frozenset({client.parameters.chain[-1]}),
         ),
         device=device,
     )
     keys.add(
         client.create_rotation_key(
-            steps[0], client.secret_key, source_depth=depth, device=device
+            steps[0],
+            client.secret_key,
+            source_basis=client.parameters.chain[level],
+            device=device,
         )
     )
 
     # Server: holds no secret key and generates no key.
     server = Engine(
-        client.config, keys=keys, allow_automatic_key_generation=False
+        client.parameters, keys=keys, allow_automatic_key_generation=False
     )
-    source = server.attach(client.encrypt_message(message, depth=depth))
+    source = server.attach(
+        client.encrypt_message(message, basis=client.parameters.chain[level])
+    )
     rotated = source.roll(steps[0])
     absent = max(steps) + 1
     try:
@@ -90,14 +97,14 @@ def main() -> None:
     )
     selected = keys.rotation(
         steps[0],
-        q_prime_ids=client.config.q_bases[depth],
+        q_prime_ids=client.parameters.chain[level],
         ring_dimension=client.ring_dimension,
         dtype=client.dtype,
         device=device,
     )
     assert selected is not None
     print(
-        f"\nRotation {steps[0]} at depth {depth} selects the key with "
+        f"\nRotation {steps[0]} on chain basis {level} selects the key with "
         f"{len(selected.prime_ids)} QP rows."
     )
     print(f"Rotation steps held: {sorted(keys.rotation_steps())}")
@@ -109,9 +116,9 @@ def main() -> None:
         (f"server roll({steps[0]})", rotated, torch.roll(message, steps[0])),
     ):
         error = error_stats(client.decrypt_message(value), reference)
-        rows.append([name, value.depth, f"{error['max_abs']:.3e}"])
+        rows.append([name, len(value.prime_ids), f"{error['max_abs']:.3e}"])
     print()
-    print_table(["result", "depth", "max abs error"], rows)
+    print_table(["result", "Q primes", "max abs error"], rows)
 
 
 if __name__ == "__main__":

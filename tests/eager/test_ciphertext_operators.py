@@ -24,7 +24,7 @@ def _message(engine, seed, device):
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_operator_function_matches_tensor_reference(device):
-    engine = Engine(Preset.slots8192_scale40_depth7, rng_seed=3)
+    engine = Engine(Preset.slots8192_scale40_levels7, rng_seed=3)
     x, y, w = (_message(engine, seed, device) for seed in (1, 2, 3))
 
     def model(a, b):
@@ -40,16 +40,27 @@ def test_operator_function_matches_tensor_reference(device):
 
 
 def test_pending_product_and_alignment():
-    engine = Engine(Preset.slots8192_scale40_depth7, rng_seed=5)
+    engine = Engine(Preset.slots8192_scale40_levels7, rng_seed=5)
     x, y = (_message(engine, seed, "cpu") for seed in (4, 5))
     a, b = engine.encrypt_message(x), engine.encrypt_message(y)
 
     product = a * b
     rotated = product.roll(3)
     assert "_pending" in product.__dict__ and "_pending" in rotated.__dict__
-    assert (product.depth, rotated.depth) == (1, 1)
+    assert (
+        (
+            len(engine.parameters.chain)
+            - 1
+            - engine.parameters.chain.level(product.prime_ids)
+        ),
+        (
+            len(engine.parameters.chain)
+            - 1
+            - engine.parameters.chain.level(rotated.prime_ids)
+        ),
+    ) == (1, 1)
 
-    # Depth 2 against depth 0, then two depth-1 values of different scales.
+    # Compare values after 2 and 0 rescale steps, then two values after one rescale with different scales.
     deep = (a * b) * a
     shallow = a * 0.5
     for value, reference in (
@@ -62,14 +73,18 @@ def test_pending_product_and_alignment():
             .max()
         )
         assert error < 1e-5
-    # Written values of one depth and different scales: Engine methods require
+    # Written values of one consumed_levels and different scales: Engine methods require
     # equal scales, operators align them.
-    switched = engine.mod_switch_to_depth(a, 1)
+    switched = engine.mod_switch(a, engine.parameters.chain[-2])
     halved = engine.multiply_constant(b, 0.5)
     with pytest.raises(ScaleMismatchError):
         engine.add(switched, halved)
     total = switched + halved
-    assert total.depth == 2
+    assert (
+        len(engine.parameters.chain)
+        - 1
+        - engine.parameters.chain.level(total.prime_ids)
+    ) == 2
     error = (
         (engine.decrypt_message(total, is_real=True) - (x + 0.5 * y))
         .abs()
@@ -79,17 +94,20 @@ def test_pending_product_and_alignment():
 
 
 def test_provisioned_keys_serve_an_engine_without_secret_key():
-    client = Engine(Preset.slots8192_scale40_depth7, rng_seed=9)
+    client = Engine(Preset.slots8192_scale40_levels7, rng_seed=9)
     x = _message(client, 6, "cpu")
     keys = client.create_keys(
         EvaluationKeyRequirements(
-            rotations={1: frozenset({0}), 4: frozenset({0})},
-            relinearization=frozenset({0}),
+            rotations={
+                1: frozenset({client.parameters.chain[-1]}),
+                4: frozenset({client.parameters.chain[-1]}),
+            },
+            relinearization=frozenset({client.parameters.chain[-1]}),
         ),
         device="cpu",
     )
     server = Engine(
-        client.config, keys=keys, allow_automatic_key_generation=False
+        client.parameters, keys=keys, allow_automatic_key_generation=False
     )
     ct = client.encrypt_message(x)
 

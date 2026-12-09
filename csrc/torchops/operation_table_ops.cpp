@@ -21,15 +21,15 @@ namespace {
 
 std::tuple<std::vector<int64_t>, std::vector<int64_t>> plan_key_layout_op(
     c10::IntArrayRef moduli,
-    c10::IntArrayRef q_prime_ids,
+    c10::IntArrayRef source_prime_ids,
     c10::IntArrayRef excluded_prime_ids) {
-  auto layout =
-      fhelium::ckks::plan_key_layout(moduli, q_prime_ids, excluded_prime_ids);
+  auto layout = fhelium::ckks::plan_key_layout(
+      moduli, source_prime_ids, excluded_prime_ids);
   std::vector<int64_t> sizes;
   for (const auto& digit : layout.digit_prime_ids) {
     sizes.push_back(static_cast<int64_t>(digit.size()));
   }
-  return {std::move(layout.p_prime_ids), std::move(sizes)};
+  return {std::move(layout.auxiliary_prime_ids), std::move(sizes)};
 }
 
 }  // namespace
@@ -104,8 +104,12 @@ TORCH_LIBRARY_FRAGMENT(fhelium_ckks_ops, m) {
       "Tensor[]",
       {at::Tag::cudagraph_unsafe});
   m.def(
-      "plan_key_layout(int[] moduli, int[] q_prime_ids, int[] "
+      "plan_key_layout(int[] moduli, int[] source_prime_ids, int[] "
       "excluded_prime_ids) -> (int[], int[])",
+      {at::Tag::cudagraph_unsafe});
+  m.def(
+      "plan_key_digits(int[] moduli, int[] source_prime_ids, int[] "
+      "auxiliary_prime_ids) -> int[]",
       {at::Tag::cudagraph_unsafe});
   m.def("table_slot_names(str family, int digit_count) -> str[]",
         {at::Tag::cudagraph_unsafe});
@@ -133,5 +137,6 @@ TORCH_LIBRARY_IMPL(fhelium_ckks_ops, CompositeImplicitAutograd, m) {
   m.impl("periodic_table_set", &fhelium::ckks::periodic_table_set);
   m.impl("galois_table_set", &fhelium::ckks::galois_table_set);
   m.impl("plan_key_layout", &plan_key_layout_op);
+  m.impl("plan_key_digits", &fhelium::ckks::plan_key_digits);
   m.impl("table_slot_names", &fhelium::ckks::table_slot_names);
 }

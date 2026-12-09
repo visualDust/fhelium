@@ -33,7 +33,7 @@ struct FactorRotationsPass
       return false;
     auto type = ciphertextType(lhs.getSource());
     if (!type || !ciphertextType(rhs.getSource())) return false;
-    int64_t ring = type.getChain().getRingDimension();
+    int64_t ring = ringDimension;
     int64_t step = logical::normalizeStep(lhs.getShift(), ring);
     if (step != logical::normalizeStep(rhs.getShift(), ring)) return false;
     OpBuilder builder(join);
@@ -47,7 +47,9 @@ struct FactorRotationsPass
                               join->getLoc(), lhs.getSource(), rhs.getSource())
                           .getResult();
     Value rolled = builder.create<logical::RollOp>(
-        join->getLoc(), sum, builder.getI64IntegerAttr(step));
+        builder.getFusedLoc({lhs.getLoc(), rhs.getLoc()}),
+        sum,
+        builder.getI64IntegerAttr(step));
     join->getResult(0).replaceAllUsesWith(rolled);
     join->erase();
     lhs->erase();
@@ -72,6 +74,7 @@ struct FactorRotationsPass
     sum->setOperands({lhs.getSource(), rhs.getSource()});
     reinferResultTypes(sum);
     Operation* rotated = builder.clone(*lhs);
+    rotated->setLoc(builder.getFusedLoc({lhs.getLoc(), rhs.getLoc()}));
     rotated->setOperand(0, sum->getResult(0));
     reinferResultTypes(rotated);
     join->getResult(0).replaceAllUsesWith(rotated->getResult(0));
@@ -82,7 +85,10 @@ struct FactorRotationsPass
     return true;
   }
 
+  int64_t ringDimension = 0;
+
   void runOnOperation() override {
+    ringDimension = parametersOf(getOperation().getOperation()).ringDimension();
     Block& body = getOperation().getBody().front();
     bool changed = true;
     while (changed) {
@@ -93,9 +99,7 @@ struct FactorRotationsPass
         else if (explicitOps && isa<AddOp, SubtractOp>(op))
           changed |= factorWritten(&op);
         else if (auto rotate = dyn_cast<RotateOp>(op); rotate && explicitOps) {
-          auto type = ciphertextType(rotate.getSource());
-          if (logical::normalizeStep(rotate.getStep(),
-                                     type.getChain().getRingDimension()) == 0 &&
+          if (logical::normalizeStep(rotate.getStep(), ringDimension) == 0 &&
               rotate.getSource().getType() == rotate.getType()) {
             rotate.getResult().replaceAllUsesWith(rotate.getSource());
             rotate->erase();

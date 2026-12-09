@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 import torch
 
-from fhelium import CkksConfig
+from fhelium import Ring, assemble_chain
 from fhelium.backend.rns.context import RnsContext
 from fhelium.native.wrapper import rns_ops
 
@@ -17,16 +17,15 @@ from fhelium.native.wrapper import rns_ops
 def test_grouped_products_match_independent_groups(device, dtype):
     if device.startswith("cuda") and not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
-    config = CkksConfig.catalog_suffix_chain(
-        logN=8,
-        scale_bits=25 if dtype == torch.int32 else 40,
-        depth=1,
-        p_count=1,
-        p_bits=28 if dtype == torch.int32 else 60,
-        catalog_logN=14,
-        enforce_security_budget=False,
+    parameters = assemble_chain(
+        ring=Ring(logN=8, enforce_security_budget=False),
+        rescales=(25 if dtype == torch.int32 else 40,),
+        terminal=25 if dtype == torch.int32 else 40,
+        auxiliary=(1, 28 if dtype == torch.int32 else 60),
+        scale=2.0 ** (25 if dtype == torch.int32 else 40),
+        prime_logN=14,
     )
-    context = RnsContext(config, device=device)
+    context = RnsContext(parameters, device=device)
     terms, groups, rows, coefficients = 8, 8, 2, 256
     for batch_shape in ((), (2, 3)):
         shape = (2, *batch_shape, rows, coefficients)
@@ -34,7 +33,7 @@ def test_grouped_products_match_independent_groups(device, dtype):
             math.prod(shape), dtype=dtype, device=device
         ).reshape(shape)
         ciphertexts = [values + 3 * term for term in range(terms)]
-        parameters = context.rns_parameters_for(ciphertexts[0])
+        rns_parameters = context.rns_parameters_for(ciphertexts[0])
         for shared_plaintext in (True, False):
             plaintext_shape = (
                 (1,) * len(batch_shape) + (rows, coefficients)
@@ -56,14 +55,14 @@ def test_grouped_products_match_independent_groups(device, dtype):
                         plaintexts[group * terms : (group + 1) * terms],
                         [],
                         [],
-                        parameters,
+                        rns_parameters,
                     )
                     for group in range(groups)
                 ],
                 dim=1,
             )
             actual = rns_ops.montgomery_weighted_sums(
-                ciphertexts, plaintexts, [], [], groups, parameters
+                ciphertexts, plaintexts, [], [], groups, rns_parameters
             )
             assert actual.shape == (2, groups, *batch_shape, rows, coefficients)
             assert torch.equal(actual, expected)
@@ -78,23 +77,22 @@ def test_compressed_weighted_sums_match_cpu_and_expanded_rows(
     """CUDA and CPU agree bitwise and equal the sums of expanded plaintext rows."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
-    config = CkksConfig.catalog_suffix_chain(
-        logN=10,
-        scale_bits=scale_bits,
-        depth=1,
-        p_count=1,
-        p_bits=p_bits,
-        catalog_logN=14,
-        enforce_security_budget=False,
+    parameters = assemble_chain(
+        ring=Ring(logN=10, enforce_security_budget=False),
+        rescales=(scale_bits,),
+        terminal=scale_bits,
+        auxiliary=(1, p_bits),
+        scale=2.0**scale_bits,
+        prime_logN=14,
     )
-    context = RnsContext(config, device="cpu")
+    context = RnsContext(parameters, device="cpu")
     terms, groups, rows, ring, unique = 70, 5, 2, 1024, 64
     generator = torch.Generator().manual_seed(0)
-    parameters = context.rns_parameters_for_prime_ids((0, 1))
-    dtype = parameters.dtype
-    moduli = torch.tensor(config.q_moduli[:2], dtype=torch.int64).reshape(
-        rows, 1
-    )
+    rns_parameters = context.rns_parameters_for_prime_ids((0, 1))
+    dtype = rns_parameters.dtype
+    moduli = torch.tensor(
+        parameters.moduli_of(parameters.chain[-1])[:2], dtype=torch.int64
+    ).reshape(rows, 1)
 
     def residues(*shape, bound):
         return (torch.randint(0, 2**62, shape, generator=generator) % bound).to(
@@ -126,10 +124,10 @@ def test_compressed_weighted_sums_match_cpu_and_expanded_rows(
             sparse[..., :: ring // unique] = rows_
             expanded.append(sparse)
     cpu = rns_ops.montgomery_weighted_sums(
-        ciphertexts, plaintexts, layouts, implicit, groups, parameters
+        ciphertexts, plaintexts, layouts, implicit, groups, rns_parameters
     )
     reference = rns_ops.montgomery_weighted_sums(
-        ciphertexts, expanded, [], [], groups, parameters
+        ciphertexts, expanded, [], [], groups, rns_parameters
     )
     assert torch.equal(cpu, reference)
     cuda = rns_ops.montgomery_weighted_sums(
@@ -138,7 +136,7 @@ def test_compressed_weighted_sums_match_cpu_and_expanded_rows(
         layouts,
         [i.cuda() for i in implicit],
         groups,
-        parameters.cuda(),
+        rns_parameters.cuda(),
     )
     assert torch.equal(cuda.cpu(), cpu)
 
@@ -149,21 +147,22 @@ def test_stacked_and_table_plaintexts_equal_plaintext_lists(device, layout):
     """One stacked plaintext and an item-address table give the bitwise sums of the plaintext list."""
     if device.startswith("cuda") and not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
-    config = CkksConfig.catalog_suffix_chain(
-        logN=10,
-        scale_bits=40,
-        depth=1,
-        p_count=1,
-        p_bits=60,
-        catalog_logN=14,
-        enforce_security_budget=False,
+    parameters = assemble_chain(
+        ring=Ring(logN=10, enforce_security_budget=False),
+        rescales=(40,),
+        terminal=40,
+        auxiliary=(1, 60),
+        scale=2.0**40,
+        prime_logN=14,
     )
-    parameters = RnsContext(config, device=device).rns_parameters_for_prime_ids(
-        (0, 1)
-    )
+    rns_parameters = RnsContext(
+        parameters, device=device
+    ).rns_parameters_for_prime_ids((0, 1))
     terms, groups, rows, ring = 5, 3, 2, 1024
     extent = ring if layout == "dense" else 64
-    moduli = torch.tensor(config.q_moduli[:2], device=device).reshape(rows, 1)
+    moduli = torch.tensor(
+        parameters.moduli_of(parameters.chain[-1])[:2], device=device
+    ).reshape(rows, 1)
     generator = torch.Generator(device=device).manual_seed(0)
 
     def residues(*shape):
@@ -180,11 +179,11 @@ def test_stacked_and_table_plaintexts_equal_plaintext_lists(device, layout):
     items = list(stacked.flatten(0, 1).unbind(0))
     fills = [] if implicit is None else list(implicit.flatten(0, 1).unbind(0))
     expected = rns_ops.montgomery_weighted_sums(
-        ciphertexts, items, [layout] * len(items), fills, groups, parameters
+        ciphertexts, items, [layout] * len(items), fills, groups, rns_parameters
     )
     assert torch.equal(
         rns_ops.montgomery_weighted_sums_stacked(
-            ciphertexts, stacked, layout, implicit, parameters
+            ciphertexts, stacked, layout, implicit, rns_parameters
         ),
         expected,
     )
@@ -205,7 +204,7 @@ def test_stacked_and_table_plaintexts_equal_plaintext_lists(device, layout):
     ).to(device)
     assert torch.equal(
         rns_ops.montgomery_weighted_sums_table(
-            ciphertexts, table, layout, extent, 3, groups, parameters
+            ciphertexts, table, layout, extent, 3, groups, rns_parameters
         ),
         expected,
     )
@@ -238,7 +237,7 @@ def test_stacked_and_table_plaintexts_equal_plaintext_lists(device, layout):
                     "plaintext_extent": extent,
                     "plaintext_batch": 3,
                 }
-            operands = (*ciphertexts, *plaintexts, parameters)
+            operands = (*ciphertexts, *plaintexts, rns_parameters)
             invocation = OperationInvocation._from_eager(
                 "fhelium_rns.montgomery_weighted_sums",
                 len(operands),
@@ -260,18 +259,16 @@ def test_represented_weighted_sums_preserve_mixed_layouts_and_strides(
 
     if device.startswith("cuda") and not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
-    config = CkksConfig.catalog_suffix_chain(
-        logN=8,
-        scale_bits=25 if dtype == torch.int32 else 40,
-        depth=1,
-        p_count=1,
-        p_bits=28 if dtype == torch.int32 else 60,
-        catalog_logN=14,
-        enforce_security_budget=False,
+    parameters = assemble_chain(
+        ring=Ring(logN=8, enforce_security_budget=False),
+        rescales=(25 if dtype == torch.int32 else 40,),
+        terminal=25 if dtype == torch.int32 else 40,
+        auxiliary=(1, 28 if dtype == torch.int32 else 60),
+        scale=2.0 ** (25 if dtype == torch.int32 else 40),
+        prime_logN=14,
     )
-    engine = Engine(config)
+    engine = Engine(parameters)
     state: dict[str, Any] = dict(
-        depth=0,
         scale=16.0,
         prime_ids=(0, 1),
         polynomial_domain="ntt",
@@ -378,15 +375,17 @@ def test_represented_weighted_sums_preserve_mixed_layouts_and_strides(
         from fhelium.backend.lowering import LoweredCall
 
         dispatcher = engine._dispatcher_for(device)
-        parameters = dispatcher.rns_context.rns_parameters_for_prime_ids((0, 1))
-        padded = torch.zeros(
-            parameters.size(0),
-            parameters.stride(0) + 1,
-            dtype=parameters.dtype,
-            device=parameters.device,
+        rns_parameters = dispatcher.rns_context.rns_parameters_for_prime_ids(
+            (0, 1)
         )
-        rebound = padded[:, : parameters.size(1)]
-        rebound.copy_(parameters)
+        padded = torch.zeros(
+            rns_parameters.size(0),
+            rns_parameters.stride(0) + 1,
+            dtype=rns_parameters.dtype,
+            device=rns_parameters.device,
+        )
+        rebound = padded[:, : rns_parameters.size(1)]
+        rebound.copy_(rns_parameters)
         plaintexts = [p for row in rows for p in row]
         layouts = tuple(
             p.compression_layout
@@ -435,7 +434,7 @@ def test_represented_weighted_sums_preserve_mixed_layouts_and_strides(
                 [c0, c1, c2, c3], [plaintexts[:4], plaintexts[4:]]
             )
 
-        compiled = fc.compile(grouped, cache=False)
+        compiled = fc.compile(grouped, cache=False, on_miss="compile")
         actual = compiled(*ciphertexts, *(p for row in rows for p in row))
         assert torch.equal(actual.data, expected.data)
 
@@ -448,8 +447,12 @@ def test_compiled_weighted_sums_read_distinct_term_strides(device):
     if device.startswith("cuda") and not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
     engine = Engine(
-        CkksConfig.catalog_suffix_chain(
-            logN=14, scale_bits=40, depth=3, p_count=1
+        assemble_chain(
+            ring=Ring(logN=14),
+            rescales=(40,) * 3,
+            terminal=40,
+            auxiliary=(1, 60),
+            scale=2.0**40,
         ),
         rng_seed=23,
     )
@@ -457,12 +460,12 @@ def test_compiled_weighted_sums_read_distinct_term_strides(device):
         -0.1, 0.1, engine.num_slots, dtype=torch.float64, device=device
     )
     source = engine.encrypt_message(message, scale=2.0**40, device=device)
-    sources = (source, engine.mod_switch_to_depth(source, 1))
+    sources = (source, engine.mod_switch(source, engine.parameters.chain[-2]))
     groups = tuple(
         tuple(
             engine.prepare_compressed_plaintext(
                 torch.full((4,), weight, dtype=torch.float64, device=device),
-                depth=2,
+                basis=engine.parameters.chain[-3],
                 scale=2.0**20,
                 device=device,
             )
@@ -473,15 +476,18 @@ def test_compiled_weighted_sums_read_distinct_term_strides(device):
 
     def mix(left, right, plaintexts):
         terms = tuple(
-            engine.mod_switch_to_depth(
-                engine.coefficient_domain_to_ntt_domain(source), 2
+            engine.mod_switch(
+                engine.coefficient_domain_to_ntt_domain(source),
+                engine.parameters.chain[-3],
             )
             for source in (left, right)
         )
         return engine.sum_plaintext_product_groups(terms, plaintexts)
 
     eager = mix(*sources, groups)
-    compiled = fc.compile(mix, graph=device.startswith("cuda"), cache=False)
+    compiled = fc.compile(
+        mix, graph=device.startswith("cuda"), cache=False, on_miss="compile"
+    )
     for _ in range(4):
         actual = compiled(*sources, groups)
     assert torch.equal(actual.data, eager.data)
@@ -491,3 +497,85 @@ def test_compiled_weighted_sums_read_distinct_term_strides(device):
         atol=1e-6,
         rtol=0,
     )
+
+
+@pytest.mark.skipif(
+    torch.cuda.device_count() < 2, reason="requires two CUDA devices"
+)
+def test_mixed_layout_weighted_sums_run_on_the_operand_device():
+    """With cuda:0 current, operands and result of a mixed-layout sum on cuda:1 equal the CPU result."""
+    parameters = assemble_chain(
+        ring=Ring(logN=8, enforce_security_budget=False),
+        rescales=(25,),
+        terminal=25,
+        auxiliary=(1, 28),
+        scale=2.0**25,
+        prime_logN=14,
+    )
+    rns_parameters = RnsContext(
+        parameters, device="cpu"
+    ).rns_parameters_for_prime_ids((0, 1))
+    ciphertexts = [
+        torch.arange(2 * 2 * 256, dtype=rns_parameters.dtype).reshape(2, 2, 256)
+        + i
+        for i in range(3)
+    ]
+    plaintexts = [
+        torch.arange(2 * extent, dtype=rns_parameters.dtype).reshape(2, extent)
+        + i
+        for i, extent in enumerate((256, 64, 32, 256, 64, 32))
+    ]
+    layouts = ["dense", "cyclic", "contiguous"] * 2
+    expected = rns_ops.montgomery_weighted_sums(
+        ciphertexts, plaintexts, layouts, [], 2, rns_parameters
+    )
+    from fhelium import compile as fc
+    from fhelium.eager import Engine
+    from fhelium.values import Ciphertext, CompressedPlaintext, Plaintext
+
+    engine = Engine(parameters)
+    state = dict(
+        scale=16.0,
+        prime_ids=(0, 1),
+        polynomial_domain="ntt",
+        residue_representation="montgomery",
+        modulus_basis="Q",
+    )
+    with torch.cuda.device(0):
+        sources = [
+            Ciphertext(data=value.to("cuda:1"), **state)
+            for value in ciphertexts
+        ]
+        weights = [
+            Plaintext(
+                message=None,
+                data=value.to("cuda:1"),
+                representation="rns",
+                **state,
+            )
+            if layout == "dense"
+            else CompressedPlaintext(
+                data=value.to("cuda:1"),
+                ring_dimension=256,
+                compression_layout=layout,
+                **state,
+            )
+            for value, layout in zip(plaintexts, layouts, strict=True)
+        ]
+
+        def grouped(c0, c1, c2, *weights):
+            return engine.sum_plaintext_product_groups(
+                [c0, c1, c2], [weights[:3], weights[3:]]
+            )
+
+        compiled = fc.compile(
+            grouped,
+            graph=False,
+            cache=False,
+            requirement=fc.Requirement(numerics="bitwise"),
+            on_miss="compile",
+        )
+        assert torch.cuda.current_device() == 0
+        actual = compiled(*sources, *weights)
+        assert actual.data.device == torch.device("cuda:1")
+        assert torch.equal(actual.data.cpu(), expected)

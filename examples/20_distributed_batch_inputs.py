@@ -37,7 +37,7 @@ def main() -> None:
     parser.add_argument(
         "--preset",
         type=parse_preset,
-        default=fh.Preset.slots8192_scale40_depth7,
+        default=fh.Preset.slots8192_scale40_levels7,
     )
     args = parser.parse_args()
     dist.init()
@@ -82,7 +82,7 @@ def main() -> None:
                         dtype=torch.float64,
                         device=device,
                     ),
-                    depth=0,
+                    basis=engine.parameters.chain[-1],
                 )
             )
         else:
@@ -98,7 +98,7 @@ def main() -> None:
 
         # Engine operations evaluate every item in the local batch. This model
         # is independent of both rank number and the chosen batch partition.
-        local_output = engine.rescale_to_next_depth(
+        local_output = engine.rescale(
             engine.ntt_domain_to_coefficient_domain(
                 engine.multiply_plaintext(
                     engine.coefficient_domain_to_ntt_domain(local_input), weight
@@ -113,7 +113,7 @@ def main() -> None:
                     dtype=torch.float64,
                     device=device,
                 ),
-                depth=local_output.depth,
+                basis=local_output.prime_ids,
                 scale=local_output.scale,
             )
         )
@@ -122,7 +122,7 @@ def main() -> None:
         start, stop = batch_ranges[rank]
         print(
             f"rank={rank} samples=[{start},{stop}) "
-            f"local_batch={local_input.batch_shape[0]} depth={local_output.depth}"
+            f"local_batch={local_input.batch_shape[0]} level={engine.parameters.chain.level(local_output.prime_ids)}"
         )
 
         if rank == 0:

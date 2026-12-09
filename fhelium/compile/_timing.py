@@ -62,6 +62,10 @@ class ExecutionTiming:
                 )
         cuda_devices = {device for device in devices if device.type == "cuda"}
         device = next(iter(cuda_devices)) if len(cuda_devices) == 1 else None
+        # Calls inside a stream capture, such as a description, execute
+        # nothing to time.
+        if device is not None and torch.cuda.is_current_stream_capturing():
+            device = None
         event = None
         if device is not None:
             with torch.cuda.device(device):

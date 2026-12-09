@@ -3,8 +3,8 @@
 // Residue-level operations on CKKS values. Operands are ciphertext and
 // plaintext values whose types keep the CKKS value state, followed by the
 // numerical tables that the operation reads. A table is a
-// `fhelium_rns.table` value whose description names the table by the modulus
-// chain facts it is computed from; linking resolves each distinct
+// `fhelium_rns.table` value whose description names the table by the prime
+// ids and other facts it is computed from; linking resolves each distinct
 // description to one Tensor.
 //
 //===----------------------------------------------------------------------===//
@@ -42,8 +42,8 @@ def RNS_TableOp : Op<RNS_Dialect, "table", [Pure]> {
   let description = [{
     `description` holds `kind` and the fields that determine the table:
     prime ids, transform direction and index, rescale source and target
-    bases, rounding and NTT algorithm. Together with the function's
-    `fhelium_ckks.chain` it determines the table entries.
+    bases, rounding and NTT algorithm. Together with the module's
+    `fhelium_ckks.primes` it determines the table entries.
   }];
   let arguments = (ins DictionaryAttr:$description);
   let results = (outs RNS_TableType:$result);
@@ -95,8 +95,8 @@ def RNS_MontgomeryToStandardOp : RNS_Op<"montgomery_to_standard"> {
 def RNS_SumStandardBatchOp : RNS_Op<"sum_standard_batch"> {
   let summary = "$\\sum_k x^{(k)} \\bmod q_i$ along data axis `dim` of standard residues, which the result drops";
 }
-def RNS_RestrictDepthOp : RNS_Op<"restrict_depth"> {
-  let summary = "Select the rows of the target depth's subbasis";
+def RNS_RestrictBasisOp : RNS_Op<"restrict_basis"> {
+  let summary = "Select the rows of the result type's subbasis";
 }
 def RNS_RescaleOp : RNS_Op<"rescale"> {
   let summary = "Divide by the product $D$ of the dropped primes and restore entering primes";
@@ -220,11 +220,11 @@ def RNS_FusedOp : Op<RNS_Dialect, "fused",
   let description = [{
     The body computes the yielded values from the block arguments, which
     are the region inputs in order. `implementation` names the Backend
-    fusion implementation that generates the kernels; `operations` counts
-    the computational operations of the body.
+    fusion implementation that generates the kernels. `montgomery_sites`
+    is the selected maximum of Montgomery call sites per generated kernel.
   }];
   let arguments = (ins Variadic<AnyType>:$inputs, StrAttr:$implementation,
-                       I64Attr:$operations);
+                       I64Attr:$montgomery_sites);
   let results = (outs Variadic<AnyType>:$results);
   let regions = (region SizedRegion<1>:$body);
 }

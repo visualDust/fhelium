@@ -35,7 +35,7 @@ class DirectPlan:
     with data axes `[component, *batch, limb, coefficient]`, ring extent $N$,
     and one homogeneous `prime_ids` tuple. If the removed Q group has product
     $M_d$, the functional result has the same component and batch
-    axes, depth $\ell+1$, scale
+    axes, the next chain basis, scale
 
     $$
     \Delta_{\rm out}=\frac{\Delta_{\rm in}\Delta_p}{M_d},
@@ -46,7 +46,7 @@ class DirectPlan:
     are NTT-domain Montgomery RNS. The result does not alias an input.
     """
 
-    def required_depths(self, transform: Any) -> int:
+    def consumed_levels(self, transform: Any) -> int:
         """Return the single rescale consumed by one diagonal stage."""
 
         del transform
@@ -76,14 +76,14 @@ class DirectPlan:
         rotate: Callable[[Ciphertext, int], Ciphertext],
         encode_diagonal: Callable[..., Plaintext | CompressedPlaintext],
     ) -> Ciphertext:
-        r"""Apply $L(x)$ directly and consume one Q rescale depth.
+        r"""Apply $L(x)$ directly and consume one rescale.
 
         The input must match the engine's slot count. For offset zero the input
         is reused directly; every other term requests one rotation through the
-        supplied rotation-key strategy. Each diagonal is encoded at the input
-        depth,
+        supplied rotation-key strategy. Each diagonal is encoded on the input
+        Q basis,
         multiplied into its rotated ciphertext, and accumulated at pending
-        scale. A single final rescale advances the output by one depth.
+        scale. A single final rescale moves the output to the next chain basis.
 
         Raises:
             TypeError: If ``transform`` uses another stage representation.
@@ -119,13 +119,13 @@ class DirectPlan:
                     transform=transform,
                     offset=offset,
                     giant=0,
-                    depth=ciphertext.depth,
+                    basis=ciphertext.prime_ids,
                     diagonal=diagonal,
                 )
             )
         if not rotated:
             raise ValueError('linear transform has no terms')
-        return engine.rescale_to_next_depth(
+        return engine.rescale(
             engine.ntt_domain_to_coefficient_domain(
                 engine.sum_plaintext_products(rotated, plaintexts)
             )
@@ -166,9 +166,9 @@ class BsgsPlan:
     default lowering stage recovers the independent giant rotations and
     their sum as one ``rotation_sum``, which divides the summed key products
     by $P$ once; a lowering stage without ``fhelium-recover-structured-sums``
-    keeps one quotient per giant. At depth $d$, diagonal
+    keeps one quotient per giant. On chain basis $B_d$, diagonal
     scale $\Delta_p$ and Q-group product $M_d$, the coefficient/
-    standard Q output has two components, depth $d+1$ and actual scale
+    standard Q output has two components, basis $B_{d-1}$ and actual scale
     $\Delta_{out}=\Delta_{in}\Delta_p/M_d$. Input batch axes and ring extent
     are preserved. Accumulation mutates only invocation-owned products.
 
@@ -187,7 +187,7 @@ class BsgsPlan:
     giant_step_reduction: Literal["aggregate", "independent"] = "aggregate"
     basis_conversion: Literal["exact", "crt", "normalized_crt"] | None = None
 
-    def required_depths(self, transform: Any) -> int:
+    def consumed_levels(self, transform: Any) -> int:
         """Return the single rescale consumed by one BSGS stage."""
         del transform
         return 1
@@ -356,7 +356,7 @@ class BsgsPlan:
         Giant groups finish in increasing offset order using the selected
         shared or independent quotient schedule. Composed rotation inventories
         retain prefix key switches; the aggregate schedule combines their final
-        switches. The shared quotient divides by the complete Q depth group.
+        switches. The shared quotient divides by the complete dropped Q group.
         Diagonal material preparation and retention remain caller-owned.
         """
         engine = arithmetic.engine
@@ -399,7 +399,7 @@ class BsgsPlan:
             )
         result: Ciphertext | None = None
         for giant, inner in products:
-            inner = engine.rescale_to_next_depth(
+            inner = engine.rescale(
                 engine.ntt_domain_to_coefficient_domain(inner)
             )
             if giant:
@@ -461,10 +461,16 @@ class BsgsPlan:
                 transform=transform,
                 offset=offset,
                 giant=giant,
-                depth=ciphertext.depth,
+                basis=ciphertext.prime_ids,
                 diagonal=diagonal,
             )
             # Native grouped products require one plaintext axis per batch axis.
+            if ciphertext.is_batched and not isinstance(
+                plaintext, (Plaintext, CompressedPlaintext)
+            ):
+                for _ in ciphertext.batch_shape:
+                    plaintext = type(plaintext).stack_batch([plaintext])
+                return plaintext
             if ciphertext.is_batched:
                 assert plaintext.data is not None
                 batch_axes = (1,) * len(ciphertext.batch_shape)
@@ -513,16 +519,51 @@ class BsgsPlan:
                     }
                     if len(entries) < len(block_babies) and zero is None:
                         prototype = next(iter(entries.values()))
-                        assert prototype.data is not None
-                        fields = {"data": torch.zeros_like(prototype.data)}
-                        if (
-                            isinstance(prototype, CompressedPlaintext)
-                            and prototype.implicit_data is not None
+                        if isinstance(
+                            prototype, (Plaintext, CompressedPlaintext)
                         ):
-                            fields["implicit_data"] = torch.zeros_like(
-                                prototype.implicit_data
-                            )
-                        zero = replace(prototype, **fields)
+                            assert prototype.data is not None
+                            fields = {"data": torch.zeros_like(prototype.data)}
+                            if (
+                                isinstance(prototype, CompressedPlaintext)
+                                and prototype.implicit_data is not None
+                            ):
+                                fields["implicit_data"] = torch.zeros_like(
+                                    prototype.implicit_data
+                                )
+                            zero = replace(prototype, **fields)
+                        else:
+                            # Encode a zero with the same public extent as the
+                            # row. This works for captured plaintext values too.
+                            if (
+                                getattr(prototype, "compression_layout", None)
+                                is not None
+                            ):
+                                zero = engine.prepare_compressed_plaintext(
+                                    torch.zeros(
+                                        getattr(prototype, "unique_count") // 2,
+                                        dtype=torch.complex128,
+                                        device=prototype.device,
+                                    ),
+                                    basis=prototype,
+                                    scale=prototype.scale,
+                                    device=prototype.device,
+                                )
+                            else:
+                                zero = (
+                                    engine.prepare_plaintext_for_multiplication(
+                                        engine.encode(
+                                            torch.zeros(
+                                                engine.num_slots,
+                                                dtype=torch.complex128,
+                                                device=prototype.device,
+                                            ),
+                                            basis=prototype,
+                                            scale=prototype.scale,
+                                            device=prototype.device,
+                                        )
+                                    )
+                                )
                     row: list[Plaintext | CompressedPlaintext] = []
                     for baby in block_babies:
                         entry = entries.get(baby, zero)

@@ -1,4 +1,4 @@
-<p align="center"><img src="https://fhelium.550w.host/brand/fhelium-readme-banner.svg" alt="FHElium: tensor-native CKKS for inspectable encrypted execution" width="100%"></p>
+<p align="center"><img src="https://fhelium.550w.host/brand/fhelium-readme-banner.svg" alt="FHElium: tensor-native FHE execution across the stack" width="100%"></p>
 
 > Pronounced **“philium”** /ˈfɪliəm/ or **“F-helium”** /ˌɛf ˈhiːliəm/.
 
@@ -6,7 +6,7 @@
 
 **Documentation:** [fhelium.550w.host](https://fhelium.550w.host)
 
-FHElium runs Python code under CKKS homomorphic encryption on CPUs and GPUs. You write the computation with Tensor operators on ciphertexts, and FHElium JIT-compiles it to run at the speed of compiled programs.
+FHElium provides tensor-native FHE execution across the stack. You write the computation with Tensor operators on ciphertexts, and one compiler carries it from Python down to CPU and GPU kernels. FHElium implements the CKKS scheme.
 
 - **Cross-layer orchestration:** one compiler controls decisions that are usually fixed in separate layers, from relinearization and rescale placement, key switching, and rotation hoisting to kernel fusion, memory, and multi-GPU communication. Every stage can be inspected or replaced.
 - **Programming models:** prototype with plain Python and Tensor operators and check the result against the same function on Tensors; write CKKS programs step by step with Engine methods when relinearization, rescaling, and key switching should be placed by hand; or work at the level of RNS/NTT operations, compiler passes, and C++ for systems research. Operator and Engine code run eagerly or compiled.
@@ -31,7 +31,7 @@ import fhelium as fh
 from fhelium import compile as fc
 from fhelium.eager import Engine
 
-engine = Engine(fh.Preset.slots8192_scale40_depth7)
+engine = Engine(fh.Preset.slots8192_scale40_levels7)
 device = "cuda:0" if torch.cuda.is_available() else "cpu"
 x = torch.linspace(-0.5, 0.5, engine.num_slots, dtype=torch.float64, device=device)
 y = torch.linspace(0.3, -0.3, engine.num_slots, dtype=torch.float64, device=device)
@@ -52,7 +52,7 @@ expected = model.reference(x, y)  # the same function on Tensors
 
 for result in (compiled, eager):
     error = engine.decrypt_message(result, is_real=True) - expected
-    print(result.depth, error.abs().max().item())
+    print(len(result.prime_ids), error.abs().max().item())
 ```
 
 `model` is ordinary Python. Called with encrypted inputs, FHElium turns it into an optimized encrypted program, handling keys, relinearization, and rescaling, and the decrypted result matches the same function on plaintext Tensors. [`examples/01_eager_basics.py`](./examples/01_eager_basics.py) also shows how to write each CKKS step by hand.
@@ -105,7 +105,7 @@ If you use FHElium in research or software, cite the project as:
   author  = {Zhaoting Gong and Jiaming Liang and Ran Ran and Wujie Wen},
   title   = {FHElium: A Cross-Stack CKKS Research Framework},
   year    = {2026},
-  version = {0.60.1},
+  version = {0.70.0},
   url     = {https://github.com/VisualDust/fhelium}
 }
 ```

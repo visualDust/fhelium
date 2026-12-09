@@ -24,7 +24,8 @@ from fhelium.benchmarks.model import (
     BenchmarkResult,
     BenchmarkTimedBoundary,
 )
-from fhelium.runtime import CudaGraphProgram, CudaTopology, MemorySnapshot
+from fhelium.runtime import CudaGraphProgram, MemorySnapshot
+from fhelium.native.runtime import query_machine
 
 COLLECTIVES_WORKLOAD_ID = "spmd-collectives"
 ROTATION_MATVEC_WORKLOAD_ID = "spmd-ckks-rotation-workload"
@@ -217,9 +218,9 @@ def _collective_benchmark(
                     f"{size_mib} MiB on {invalid_ranks} rank(s)"
                 )
 
-    cuda_topology = CudaTopology.probe()
+    machine = query_machine()
     names = [
-        cuda_topology.devices[index].name
+        machine["devices"][index]["name"]
         for index in range(dist.get_world_size())
     ]
     effective_parameters = dict(parameters)
@@ -302,14 +303,17 @@ def _allocate_rotation_key_buffer(
 ) -> fh.RotationKey:
     """Preallocate a reusable receiver so timing excludes setup transfer."""
 
-    prime_ids = engine.depth0_qp_prime_ids
+    prime_ids = (
+        *engine.parameters.chain[-1],
+        *engine.parameters.spare_prime_ids,
+    )
     return fh.RotationKey(
         data=torch.empty(
             (
                 engine.key_digit_count,
                 2,
                 len(prime_ids),
-                engine.config.N,
+                engine.parameters.ring.N,
             ),
             device=dist.local_device(),
             dtype=engine.dtype,
@@ -319,7 +323,7 @@ def _allocate_rotation_key_buffer(
             spec.prime_ids
             for spec in engine.rns_context(
                 dist.local_device()
-            ).rns_layout.digit_specs(0)
+            ).rns_layout.digit_specs(engine.parameters.chain[-1])
         ),
         rotation_step=1,
     )
@@ -356,7 +360,7 @@ def _evaluate_rotation_matvec(
     accumulator = None
     remaining_steps = local_rotation_steps
     if remaining_steps and remaining_steps[0] == 0:
-        accumulator = engine.rescale_to_next_depth(
+        accumulator = engine.rescale(
             engine.ntt_domain_to_coefficient_domain(
                 engine.multiply_plaintext(
                     engine.coefficient_domain_to_ntt_domain(source),
@@ -384,7 +388,7 @@ def _evaluate_rotation_matvec(
                     engine.coefficient_domain_to_ntt_domain(rotated_batch),
                     local_diagonal_batches[term_steps],
                 )
-                term = engine.rescale_to_next_depth(
+                term = engine.rescale(
                     engine.ntt_domain_to_coefficient_domain(
                         engine.sum_ciphertext_batch(product_batch)
                     )
@@ -395,7 +399,7 @@ def _evaluate_rotation_matvec(
                     engine.add_(accumulator, term)
             continue
         for rotation_step, rotated in zip(chunk, rotated_values, strict=True):
-            term = engine.rescale_to_next_depth(
+            term = engine.rescale(
                 engine.ntt_domain_to_coefficient_domain(
                     engine.multiply_plaintext(
                         engine.coefficient_domain_to_ntt_domain(rotated),
@@ -510,7 +514,7 @@ def _ckks_rotation_matvec_benchmark(
         key_broadcast_samples.append(_timed_key_broadcast(selected_key))
         selected_key.rotation_step = fh.RotationKey.normalize_step(
             rotation_step,
-            ring_dimension=engine.config.N,
+            ring_dimension=engine.parameters.ring.N,
         )
         owner = rotation_step % world_size
         if dist.get_rank() == owner:
@@ -525,7 +529,7 @@ def _ckks_rotation_matvec_benchmark(
         rotation_step: engine.prepare_plaintext_for_multiplication(
             engine.encode(
                 _cyclic_diagonal_slots(matrix, rotation_step, engine.num_slots),
-                depth=source.depth,
+                basis=source.prime_ids,
                 device=source.device,
             )
         )
@@ -665,8 +669,8 @@ def _ckks_rotation_matvec_benchmark(
         process_group_init_ms,
         dist.local_device(),
     )
-    cuda_topology = CudaTopology.probe()
-    devices = [cuda_topology.devices[index].name for index in range(world_size)]
+    machine = query_machine()
+    devices = [machine["devices"][index]["name"] for index in range(world_size)]
     local_diagonal_counts = [
         len(range(rank, matrix_size, world_size)) for rank in range(world_size)
     ]

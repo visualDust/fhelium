@@ -4,14 +4,14 @@
 
 ## Why it is needed
 
-Logical operations state slot arithmetic on ciphertexts, public Tensors and scalars without encodings, domains, residue representations or keys. Backend lowering and linking operate on `fhelium_ckks` operations, whose operands carry those facts. The lowering also introduces the key materials for rotations and the encodings of public operands at the depth and scale that placement fixed. Without it, logical operations would reach `fhelium-lower-ckks-to-rns`, which has no lowering for them.
+Logical operations state slot arithmetic on ciphertexts, public Tensors and scalars without encodings, domains, residue representations or keys. Backend lowering and linking operate on `fhelium_ckks` operations, whose operands carry those facts. The lowering also introduces the key materials for rotations and the encodings of public operands on the basis and at the scale that placement fixed. Without it, logical operations would reach `fhelium-lower-ckks-to-rns`, which has no lowering for them.
 
 ## Transformation rules
 
 | Logical operation | CKKS operations |
 | --- | --- |
 | `add`/`subtract` of two ciphertexts | `add`/`subtract` |
-| `add` of a ciphertext and a Tensor $t$ | `encode` at the ciphertext's depth and actual scale, `to_rns`, `to_montgomery`, `add_plaintext` |
+| `add` of a ciphertext and a Tensor $t$ | `encode` on the ciphertext's basis at its actual scale, `to_rns`, `to_montgomery`, `add_plaintext` |
 | `subtract` $x - t$ / $t - x$ | $-(-x + t)$ / $-x + t$ with `negate` and `add_plaintext` |
 | `multiply` of two ciphertexts | `to_ntt` of each operand (one for $x \cdot x$), `multiply` |
 | `multiply` of a ciphertext and a Tensor | `encode` at the default scale $\Delta_d$, `to_rns`, `to_montgomery`, `to_ntt`; `to_ntt` of the ciphertext; `multiply_plaintext`; `from_ntt` |
@@ -49,8 +49,8 @@ flowchart LR
     before ~~~ after
 ```
 
-The plaintext is encoded at the default scale of the ciphertext's depth, the product stays in the NTT domain only for the multiplication, and the rotation reads the key material of its normalized step.
+The plaintext is encoded at the default scale of the ciphertext's basis, the product stays in the NTT domain only for the multiplication, and the rotation reads the key material of its normalized step.
 
 ## Options, numerics, and ordering
 
-The pass has no options. It reproduces the operations that Eager operators execute for the same placed state and is listed as residue-preserving. It must follow [`fhelium-place-ckks-management`](place-ckks-management.md), and it precedes [`fhelium-sink-mod-switch`](sink-mod-switch.md), `canonicalize` and `cse`, which clean up the lowered operations, for example by merging the `to_ntt` operations of one value.
+The pass has no options. It reproduces the operations that Eager operators execute for the same placed state and is listed as residue-preserving. It must follow [`fhelium-place-ckks-management`](place-ckks-management.md), and it precedes [`fhelium-sink-mod-switch`](sink-mod-switch.md), `canonicalize` and `fhelium-cse`, which clean up the lowered operations, for example by merging the `to_ntt` operations of one value.

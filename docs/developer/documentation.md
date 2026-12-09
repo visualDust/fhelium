@@ -89,7 +89,7 @@ Use the symbols, value-state coordinates, tensor-axis names, and term distinctio
 An arithmetic-operation docstring states:
 
 - the mathematical operation and input preconditions;
-- the output depth, actual scale, component count, polynomial domain, modulus basis, residue representation, and `prime_ids` effect;
+- the output level, actual scale, component count, polynomial domain, modulus basis, residue representation, and `prime_ids` effect;
 - functional or mutating behavior and storage aliasing; and
 - caller-visible approximation, rounding, range, or no-wrap requirements.
 

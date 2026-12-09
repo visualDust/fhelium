@@ -6,6 +6,8 @@ import copy
 from dataclasses import dataclass, field
 from typing import Any
 
+from ._ir import value_state
+
 
 ENGINE_METHODS = {
     "to_montgomery": "standard_residues_to_montgomery_residues",
@@ -147,7 +149,7 @@ def eager_call(op) -> EagerCall:
         )
     if name in ("encode", "prepare_compressed"):
         kwargs = {
-            "depth": attrs["depth"],
+            "basis": attrs["prime_ids"],
             "scale": attrs["scale"],
             "device": Operand(0, "device"),
         }
@@ -177,11 +179,13 @@ def eager_call(op) -> EagerCall:
         )
     if name == "rescale":
         return EagerCall(
-            "rescale_to_next_depth", operands, options(("rounding",))
+            "rescale",
+            (*operands, value_state(op.results[0].type).prime_ids),
+            options(("rounding",)),
         )
     if name == "mod_switch":
         return EagerCall(
-            "mod_switch_to_depth", (*operands, attrs["target_depth"])
+            "mod_switch", (*operands, value_state(op.results[0].type).prime_ids)
         )
     if name == "multiply_integer_scalar":
         return EagerCall(name, (*operands, attrs["scalar"]))

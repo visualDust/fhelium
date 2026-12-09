@@ -14,18 +14,18 @@ class Centered:
 
     For a source ciphertext $(c_0,c_1)$ modulo $q_b$ with $|c_i|\le q_b/2$, the
     raised ciphertext decrypts to $m+q_bI$ with $I=\lfloor (c_0+c_1s)/q_b\rceil$,
-    so $|I|\le(\lVert s\rVert_1+1)/2$. Depth changes from the source depth to
-    the target depth; the actual scale is unchanged.
+    so $|I|\le(\lVert s\rVert_1+1)/2$. The Q basis changes from the source
+    basis to the target basis; the actual scale is unchanged.
     """
 
     def _select_keys(self, engine, plan, keys, device):
         return None
 
     def _raise(
-        self, engine, value: Ciphertext, *, plan, target_depth: int, keys
+        self, engine, value: Ciphertext, *, plan, basis: tuple[int, ...], keys
     ):
         del plan, keys
-        return engine.modulus_raise(value, target_depth)
+        return engine.modulus_raise(value, basis)
 
 
 @dataclass(frozen=True)
@@ -61,12 +61,12 @@ class Encapsulated:
         return _select_keys(engine, plan, keys, device)
 
     def _raise(
-        self, engine, value: Ciphertext, *, plan, target_depth: int, keys
+        self, engine, value: Ciphertext, *, plan, basis: tuple[int, ...], keys
     ):
         from fhelium.bootstrap._encapsulation import _encapsulated_raise
 
         return _encapsulated_raise(
-            engine, self, value, plan=plan, target_depth=target_depth, keys=keys
+            engine, self, value, plan=plan, basis=basis, keys=keys
         )
 
 

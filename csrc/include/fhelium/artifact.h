@@ -9,7 +9,7 @@
 //   identity   fhelium_version, native_schema_hash, torch_abi, cuda_runtime
 //              of the producing library (see `io::native_identity`), and the
 //              producing Triton version.
-//   config     the CKKS configuration text; signatures: the exported call
+//   ckks_parameters  the CKKS parameter text; signatures: the exported call
 //              signatures and the entry each one runs.
 //   devices    {execution, other}: the device the entries' Ciphertext
 //              payloads lay on when they were written ("cpu" or "cuda:<k>")
@@ -43,7 +43,13 @@
 //   kernels    [{name, num_warps, warp_size, num_ctas, shared,
 //              parameter_types, scratch: [global size, global alignment,
 //              profile size, profile alignment], triton_version, images:
-//              {<arch>: tensor, ptx: tensor}}], with images as uint8 tensors.
+//              {<arch>: tensor, ptx: tensor}}], with embedded images as uint8
+//              tensors. Each distinct compiled record appears once; launch
+//              instructions refer to its index. Cache images instead hold
+//              {sha256: digest}, naming <digest>.bin in kernel_library.
+//   kernel_library  optional directory relative to the artifact file, holding
+//              the cache's content-addressed device binaries. Cache records
+//              contain only their current-device binary, without PTX.
 //   constants  [{tensor, sizes, strides, offset, device}]: link-time constant
 //              Tensors, each a strided view of one stored tensor, on their
 //              placed `device` ("cpu" or "cuda:<k>").
@@ -130,6 +136,7 @@ class FHELIUM_TORCH_API Artifact : public torch::CustomClassHolder {
   Artifact(const std::string& path, const DeviceMap& devices);
   ~Artifact() override;
 
+  // The manifest JSON text as stored.
   std::string manifest() const;
   // Each device the artifact uses with the device it is placed on, the
   // execution device first.

@@ -3,8 +3,8 @@ export type KernelRow = [family: number, startUs: number, durationUs: number]
 
 export interface KernelTimelineRow {
   label: string
+  /** Median call time. */
   medianMs: number
-  busyMs: number
   windowMs: number
   kernels: KernelRow[]
 }
@@ -12,6 +12,8 @@ export interface KernelTimelineRow {
 export interface KernelTimelineChart {
   ariaLabel: string
   context: string
+  /** Start of the displayed window; earlier kernels are not drawn. */
+  startMs?: number
   families: { label: string, light: string, dark: string }[]
   rows: KernelTimelineRow[]
 }

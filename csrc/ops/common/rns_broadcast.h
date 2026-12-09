@@ -5,6 +5,8 @@
 
 #include <cstdint>
 #include <limits>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -126,11 +128,21 @@ struct RnsBatchOffsets {
   }
 };
 
+// Collapsed batches with no periodic repetition have one affine offset.
+template <typename index_t>
+struct RnsAffineBatchOffsets {
+  index_t stride = 0;
+
+  FHELIUM_RNS_HOST_DEVICE index_t operator()(index_t batch) const {
+    return batch * stride;
+  }
+};
+
 // Device view of RnsRows with 32-bit indices: `rows[batch][limb][index]`.
-template <typename scalar_t>
+template <typename scalar_t, typename offsets_t = RnsBatchOffsets<int32_t>>
 struct RnsRowsAccessor32 {
   scalar_t* data;
-  RnsBatchOffsets<int32_t> offsets;
+  offsets_t offsets;
   int32_t sizes[3];
   int32_t strides[2];
 
@@ -163,22 +175,32 @@ struct RnsRows {
     return tensor.data_ptr<scalar_t>();
   }
 
-  template <typename scalar_t>
-  RnsRowsAccessor32<scalar_t> accessor32() const {
+  bool has_affine_batch() const {
+    return offsets.rank == 0 || (offsets.rank == 1 && offsets.inner[0] == 1 &&
+                                 !offsets.outer_repeats);
+  }
+
+  template <typename scalar_t, typename offsets_t = RnsBatchOffsets<int32_t>>
+  RnsRowsAccessor32<scalar_t, offsets_t> accessor32() const {
     constexpr int64_t limit = std::numeric_limits<int32_t>::max();
     int64_t extent = 0;
     for (int64_t axis = 0; axis < tensor.dim(); ++axis)
       extent += (tensor.size(axis) - 1) * tensor.stride(axis);
     TORCH_CHECK(batch_count * size(1) * size(2) <= limit && extent <= limit,
                 "RNS operand exceeds 32-bit indexing");
-    RnsRowsAccessor32<scalar_t> view{};
+    RnsRowsAccessor32<scalar_t, offsets_t> view{};
     view.data = tensor.data_ptr<scalar_t>();
-    view.offsets.rank = offsets.rank;
-    view.offsets.outer_repeats = offsets.outer_repeats;
-    for (int axis = 0; axis < offsets.rank; ++axis) {
-      view.offsets.inner[axis] = static_cast<int32_t>(offsets.inner[axis]);
-      view.offsets.size[axis] = static_cast<int32_t>(offsets.size[axis]);
-      view.offsets.stride[axis] = static_cast<int32_t>(offsets.stride[axis]);
+    if constexpr (std::is_same_v<offsets_t, RnsAffineBatchOffsets<int32_t>>) {
+      view.offsets.stride =
+          offsets.rank == 0 ? 0 : static_cast<int32_t>(offsets.stride[0]);
+    } else {
+      view.offsets.rank = offsets.rank;
+      view.offsets.outer_repeats = offsets.outer_repeats;
+      for (int axis = 0; axis < offsets.rank; ++axis) {
+        view.offsets.inner[axis] = static_cast<int32_t>(offsets.inner[axis]);
+        view.offsets.size[axis] = static_cast<int32_t>(offsets.size[axis]);
+        view.offsets.stride[axis] = static_cast<int32_t>(offsets.stride[axis]);
+      }
     }
     for (int axis = 0; axis < 3; ++axis)
       view.sizes[axis] = static_cast<int32_t>(size(axis));
@@ -187,6 +209,19 @@ struct RnsRows {
     return view;
   }
 };
+
+// Keep one arithmetic kernel with two addressing specializations. Mixed or
+// periodic layouts retain the general mapping for every operand of the launch.
+template <typename scalar_t, typename Launch, typename... Rows>
+void dispatch_rns_rows32(Launch&& launch, const Rows&... rows) {
+  if ((rows.has_affine_batch() && ...)) {
+    std::forward<Launch>(launch)(
+        rows.template accessor32<scalar_t,
+                                 RnsAffineBatchOffsets<int32_t>>()...);
+  } else {
+    std::forward<Launch>(launch)(rows.template accessor32<scalar_t>()...);
+  }
+}
 
 inline RnsRows view_rns_rows(const at::Tensor& tensor, const char* name) {
   TORCH_CHECK(tensor.dim() >= 2,
@@ -296,10 +331,9 @@ inline void check_rns_rows_parameters(const RnsRows& operand,
 
 using fhelium::detail::check_rns_rows_binary;
 using fhelium::detail::check_rns_rows_parameters;
+using fhelium::detail::dispatch_rns_rows32;
 using fhelium::detail::RnsRows;
 using fhelium::detail::RnsRowsAccessor32;
 using fhelium::detail::view_rns_rows;
-
-#define FHELIUM_RNS_ROWS32(rows, scalar_t) (rows).accessor32<scalar_t>()
 
 #undef FHELIUM_RNS_HOST_DEVICE

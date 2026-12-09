@@ -9,7 +9,7 @@ namespace detail_gpu {
 using ::fhelium::random::detail::kBlockWords;
 using ::fhelium::random::detail::StreamKey;
 
-constexpr int kThreads = 128;
+constexpr int kThreads = ::fhelium::work::kRandomThreads;
 
 // Each thread evaluates one stream block and stages its samples in shared
 // memory; the block then stores the tile for the limbs selected by
@@ -102,10 +102,6 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
-inline unsigned grid_for(int64_t blocks) {
-  return static_cast<unsigned>((blocks + kThreads - 1) / kThreads);
-}
-
 }  // namespace detail_gpu
 
 template <typename Sampler, typename Output>
@@ -113,30 +109,32 @@ void run(const at::Tensor& seed,
          const Sampler& sampler,
          const Output& output,
          int64_t count) {
-  TORCH_CHECK(seed.is_cuda(), "GPU sampling requires a GPU seed");
+  TORCH_CHECK(fhelium::detail::on_gpu(seed),
+              "GPU sampling requires a GPU seed");
   if (count == 0) {
     return;
   }
-  constexpr int64_t tile =
-      detail_gpu::kThreads * (detail_gpu::kBlockWords / Sampler::kWords);
-  const int64_t tiles = (count + tile - 1) / tile;
-  // Split limbs across blockIdx.y until the grid has about four blocks per
-  // multiprocessor; each split recomputes the tile's stream blocks.
   const int device = seed.device().index();
-  const int64_t target = 4 * FHELIUM_RANDOM_GPU_SM_COUNT(device);
   const int64_t limbs = output.limbs();
-  const int64_t groups = std::min<int64_t>(
-      limbs, std::max<int64_t>(1, (target + tiles - 1) / tiles));
-  const int64_t limbs_per_group = (limbs + groups - 1) / groups;
-  const dim3 grid(
-      static_cast<unsigned>(tiles),
-      static_cast<unsigned>((limbs + limbs_per_group - 1) / limbs_per_group));
+  const auto sampling =
+      ::fhelium::work::sampling(count,
+                                limbs,
+                                detail_gpu::kBlockWords / Sampler::kWords,
+                                FHELIUM_RANDOM_GPU_SM_COUNT(device));
+  const int64_t limbs_per_group = sampling.limbs_per_group;
   const c10::DeviceGuard guard(seed.device());
-  detail_gpu::sample_kernel<<<grid,
-                              detail_gpu::kThreads,
-                              0,
-                              FHELIUM_RANDOM_GPU_STREAM(device)>>>(
-      seed.const_data_ptr<int64_t>(), sampler, output, count, limbs_per_group);
+  fhelium_launch(
+      detail_gpu::sample_kernel<Sampler, Output>,
+      sampling.config,
+      FHELIUM_RANDOM_GPU_STREAM(device),
+      [&](fhelium::describe::Work& work) {
+        work.add(::fhelium::work::random_sample(sampling, count, limbs), {});
+      },
+      seed.const_data_ptr<int64_t>(),
+      sampler,
+      output,
+      count,
+      limbs_per_group);
   FHELIUM_RANDOM_GPU_CHECK_LAUNCH();
 }
 
@@ -144,17 +142,24 @@ void keystream_into(const at::Tensor& seed,
                     uint64_t first_block,
                     int64_t block_count,
                     uint32_t* out) {
-  TORCH_CHECK(seed.is_cuda(), "GPU sampling requires a GPU seed");
+  TORCH_CHECK(fhelium::detail::on_gpu(seed),
+              "GPU sampling requires a GPU seed");
   if (block_count == 0) {
     return;
   }
   const c10::DeviceGuard guard(seed.device());
-  detail_gpu::
-      keystream_kernel<<<detail_gpu::grid_for(block_count),
-                         detail_gpu::kThreads,
-                         0,
-                         FHELIUM_RANDOM_GPU_STREAM(seed.device().index())>>>(
-          seed.const_data_ptr<int64_t>(), first_block, block_count, out);
+  fhelium_launch(
+      detail_gpu::keystream_kernel,
+      ::fhelium::work::random_keystream_config(block_count),
+      FHELIUM_RANDOM_GPU_STREAM(seed.device().index()),
+      [&](fhelium::describe::Work& work) {
+        work.add(::fhelium::work::random_keystream(block_count),
+                 {::fhelium::describe::Operand(out)});
+      },
+      seed.const_data_ptr<int64_t>(),
+      first_block,
+      block_count,
+      out);
   FHELIUM_RANDOM_GPU_CHECK_LAUNCH();
 }
 
@@ -167,7 +172,7 @@ void seeded_key_into(const int64_t* seed_rows,
                      int64_t ring_dimension,
                      scalar_t* out,
                      const at::Tensor& like) {
-  TORCH_CHECK(like.is_cuda(),
+  TORCH_CHECK(fhelium::detail::on_gpu(like),
               "GPU seeded-key expansion requires GPU seed rows");
   if (digits == 0 || rows == 0) {
     return;
@@ -175,15 +180,22 @@ void seeded_key_into(const int64_t* seed_rows,
   const int64_t calls =
       ring_dimension / ::fhelium::random::detail::kSeededKeyCoefficientsPerCall;
   const c10::DeviceGuard guard(like.device());
-  const dim3 grid(detail_gpu::grid_for(calls),
-                  static_cast<unsigned>(rows),
-                  static_cast<unsigned>(digits));
-  detail_gpu::seeded_key_kernel<Rounds, scalar_t>
-      <<<grid,
-         detail_gpu::kThreads,
-         0,
-         FHELIUM_RANDOM_GPU_STREAM(like.device().index())>>>(
-          seed_rows, moduli, stride, rows, calls, out);
+  const ::fhelium::work::Planes planes{1, rows, ring_dimension};
+  fhelium_launch(
+      detail_gpu::seeded_key_kernel<Rounds, scalar_t>,
+      ::fhelium::work::seeded_key_config(digits, planes),
+      FHELIUM_RANDOM_GPU_STREAM(like.device().index()),
+      [&](fhelium::describe::Work& work) {
+        work.add(::fhelium::work::seeded_key(
+                     Rounds, digits, planes, sizeof(scalar_t)),
+                 {::fhelium::describe::Operand(out)});
+      },
+      seed_rows,
+      moduli,
+      stride,
+      rows,
+      calls,
+      out);
   FHELIUM_RANDOM_GPU_CHECK_LAUNCH();
 }
 

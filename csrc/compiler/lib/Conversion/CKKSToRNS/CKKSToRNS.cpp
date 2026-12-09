@@ -1,5 +1,5 @@
 // Lower CKKS arithmetic and representation transitions to RNS and NTT
-// operations whose tables are described by the modulus chain.
+// operations whose tables are described by prime ids of the module's pool.
 
 #include "fhelium-compiler/Conversion/CKKSToRNS/CKKSToRNS.h"
 
@@ -29,8 +29,7 @@ using namespace fhelium::ckks;
 namespace {
 
 struct ValueFacts {
-  ChainAttr chain;
-  int64_t depth;
+  ArrayRef<int64_t> ids;
   ModulusBasis basis;
   Domain domain;
   Residues residues;
@@ -39,37 +38,20 @@ struct ValueFacts {
 
 ValueFacts facts(Type type) {
   if (auto c = dyn_cast<CiphertextType>(type))
-    return {c.getChain(),
-            c.getDepth(),
+    return {c.getPrimeIds(),
             c.getModulusBasis(),
             c.getDomain(),
             c.getResidues(),
             c.getComponents()};
   if (auto p = dyn_cast<PlaintextType>(type))
-    return {p.getChain(),
-            p.getDepth(),
+    return {p.getPrimeIds(),
             p.getModulusBasis(),
             p.getDomain(),
             p.getResidues(),
             1};
   auto p = cast<CompressedPlaintextType>(type);
-  return {p.getChain(),
-          p.getDepth(),
-          p.getModulusBasis(),
-          p.getDomain(),
-          p.getResidues(),
-          1};
-}
-
-SmallVector<int64_t> primeIds(ChainAttr chain,
-                              int64_t depth,
-                              ModulusBasis basis) {
-  SmallVector<int64_t> ids(chain.primeIds(depth));
-  if (basis == ModulusBasis::QP) {
-    int64_t q = chain.getQModuli().size();
-    for (int64_t i = 0; i < chain.getPCount(); ++i) ids.push_back(q + i);
-  }
-  return ids;
+  return {
+      p.getPrimeIds(), p.getModulusBasis(), p.getDomain(), p.getResidues(), 1};
 }
 
 class Lowering {
@@ -78,13 +60,13 @@ class Lowering {
       : keySwitches(keySwitches),
         function(function),
         context(function.getContext()),
-        builder(function.getContext()) {}
+        builder(function.getContext()),
+        pool(ckks::parametersOf(function.getOperation())) {}
 
   int64_t tableCount() const { return tables.size(); }
 
   // One table value per description at the function entry.
-  Value table(ChainAttr chain, NamedAttrList fields) {
-    fields.set("chain", chain);
+  Value table(NamedAttrList fields) {
     DictionaryAttr description = fields.getDictionary(context);
     Value& found = tables[description];
     if (!found) {
@@ -96,16 +78,16 @@ class Lowering {
     return found;
   }
 
-  Value parameters(ChainAttr chain, ArrayRef<int64_t> ids) {
-    NamedAttrList fields;
-    fields.set("kind", builder.getStringAttr("rns_parameters"));
-    fields.set("prime_ids", builder.getDenseI64ArrayAttr(ids));
-    return table(chain, fields);
+  // Row ids of a value: its Q basis, then the auxiliary rows of QP.
+  SmallVector<int64_t> rowIds(const ValueFacts& f) const {
+    return pool.rowIds(f.ids, f.basis);
   }
 
   Value parametersOf(Type type) {
-    ValueFacts f = facts(type);
-    return parameters(f.chain, primeIds(f.chain, f.depth, f.basis));
+    NamedAttrList fields;
+    fields.set("kind", builder.getStringAttr("rns_parameters"));
+    fields.set("prime_ids", builder.getDenseI64ArrayAttr(rowIds(facts(type))));
+    return table(fields);
   }
 
   template <typename OpT>
@@ -162,12 +144,10 @@ class Lowering {
     ValueFacts out = facts(result);
     NamedAttrList fields;
     fields.set("kind", builder.getStringAttr("ntt_operands"));
-    fields.set(
-        "prime_ids",
-        builder.getDenseI64ArrayAttr(primeIds(in.chain, in.depth, in.basis)));
+    fields.set("prime_ids", builder.getDenseI64ArrayAttr(rowIds(in)));
     fields.set("direction",
                builder.getStringAttr(forward ? "forward" : "inverse"));
-    SmallVector<Value> inputs{source, table(in.chain, fields)};
+    SmallVector<Value> inputs{source, table(fields)};
     if (forward)
       return in.residues == Residues::standard
                  ? create<ntt::CoefficientStandardToNttMontgomeryOp>(
@@ -181,24 +161,15 @@ class Lowering {
                      op, result, inputs);
   }
 
-  // Rescale from the basis at depth d to the basis at d + 1 reads the
-  // rational rescale tables of the two bases.
+  // Rescale from the source basis to the basis of the operation's result
+  // reads the rational rescale tables of the two bases.
   Value rescale(Operation* op, Value source, StringRef rounding) {
-    return rescale(op, source, rounding, facts(source.getType()).depth + 1);
-  }
-
-  // Rescale from the source basis to the basis of `target`.
-  Value rescale(Operation* op,
-                Value source,
-                StringRef rounding,
-                int64_t target) {
     Type result = op->getResult(0).getType();
     ValueFacts in = facts(source.getType());
     StringRef domain = in.domain == Domain::ntt ? "ntt" : "coefficient";
-    auto source_ids =
-        builder.getDenseI64ArrayAttr(primeIds(in.chain, in.depth, in.basis));
+    auto source_ids = builder.getDenseI64ArrayAttr(rowIds(in));
     auto target_ids =
-        builder.getDenseI64ArrayAttr(primeIds(in.chain, target, in.basis));
+        builder.getDenseI64ArrayAttr(pool.rowIds(facts(result).ids, in.basis));
     NamedAttrList fields;
     fields.set("kind", builder.getStringAttr("rescale_operands"));
     fields.set("source_prime_ids", source_ids);
@@ -208,7 +179,7 @@ class Lowering {
     return create<rns::RescaleOp>(
         op,
         result,
-        {source, table(in.chain, fields)},
+        {source, table(fields)},
         {builder.getNamedAttr("source_prime_ids", source_ids),
          builder.getNamedAttr("target_prime_ids", target_ids),
          builder.getNamedAttr("rounding", builder.getStringAttr(rounding)),
@@ -279,10 +250,9 @@ class Lowering {
     return create<rns::MontgomeryWeightedSumOp>(op, result, inputs, attributes);
   }
 
-  // Key-switch tables of one key layout at one depth: `part` selects the
-  // table group (digit lifts, transforms, quotient tables).
-  Value keySwitchTable(ChainAttr chain,
-                       int64_t depth,
+  // Key-switch tables of one key layout on the source basis `source`: `part`
+  // selects the table group (digit lifts, transforms, quotient tables).
+  Value keySwitchTable(ArrayRef<int64_t> source,
                        KeyType key,
                        StringRef part,
                        Operation* op,
@@ -290,7 +260,7 @@ class Lowering {
     NamedAttrList fields;
     fields.set("kind", builder.getStringAttr("key_switch"));
     fields.set("part", builder.getStringAttr(part));
-    fields.set("depth", builder.getI64IntegerAttr(depth));
+    fields.set("source_ids", builder.getDenseI64ArrayAttr(source));
     fields.set("key_prime_ids",
                builder.getDenseI64ArrayAttr(key.getPrimeIds()));
     fields.set("digit_offsets",
@@ -309,7 +279,7 @@ class Lowering {
       fields.set("rescale_rounding", sum.getModdownRoundingAttr());
     }
     if (digit >= 0) fields.set("digit", builder.getI64IntegerAttr(digit));
-    return table(chain, fields);
+    return table(fields);
   }
 
   CiphertextType polynomial(CiphertextType like,
@@ -317,9 +287,7 @@ class Lowering {
                             Domain domain,
                             Residues residues,
                             int64_t components) {
-    return CiphertextType::get(context,
-                               like.getChain(),
-                               like.getDepth(),
+    return CiphertextType::get(like.getPrimeIds(),
                                like.getScale(),
                                domain,
                                residues,
@@ -350,17 +318,15 @@ class Lowering {
                     Value reuse = Value()) {
     auto type = cast<CiphertextType>(source.getType());
     auto key = cast<KeyType>(keyValue.getType());
-    ChainAttr chain = type.getChain();
-    int64_t depth = type.getDepth();
-    ArrayRef<int64_t> active = chain.primeIds(depth);
+    ArrayRef<int64_t> active = type.getPrimeIds();
     auto lifted = polynomial(
         type, ModulusBasis::QP, Domain::coefficient, Residues::montgomery, 1);
     auto transformed = polynomial(
         type, ModulusBasis::QP, Domain::ntt, Residues::montgomery, 1);
     auto pair = polynomial(
         type, ModulusBasis::QP, Domain::ntt, Residues::montgomery, 2);
-    Value qp = keySwitchTable(chain, depth, key, "qp_parameters", op);
-    Value forward = keySwitchTable(chain, depth, key, "qp_forward", op);
+    Value qp = keySwitchTable(active, key, "qp_parameters", op);
+    Value forward = keySwitchTable(active, key, "qp_forward", op);
     Value accumulator;
     int64_t index = 0;
     bool exact = conversionOf(op) == "exact";
@@ -379,7 +345,7 @@ class Lowering {
         up = create<rns::HybridModUpDigitOp>(
             op,
             lifted,
-            {source, keySwitchTable(chain, depth, key, "digit", op, index)},
+            {source, keySwitchTable(active, key, "digit", op, index)},
             {builder.getNamedAttr("digit_index",
                                   builder.getI64IntegerAttr(index))});
       } else {
@@ -396,7 +362,7 @@ class Lowering {
         up = create<rns::CrtModUpDigitOp>(
             op,
             lifted,
-            {source, keySwitchTable(chain, depth, key, "digit_crt", op, index)},
+            {source, keySwitchTable(active, key, "digit_crt", op, index)},
             fields);
       }
       Value ntt =
@@ -425,13 +391,13 @@ class Lowering {
     return accumulator;
   }
 
-  // Whether the key rows of the Q basis at `depth` are consecutive, so that
+  // Whether the key rows of the Q basis `active` are consecutive, so that
   // generated key products read them as one slice. Other key switches stay
   // whole: their native implementation streams the key rows it selects.
-  static bool contiguousKeyRows(ChainAttr chain, int64_t depth, KeyType key) {
+  static bool contiguousKeyRows(ArrayRef<int64_t> active, KeyType key) {
     ArrayRef<int64_t> rows = key.getPrimeIds();
     int64_t previous = -1;
-    for (int64_t id : chain.primeIds(depth)) {
+    for (int64_t id : active) {
       const int64_t* found = llvm::find(rows, id);
       if (found == rows.end()) return false;
       int64_t row = found - rows.begin();
@@ -485,19 +451,17 @@ class Lowering {
                  KeyType key,
                  Value sum,
                  StringRef rounding) {
-    ChainAttr chain = type.getChain();
     auto qpPair = polynomial(
         type, ModulusBasis::QP, Domain::coefficient, Residues::standard, 2);
     Value coefficient = create<ntt::NttMontgomeryToCoefficientStandardOp>(
         op,
         qpPair,
-        {sum, keySwitchTable(chain, type.getDepth(), key, "qp_inverse", op)});
+        {sum, keySwitchTable(type.getPrimeIds(), key, "qp_inverse", op)});
     return create<rns::ModDownQpToQOp>(
         op,
         polynomial(
             type, ModulusBasis::Q, Domain::coefficient, Residues::standard, 2),
-        {coefficient,
-         keySwitchTable(chain, type.getDepth(), key, "moddown", op)},
+        {coefficient, keySwitchTable(type.getPrimeIds(), key, "moddown", op)},
         {builder.getNamedAttr("rounding", builder.getStringAttr(rounding)),
          builder.getNamedAttr("basis_conversion",
                               builder.getStringAttr(conversionOf(op)))});
@@ -513,8 +477,8 @@ class Lowering {
                     StringRef rounding) {
     SmallVector<Value> operands{sum};
     if (c0) operands.push_back(c0);
-    operands.push_back(keySwitchTable(
-        type.getChain(), type.getDepth(), key, "moddown_ntt", op));
+    operands.push_back(
+        keySwitchTable(type.getPrimeIds(), key, "moddown_ntt", op));
     return create<rns::ModDownNttQpToQOp>(
         op,
         polynomial(type, ModulusBasis::Q, Domain::ntt, Residues::montgomery, 2),
@@ -526,9 +490,9 @@ class Lowering {
 
   bool lowerableKeySwitch(Operation* op, CiphertextType type, KeyType key) {
     return !key.getPrimeIds().empty() &&
-           contiguousKeyRows(type.getChain(), type.getDepth(), key) &&
+           contiguousKeyRows(type.getPrimeIds(), key) &&
            (conversionOf(op) == "exact" ||
-            consecutiveDigits(type.getChain().primeIds(type.getDepth()), key));
+            consecutiveDigits(type.getPrimeIds(), key));
   }
 
   // Conjugation of a coefficient-domain ciphertext: X -> X^(2N-1), key
@@ -540,13 +504,12 @@ class Lowering {
     if (type.getDomain() != Domain::coefficient ||
         !lowerableKeySwitch(op, type, key))
       return Value();
-    ChainAttr chain = type.getChain();
     NamedAttrList fields;
     fields.set("kind", builder.getStringAttr("galois"));
     fields.set("conjugate", builder.getBoolAttr(true));
     Value q = parametersOf(type);
     Value conjugated = create<rns::CoefficientAutomorphismOp>(
-        op, type, {conjugation.getSource(), q, table(chain, fields)});
+        op, type, {conjugation.getSource(), q, table(fields)});
     Value d0 = extract(op, conjugated, 0);
     Value d1 = extract(op, conjugated, 1);
     Value sum = keyProducts(op, d1, conjugation.getKey(), "conjugation");
@@ -567,11 +530,10 @@ class Lowering {
     if (type.getDomain() != Domain::coefficient ||
         !lowerableKeySwitch(op, type, rotationKey))
       return Value();
-    ChainAttr chain = type.getChain();
     NamedAttrList fields;
     fields.set("kind", builder.getStringAttr("galois"));
     fields.set("step", rotation.getStepAttr());
-    Value galois = table(chain, fields);
+    Value galois = table(fields);
     Value q = parametersOf(type);
     Value rotated = create<rns::CoefficientAutomorphismOp>(
         op, type, {rotation.getSource(), q, galois});
@@ -587,11 +549,10 @@ class Lowering {
     if (rotation.getOutputDomain() != "ntt") return packed;
     NamedAttrList forward;
     forward.set("kind", builder.getStringAttr("ntt_operands"));
-    forward.set("prime_ids",
-                builder.getDenseI64ArrayAttr(chain.primeIds(type.getDepth())));
+    forward.set("prime_ids", builder.getDenseI64ArrayAttr(type.getPrimeIds()));
     forward.set("direction", builder.getStringAttr("forward"));
     return create<ntt::CoefficientStandardToNttMontgomeryOp>(
-        op, rotation.getResult().getType(), {packed, table(chain, forward)});
+        op, rotation.getResult().getType(), {packed, table(forward)});
   }
 
   // Sum of rotations with one rounded quotient. A rotated term contributes
@@ -602,8 +563,7 @@ class Lowering {
     Operation* op = sum.getOperation();
     auto type = cast<CiphertextType>(sum.getSources()[0].getType());
     if (sum.getKeys().empty()) return Value();
-    ChainAttr chain = type.getChain();
-    int64_t depth = type.getDepth();
+    ArrayRef<int64_t> active = type.getPrimeIds();
     bool ntt = type.getDomain() == Domain::ntt;
     Value q = parametersOf(type);
     auto one = type.withComponents(1);
@@ -613,8 +573,7 @@ class Lowering {
                  : create<rns::AddStandardOp>(op, one, {lhs, rhs, q});
     };
     KeyType layout = cast<KeyType>(sum.getKeys()[0].getType());
-    if (conversionOf(op) != "exact" &&
-        !consecutiveDigits(chain.primeIds(depth), layout))
+    if (conversionOf(op) != "exact" && !consecutiveDigits(active, layout))
       return Value();
     Value products, ordinary0, ordinary1;
     auto keys = sum.getKeys().begin();
@@ -633,7 +592,7 @@ class Lowering {
       Value c0, c1, reuse;
       if (ntt) {
         fields.set("domain", builder.getStringAttr("ntt"));
-        Value galois = table(chain, fields);
+        Value galois = table(fields);
         Value rotated = create<ntt::AutomorphismOp>(op, type, {source, galois});
         c0 = extract(op, rotated, 0);
         // The rotated second component alone, as the key products reuse it.
@@ -647,24 +606,23 @@ class Lowering {
                        Residues::standard,
                        1),
             {extract(op, rotated, 1),
-             keySwitchTable(chain, depth, key, "q_inverse", op)});
+             keySwitchTable(active, key, "q_inverse", op)});
       } else {
         Value rotated = create<rns::CoefficientAutomorphismOp>(
-            op, type, {source, q, table(chain, fields)});
+            op, type, {source, q, table(fields)});
         c0 = extract(op, rotated, 0);
         c1 = extract(op, rotated, 1);
       }
       ordinary0 = add(ordinary0, c0);
       Value product = keyProducts(op, c1, keyValue, "rotation", reuse);
-      products =
-          products
-              ? create<rns::AddMontgomeryLazyOp>(
-                    op,
-                    product.getType(),
-                    {products,
-                     product,
-                     keySwitchTable(chain, depth, key, "qp_parameters", op)})
-              : product;
+      products = products
+                     ? create<rns::AddMontgomeryLazyOp>(
+                           op,
+                           product.getType(),
+                           {products,
+                            product,
+                            keySwitchTable(active, key, "qp_parameters", op)})
+                     : product;
     }
     // Without unrotated terms the second ordinary component is zero.
     if (!ordinary1)
@@ -677,20 +635,17 @@ class Lowering {
     if (!ntt) {
       NamedAttrList forward;
       forward.set("kind", builder.getStringAttr("ntt_operands"));
-      forward.set("prime_ids",
-                  builder.getDenseI64ArrayAttr(chain.primeIds(depth)));
+      forward.set("prime_ids", builder.getDenseI64ArrayAttr(active));
       forward.set("direction", builder.getStringAttr("forward"));
       ordinary = create<ntt::CoefficientStandardToNttMontgomeryOp>(
-          op, nttPair, {ordinary, table(chain, forward)});
+          op, nttPair, {ordinary, table(forward)});
     }
     StringRef rounding = sum.getModdownRounding();
     if (sum.getRescale())
       return create<rns::ModDownAddRescaleOp>(
           op,
           sum.getResult().getType(),
-          {products,
-           ordinary,
-           keySwitchTable(chain, depth, layout, "joint", op)},
+          {products, ordinary, keySwitchTable(active, layout, "joint", op)},
           {builder.getNamedAttr("output_domain",
                                 builder.getStringAttr("coefficient")),
            builder.getNamedAttr("moddown_rounding",
@@ -703,27 +658,28 @@ class Lowering {
     // quotient by P.
     auto qpPair = polynomial(
         type, ModulusBasis::QP, Domain::ntt, Residues::montgomery, 2);
-    auto pad = builder.getI64IntegerAttr(chain.getPCount());
+    auto pad = builder.getI64IntegerAttr(layout.getPrimeIds().size() -
+                                         layout.getDigitOffsets().back());
     Value padded = create<rns::ScaleAndPadRowsOp>(
         op,
         qpPair,
-        {ordinary, keySwitchTable(chain, depth, layout, "sum_pad", op)},
+        {ordinary, keySwitchTable(active, layout, "sum_pad", op)},
         {builder.getNamedAttr("pad_rows", pad)});
     Value total = create<rns::AddMontgomeryLazyOp>(
         op,
         qpPair,
         {products,
          padded,
-         keySwitchTable(chain, depth, layout, "qp_parameters", op)});
+         keySwitchTable(active, layout, "qp_parameters", op)});
     Value coefficient = create<ntt::NttMontgomeryToCoefficientStandardOp>(
         op,
         polynomial(
             type, ModulusBasis::QP, Domain::coefficient, Residues::standard, 2),
-        {total, keySwitchTable(chain, depth, layout, "qp_inverse", op)});
+        {total, keySwitchTable(active, layout, "qp_inverse", op)});
     return create<rns::RoundedTrailingQuotientOp>(
         op,
         sum.getResult().getType(),
-        {coefficient, keySwitchTable(chain, depth, layout, "sum_quotient", op)},
+        {coefficient, keySwitchTable(active, layout, "sum_quotient", op)},
         {builder.getNamedAttr("drop_count", pad),
          builder.getNamedAttr("rounding", builder.getStringAttr(rounding))});
   }
@@ -736,15 +692,14 @@ class Lowering {
     auto key = cast<KeyType>(relinearization.getKey().getType());
     if (type.getDomain() != Domain::ntt || !lowerableKeySwitch(op, type, key))
       return Value();
-    ChainAttr chain = type.getChain();
-    int64_t depth = type.getDepth();
+    ArrayRef<int64_t> active = type.getPrimeIds();
     if (!relinearization.getRescale()) return relinearizeOnly(relinearization);
     Value d2 = extract(op, relinearization.getSource(), 2);
     Value coefficient = create<ntt::NttMontgomeryToCoefficientStandardOp>(
         op,
         polynomial(
             type, ModulusBasis::Q, Domain::coefficient, Residues::standard, 1),
-        {d2, keySwitchTable(chain, depth, key, "q_inverse", op)});
+        {d2, keySwitchTable(active, key, "q_inverse", op)});
     Value sum = keyProducts(
         op, coefficient, relinearization.getKey(), "relinearization", d2);
     return create<rns::ModDownAddRescaleOp>(
@@ -752,7 +707,7 @@ class Lowering {
         relinearization.getResult().getType(),
         {sum,
          relinearization.getSource(),
-         keySwitchTable(chain, depth, key, "joint", op)},
+         keySwitchTable(active, key, "joint", op)},
         {builder.getNamedAttr("output_domain",
                               relinearization.getOutputDomainAttr()),
          builder.getNamedAttr("moddown_rounding",
@@ -771,8 +726,7 @@ class Lowering {
     Value source = relinearization.getSource();
     auto type = cast<CiphertextType>(source.getType());
     auto key = cast<KeyType>(relinearization.getKey().getType());
-    ChainAttr chain = type.getChain();
-    int64_t depth = type.getDepth();
+    ArrayRef<int64_t> active = type.getPrimeIds();
     StringRef rounding = relinearization.getModdownRounding();
     Value q = parametersOf(type);
     auto coefficientOne = polynomial(
@@ -782,7 +736,7 @@ class Lowering {
       Value d2 = create<ntt::NttMontgomeryToCoefficientStandardOp>(
           op,
           coefficientOne,
-          {nttD2, keySwitchTable(chain, depth, key, "q_inverse", op)});
+          {nttD2, keySwitchTable(active, key, "q_inverse", op)});
       Value correction = nttQuotient(
           op,
           type,
@@ -804,7 +758,7 @@ class Lowering {
         op,
         polynomial(
             type, ModulusBasis::Q, Domain::coefficient, Residues::standard, 3),
-        {source, keySwitchTable(chain, depth, key, "q_inverse", op)});
+        {source, keySwitchTable(active, key, "q_inverse", op)});
     Value correction = quotient(op,
                                 type,
                                 key,
@@ -870,14 +824,12 @@ class Lowering {
       ValueFacts f = facts(result);
       NamedAttrList fields;
       fields.set("kind", builder.getStringAttr("integer_scalar"));
-      fields.set(
-          "prime_ids",
-          builder.getDenseI64ArrayAttr(primeIds(f.chain, f.depth, f.basis)));
+      fields.set("prime_ids", builder.getDenseI64ArrayAttr(rowIds(f)));
       fields.set("scalar", scalar.getScalarAttr());
       return create<rns::MultiplyIntegerScalarOp>(
           op,
           result,
-          {scalar.getSource(), parametersOf(result), table(f.chain, fields)},
+          {scalar.getSource(), parametersOf(result), table(fields)},
           {builder.getNamedAttr("scalar", scalar.getScalarAttr())});
     }
     if (auto mont = dyn_cast<ToMontgomeryOp>(op))
@@ -903,23 +855,18 @@ class Lowering {
       return rescale(op, res.getSource(), res.getRounding());
     if (auto sw = dyn_cast<ModSwitchOp>(op)) {
       ValueFacts in = facts(sw.getSource().getType());
-      int64_t target = sw.getTargetDepth();
-      if (!in.chain.isSubbasis(in.depth, target)) {
-        if (target <= in.depth)
-          return op->emitError(
-              "mod_switch target_depth requires unavailable RNS rows");
+      auto target = cast<CiphertextType>(result);
+      if (!isSubbasis(in.ids, target.getPrimeIds())) {
         // Scale by c = round(Delta_t D / (Delta R)) and rescale once to B_t.
         NamedAttrList fields;
         fields.set("kind", builder.getStringAttr("integer_scalar"));
-        fields.set("prime_ids",
-                   builder.getDenseI64ArrayAttr(
-                       primeIds(in.chain, in.depth, in.basis)));
+        fields.set("prime_ids", builder.getDenseI64ArrayAttr(rowIds(in)));
         llvm::APInt multiplier = transitionMultiplier(
-            in.chain,
-            in.depth,
-            target,
+            pool,
+            in.ids,
+            target.getPrimeIds(),
             cast<CiphertextType>(sw.getSource().getType()).getScaleValue(),
-            in.chain.getScales()[target]);
+            target.getScaleValue());
         auto scalar = builder.getIntegerAttr(
             builder.getIntegerType(multiplier.getBitWidth()), multiplier);
         fields.set("scalar", scalar);
@@ -928,16 +875,11 @@ class Lowering {
             sw.getSource().getType(),
             {sw.getSource(),
              parametersOf(sw.getSource().getType()),
-             table(in.chain, fields)},
+             table(fields)},
             {builder.getNamedAttr("scalar", scalar)});
-        return rescale(op, scaled, "nearest", target);
+        return rescale(op, scaled, "nearest");
       }
-      return create<rns::RestrictDepthOp>(
-          op,
-          result,
-          {sw.getSource()},
-          {builder.getNamedAttr(
-              "target_depth", builder.getI64IntegerAttr(sw.getTargetDepth()))});
+      return create<rns::RestrictBasisOp>(op, result, {sw.getSource()});
     }
     if (auto sum = dyn_cast<SumPlaintextProductsOp>(op))
       return weightedSum(sum);
@@ -962,9 +904,7 @@ class Lowering {
       return create<rns::CoefficientAutomorphismOp>(
           op,
           result,
-          {monomial.getSource(),
-           parametersOf(result),
-           table(facts(result).chain, fields)});
+          {monomial.getSource(), parametersOf(result), table(fields)});
     }
     if (keySwitches) {
       if (auto rotation = dyn_cast<RotateOp>(op)) return rotate(rotation);
@@ -991,6 +931,7 @@ class Lowering {
   func::FuncOp function;
   MLIRContext* context;
   OpBuilder builder;
+  ckks::Parameters pool;
   llvm::DenseMap<DictionaryAttr, Value> tables;
 };
 

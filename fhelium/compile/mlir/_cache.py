@@ -2,7 +2,7 @@
 
 An entry is an FHElium artifact container named by its trace key and the MLIR bytecode of its pipelined ``fhelium_ckks`` module beside it. The artifact holds the planned Runner schedule of the linked function, with Graph segments when the function runs graphed, the kernel images and fragment constants that schedule reads, the recipes of the schedule's constant arguments, the result value states and output structure, and the material locations of the captured function.
 
-The trace key digests the bytecode of the captured module, the layouts of the call's ciphertext payloads and bound materials, the compile options, the architecture and model name of the execution device, and the environment: Python sources, compiler libraries, the native library and Triton. Both keys write the execution device, the CUDA device of the call's Ciphertext payloads, as a relative token wherever it appears (device literals of the module, Tensor layouts, the call signature and the current device), so a call on another device of the same model finds the entry and loads it there; other devices remain absolute. A hit skips pipeline, lowering, fusion, linking and planning; the caller's capture still supplies the materials, and the preparation function reruns on them.
+The trace key digests the bytecode of the captured module, the layouts of the call's ciphertext payloads and bound materials, the compile options including the Requirement, the values of all Target fields and the identity of the cost data (:func:`fhelium.compile.mlir._compile.resolve_target`), the architecture of the execution device, and the environment: Python sources, compiler libraries, the native library and Triton. Both keys write the execution device, the CUDA device of the call's Ciphertext payloads, as a relative token wherever it appears (device literals of the module, Tensor layouts, the call signature and the current device), so a call on another device of the same architecture whose Target agrees finds the entry and loads it there; other devices remain absolute. A hit skips pipeline, lowering, fusion, linking and planning; the caller's capture still supplies the materials, and the preparation function reruns on them.
 
 A source key digests the Python source and the static values it reads (:func:`fhelium.compile._source.source_identity`) with the call signature, which records the layouts and value states of the arguments and the values of Python scalar arguments. It names a file holding the trace key of the entry compiled for it, so a later process skips capture as well: the materials are located from the call arguments, the function and the Engine at the stored locations, and the stored module's preparation function computes the prepared materials. An entry whose materials are not all located from those roots, or whose source reads values the source scan does not accept, records no source key.
 """
@@ -14,6 +14,7 @@ import io
 import json
 import os
 import re
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,7 +28,7 @@ from fhelium.values import Ciphertext, Plaintext
 from ._ir import ValueState
 from ._prepare import _layout
 
-SCHEMA = "fhelium-mlir-cache-1"
+SCHEMA = "fhelium-mlir-cache-3"
 _identity: str | None = None
 
 
@@ -71,7 +72,11 @@ def relative(text: str, device: torch.device | None) -> str:
     text = text.replace(
         f"device(type='cuda', index={index})", "device(<execution>)"
     )
-    return re.sub(rf"(?<![\w:])cuda:{index}(?!\d)", "cuda:<execution>", text)
+    # The lookbehind follows the literal "cuda" so that the search scans for
+    # that prefix.
+    return re.sub(
+        rf"cuda(?<![\w:]cuda):{index}(?!\d)", "cuda:<execution>", text
+    )
 
 
 def _relative_bytes(data: bytes, device: torch.device | None) -> bytes:
@@ -80,22 +85,21 @@ def _relative_bytes(data: bytes, device: torch.device | None) -> bytes:
     if index is None:
         return data
     return re.sub(
-        rb"(?<![\w:])cuda:%d(?!\d)" % index, b"cuda:<execution>", data
+        rb"cuda(?<![\w:]cuda):%d(?!\d)" % index, b"cuda:<execution>", data
     )
 
 
-def device_identity(device: torch.device | None) -> list[str] | None:
-    """The architecture (``sm_<major><minor>`` or the HIP ``gcnArchName``) and model name of a CUDA execution device."""
+def device_architecture(device: torch.device | None) -> str | None:
+    """The architecture (``sm_<major><minor>`` or the HIP ``gcnArchName``) of a CUDA execution device, for which kernel images are generated."""
     index = _execution_index(device)
     if index is None:
         return None
     properties = torch.cuda.get_device_properties(index)
-    architecture = (
+    return (
         properties.gcnArchName
         if torch.version.hip
         else f"sm_{properties.major}{properties.minor}"
     )
-    return [architecture, properties.name]
 
 
 def bytecode(module: ir.Module) -> bytes:
@@ -138,7 +142,7 @@ def trace_key(
         payload_layouts(arguments),
         sorted((s, material_layout(v)) for s, v in materials.items()),
         dict(options),
-        device_identity(device),
+        device_architecture(device),
     ]
     return _digest(parts, device)
 
@@ -153,9 +157,14 @@ def source_key(
 ) -> str:
     """The source key of a call of the source whose identity digest is ``identity``; ``call`` describes the call signature, whose Ciphertext payloads lie on ``device``, written relative to ``device`` unless ``relative`` is false."""
     return _digest(
-        [SCHEMA, identity, call, dict(options), device_identity(device)],
+        [SCHEMA, identity, call, dict(options), device_architecture(device)],
         device if relative else None,
     )
+
+
+def _temporary() -> str:
+    """The suffix of a file written before it replaces an entry file: threads of one process may store the same entry."""
+    return f".{os.getpid()}.{threading.get_ident()}"
 
 
 @dataclass
@@ -232,7 +241,7 @@ class DiskCache:
     def alias(self, source: str, trace: str) -> None:
         path = self._alias_path(source)
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(f".{os.getpid()}")
+        temporary = path.with_suffix(_temporary())
         temporary.write_text(trace)
         temporary.replace(path)
 
@@ -308,7 +317,7 @@ class DiskCache:
         )
 
         name = "entry.graphs" if function.graphs else "entry"
-        writer = ArtifactWriter()
+        writer = ArtifactWriter(kernel_directory=self.directory / "kernels")
         try:
             writer.entry(name, function, binding=lambda bound: None)
         except ExportError:
@@ -321,13 +330,14 @@ class DiskCache:
         path = self._entry_path(key)
         path.parent.mkdir(parents=True, exist_ok=True)
         bytecode_path = path.with_suffix(".mlirbc")
-        temporary = bytecode_path.with_suffix(f".{os.getpid()}")
+        temporary = bytecode_path.with_suffix(_temporary())
         temporary.write_bytes(program)
         temporary.replace(bytecode_path)
         save_artifact(
             path,
             {
                 **parts,
+                "kernel_library": "../../kernels",
                 "materials": {},
                 "mlir": {
                     "schema": SCHEMA,

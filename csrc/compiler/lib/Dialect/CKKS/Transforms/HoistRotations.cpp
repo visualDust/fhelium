@@ -3,16 +3,26 @@
 // Rotations of the same coefficient-domain Q ciphertext with one key layout
 // and equal key-switch options become `rotate_many` groups. A group is placed
 // before the first use of any of its results; operand-free definitions of its
-// keys move ahead of it, other operands must already precede it.
+// keys move ahead of it, other operands must already precede it. The group
+// size minimizes the estimated seconds of the rotations, separate or hoisted
+// in groups of that size, plus the memory price times the workspace; the
+// registered cost provider (Cost/Graph.h) supplies the work of each choice as
+// it executes.
 
 #include "fhelium-compiler/Dialect/CKKS/Transforms/Passes.h"
 
+#include "fhelium-compiler/Cost/Graph.h"
 #include "fhelium-compiler/Dialect/CKKS/IR/CKKSDialect.h"
+#include "fhelium-compiler/Dialect/CKKS/Utils/Utils.h"
 
+#include <limits>
+#include <set>
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringSet.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
 
 namespace fhelium {
@@ -49,7 +59,9 @@ Signature signature(RotateOp rotation) {
   Operation* op = rotation.getOperation();
   SmallVector<NamedAttribute> options;
   for (NamedAttribute attribute : op->getAttrs())
-    if (attribute.getName() != "step") options.push_back(attribute);
+    if (attribute.getName() != "step" &&
+        !attribute.getName().getValue().starts_with("fhelium.strategy."))
+      options.push_back(attribute);
   return {rotation.getSource().getAsOpaquePointer(),
           rotation.getKey().getType().getAsOpaquePointer(),
           DictionaryAttr::get(op->getContext(), options).getAsOpaquePointer()};
@@ -75,33 +87,55 @@ Operation* placement(ArrayRef<RotateOp> group, Block& block) {
   return anchor;
 }
 
-// Rotations per shared decomposition at which doubling the group saves less
-// than 5% of the per-rotation traffic. Traffic counts input ring rows: the
-// shared part reads the L active rows and lifts and transforms each of the D
-// active digits to the K key rows, F = L + 5DK; each rotation reads its key
-// and the digits, ModDowns a key-basis pair and finishes its result,
-// r = 3DK + 4K + 6L.
-int64_t trafficGroupSize(RotateOp rotation) {
-  auto type = cast<CiphertextType>(rotation.getSource().getType());
-  auto key = cast<KeyType>(rotation.getKey().getType());
-  ArrayRef<int64_t> active = type.getChain().primeIds(type.getDepth());
-  int64_t digits = 0;
-  for (int64_t digit = 0; digit < key.getDigitCount(); ++digit)
-    digits += llvm::any_of(key.digitPrimeIds(digit), [&](int64_t id) {
-      return llvm::is_contained(active, id);
-    });
-  double l = active.size(), d = digits, k = key.getPrimeIds().size();
-  double fixed = l + 5 * d * k, each = 3 * d * k + 4 * k + 6 * l;
-  int64_t size = 1;
-  while (fixed / (2 * (size * each + fixed)) >= 0.05) size *= 2;
-  return size;
+// The rotate_many operation of `chunk` before `anchor`.
+Operation* createHoisted(ArrayRef<RotateOp> chunk, Operation* anchor) {
+  RotateOp first = chunk.front();
+  OpBuilder builder(anchor);
+  SmallVector<Location> locations;
+  for (RotateOp rotation : chunk) locations.push_back(rotation.getLoc());
+  OperationState state(builder.getFusedLoc(locations),
+                       RotateManyOp::getOperationName());
+  state.addOperands(first.getSource());
+  SmallVector<int64_t> steps;
+  for (RotateOp rotation : chunk) {
+    state.addOperands(rotation.getKey());
+    state.addTypes(rotation.getType());
+    steps.push_back(rotation.getStep());
+  }
+  for (NamedAttribute attribute : first->getAttrs())
+    if (attribute.getName() != "step")
+      state.addAttribute(attribute.getName(), attribute.getValue());
+  state.addAttribute("steps", builder.getDenseI64ArrayAttr(steps));
+  state.addAttribute("use_hoisting", builder.getBoolAttr(true));
+  return builder.create(state);
+}
+
+// Estimated seconds and workspace bytes of the first `size` rotations of
+// `group`: the rotation alone for size 1, else their rotate_many, each as
+// lowered and executed alone (Cost/Graph.h). Without a registered provider,
+// 1/size seconds, which prefers the largest groups.
+std::pair<double, double> groupCost(ArrayRef<RotateOp> group, int64_t size) {
+  cost::Provider* provider = cost::provider(group.front()->getContext());
+  if (!provider || !provider->pricing().calibrated) return {1.0 / size, 0.0};
+  if (size == 1) {
+    cost::OperationCost found = cost::estimate(group.front(), *provider);
+    return {found.seconds, static_cast<double>(found.workspace)};
+  }
+  Operation* hoisted = createHoisted(
+      group.take_front(size), group.front()->getBlock()->getTerminator());
+  cost::OperationCost found = cost::estimate(hoisted, *provider);
+  hoisted->erase();
+  return {found.seconds, static_cast<double>(found.workspace)};
 }
 
 struct HoistRotationsPass
     : public fhelium::impl::HoistRotationsBase<HoistRotationsPass> {
   using HoistRotationsBase::HoistRotationsBase;
 
+  Parameters parameters;
+
   void runOnOperation() override {
+    parameters = parametersOf(getOperation().getOperation());
     for (Block& block : getOperation().getBody()) hoist(block);
   }
 
@@ -130,21 +164,44 @@ struct HoistRotationsPass
     if (formed.empty()) return;
     size_t longest = 0;
     for (Group& group : formed) longest = std::max(longest, group.size());
-    int64_t size = maxGroupSize > 0
-                       ? maxGroupSize.getValue()
-                       : std::min<int64_t>(
-                             longest, trafficGroupSize(formed.front().front()));
-    if (memoryLimit > 0) {
-      SmallVector<int64_t> live = liveBytes(block);
-      int64_t low = 1, high = size;
-      while (low < high) {
-        int64_t middle = (low + high + 1) / 2;
-        if (fits(formed, middle, block, live))
-          low = middle;
-        else
-          high = middle - 1;
+    int64_t limit = maxGroupSize > 0
+                        ? std::min<int64_t>(maxGroupSize.getValue(), longest)
+                        : longest;
+    SmallVector<int64_t> live = liveBytes(block);
+    int64_t budget = memoryLimit > 0 ? memoryLimit.getValue()
+                                     : deviceMemoryLimit(getOperation(), 0.9);
+    int64_t available = budget > 0 ? budget - residentBytes(block)
+                                   : std::numeric_limits<int64_t>::max();
+    double memoryPrice = 0;
+    if (auto module = getOperation()->getParentOfType<ModuleOp>())
+      if (auto attr =
+              module->getAttrOfType<FloatAttr>("fhelium.strategy.memory_price"))
+        memoryPrice = attr.getValueAsDouble();
+    std::set<int64_t> sizes{1, limit};
+    if (maxGroupSize <= 0)
+      for (int64_t candidate = 2; candidate < limit; candidate *= 2)
+        sizes.insert(candidate);
+    int64_t size = 1;
+    double minimum = std::numeric_limits<double>::infinity();
+    for (int64_t candidate : sizes) {
+      if (candidate > 1 && !fits(formed, candidate, block, live, available))
+        continue;
+      double seconds = 0, workspace = 0;
+      for (Group& group : formed) {
+        auto full = groupCost(group, candidate);
+        seconds += (group.size() / candidate) * full.first;
+        workspace = std::max(workspace, full.second);
+        if (int64_t remainder = group.size() % candidate) {
+          auto rest = groupCost(group, remainder);
+          seconds += rest.first;
+          workspace = std::max(workspace, rest.second);
+        }
       }
-      size = low;
+      double score = seconds + memoryPrice * workspace;
+      if (score < minimum) {
+        minimum = score;
+        size = candidate;
+      }
     }
     if (size < 2) return;
     for (Group& group : formed)
@@ -159,18 +216,35 @@ struct HoistRotationsPass
   int64_t rowBytes(CiphertextType type) const {
     int64_t batch = 1;
     for (int64_t extent : type.getBatchShape()) batch *= extent;
-    return batch * type.getChain().getRingDimension() * residueBytes;
+    return batch * parameters.ringDimension() * residueBytes;
   }
 
   int64_t bytes(Type type) const {
     auto ciphertext = dyn_cast<CiphertextType>(type);
     if (!ciphertext) return 0;
-    ChainAttr chain = ciphertext.getChain();
     int64_t rows =
-        chain.primeIds(ciphertext.getDepth()).size() +
-        (ciphertext.getModulusBasis() == ModulusBasis::QP ? chain.getPCount()
-                                                          : 0);
+        parameters.rows(ciphertext.getPrimeIds(), ciphertext.getModulusBasis());
     return ciphertext.getComponents() * rows * rowBytes(ciphertext);
+  }
+
+  // Bytes of a value the block reads without computing it: a ciphertext,
+  // a plaintext, or a key-switching key.
+  int64_t residentBytes(Type type) const {
+    return valueBytes(type, residueBytes, parameters);
+  }
+
+  // Bytes of the block's arguments and of the distinct materials it reads,
+  // which stay resident while it runs.
+  int64_t residentBytes(Block& block) const {
+    int64_t total = 0;
+    for (BlockArgument argument : block.getArguments())
+      total += residentBytes(argument.getType());
+    llvm::StringSet<> symbols;
+    for (Operation& op : block)
+      if (auto material = dyn_cast<MaterialOp>(op))
+        if (symbols.insert(material.getSymbol()).second)
+          total += residentBytes(material.getType());
+    return total;
   }
 
   // Bytes of the ciphertexts the block computes that are live at each
@@ -199,7 +273,7 @@ struct HoistRotationsPass
     return live;
   }
 
-  // Whether the block's live bytes stay within `memoryLimit` with every
+  // Whether the block's live bytes stay within `available` with every
   // chunk of `size` placed before its first use: each result is live from
   // there to its rotation's position, and the chunk's workspace (the
   // source's ModUp for every key digit and, with several digits, one
@@ -207,7 +281,8 @@ struct HoistRotationsPass
   bool fits(ArrayRef<Group> groups,
             int64_t size,
             Block& block,
-            ArrayRef<int64_t> live) const {
+            ArrayRef<int64_t> live,
+            int64_t available) const {
     llvm::DenseMap<Operation*, int64_t> positions;
     int64_t count = 0;
     for (Operation& op : block) positions[&op] = count++;
@@ -240,7 +315,7 @@ struct HoistRotationsPass
     int64_t total = 0;
     for (int64_t index = 0; index < count; ++index) {
       total += change[index];
-      if (live[index] + total > memoryLimit) return false;
+      if (live[index] + total > available) return false;
     }
     return true;
   }
@@ -254,22 +329,7 @@ struct HoistRotationsPass
           !definition->isBeforeInBlock(anchor))
         definition->moveBefore(anchor);
     }
-    RotateOp first = chunk.front();
-    OpBuilder builder(anchor);
-    OperationState state(first.getLoc(), RotateManyOp::getOperationName());
-    state.addOperands(first.getSource());
-    SmallVector<int64_t> steps;
-    for (RotateOp rotation : chunk) {
-      state.addOperands(rotation.getKey());
-      state.addTypes(rotation.getType());
-      steps.push_back(rotation.getStep());
-    }
-    for (NamedAttribute attribute : first->getAttrs())
-      if (attribute.getName() != "step")
-        state.addAttribute(attribute.getName(), attribute.getValue());
-    state.addAttribute("steps", builder.getDenseI64ArrayAttr(steps));
-    state.addAttribute("use_hoisting", builder.getBoolAttr(true));
-    Operation* hoisted = builder.create(state);
+    Operation* hoisted = createHoisted(chunk, anchor);
     for (auto [index, rotation] : llvm::enumerate(chunk)) {
       RotateOp erased = rotation;
       erased.getResult().replaceAllUsesWith(hoisted->getResult(index));

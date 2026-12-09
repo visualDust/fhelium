@@ -12,7 +12,7 @@ from fhelium.eager import Engine
 
 
 def test_emitted_eager_matches_interpreter_and_compiled():
-    engine = Engine(Preset.slots8192_scale40_depth7, rng_seed=31)
+    engine = Engine(Preset.slots8192_scale40_levels7, rng_seed=31)
     secret = engine.create_secret_key(device="cpu")
     public = engine.create_public_key(secret, device="cpu")
     message = torch.linspace(-0.1, 0.1, engine.num_slots, dtype=torch.float64)
@@ -21,11 +21,11 @@ def test_emitted_eager_matches_interpreter_and_compiled():
 
     def body(value, weights):
         plain = engine.prepare_plaintext_for_multiplication(
-            engine.encode(weights, depth=value.depth)
+            engine.encode(weights, basis=value.prime_ids)
         )
         transformed = engine.coefficient_domain_to_ntt_domain(value)
         product = engine.multiply_plaintext(transformed, plain)
-        return engine.rescale_to_next_depth(product), value.clone()
+        return engine.rescale(product), value.clone()
 
     captured = fm.capture(body, engine, (x, weights))
     fm.default_pipeline().run(captured)
@@ -44,13 +44,26 @@ def test_emitted_eager_matches_interpreter_and_compiled():
         )
         for result, reference in zip(actual, expected, strict=True):
             assert torch.equal(result.data, reference.data)
-            assert (result.depth, result.scale) == (
-                reference.depth,
+            assert (
+                (
+                    len(engine.parameters.chain)
+                    - 1
+                    - engine.parameters.chain.level(result.prime_ids)
+                ),
+                result.scale,
+            ) == (
+                (
+                    len(engine.parameters.chain)
+                    - 1
+                    - engine.parameters.chain.level(reference.prime_ids)
+                ),
                 reference.scale,
             )
         assert captured.to_text() == before
     stream.copy_(start)
-    actual = fc.compile(body, engine=engine, cache=False)(x, weights)
+    actual = fc.compile(body, engine=engine, cache=False, on_miss="compile")(
+        x, weights
+    )
     for result, reference in zip(actual, expected, strict=True):
         assert torch.equal(result.data, reference.data)
 
@@ -66,7 +79,7 @@ def test_svg_renders_nested_region_without_mutating_ir(tmp_path):
               ^bb0(%arg: i32):
                 %sum = "fhelium_rns.add_standard"(%arg, %arg) : (i32, i32) -> i32
                 "fhelium_rns.yield"(%sum) : (i32) -> ()
-            }) {implementation = "pointwise", operations = 1 : i64} : (i32) -> i32
+            }) {implementation = "pointwise", montgomery_sites = 100 : i64} : (i32) -> i32
             return %result : i32
           }
         }

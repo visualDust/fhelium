@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import importlib
 import os
+from collections.abc import Sequence
+from typing import Any, cast
 import sys
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
@@ -255,7 +258,77 @@ if _NATIVE_STATUS.available:
 cmake_prefix_path = str(_NATIVE_STATUS.sdk_root / "share" / "cmake")
 
 
+def _machine_extension() -> Any:
+    return importlib.import_module("fhelium.native.runtime_info")
+
+
+def query_machine(*, runtime_devices: bool = True) -> dict[str, Any]:
+    """Query host/NUMA properties, CUDA-visible devices and physical GPU topology.
+
+    ``devices`` and ``peers`` use process-visible device indices.
+    ``physical_devices`` and ``physical_peers`` use management-API indices;
+    NVIDIA discovery includes GPUs hidden by CUDA_VISIBLE_DEVICES. A physical
+    record's ``index`` is None when it has no visible CUDA index.
+    Set ``runtime_devices=False`` to query NVML/sysfs without initializing
+    CUDA discovery, allowing device visibility to be configured afterward.
+    """
+    return cast(
+        dict[str, Any], _machine_extension().query_machine(runtime_devices)
+    )
+
+
+def host_numa_node(address: int) -> int:
+    """Query the NUMA node of the address's first host page, or -1 when unavailable."""
+    return cast(int, _machine_extension().host_numa_node(address))
+
+
+def sm_clock_hz(index: int) -> float | None:
+    """Read the current device core clock in Hz, or None when unavailable."""
+    return cast(float | None, _machine_extension().sm_clock_hz(index))
+
+
+def measure_transfers(
+    transfers: Sequence[dict[str, Any]], size: int = 256 << 20, repeats: int = 5
+) -> dict[str, Any]:
+    """Measure simultaneous native transfers and return raw per-copy intervals.
+
+    Each request has CUDA ``source``/``target`` indices (-1 for host), a
+    ``numa_node`` and a ``mode`` (pinned, pageable, p2p or host-staged);
+    optional ``bytes`` overrides the size for an asymmetric transfer.
+    Samples contain five large copies or fifty 4 KiB copies. Pageable host
+    buffers rotate beyond L3 and use synchronized wall time; other modes use
+    CUDA/HIP events. ``seconds`` records completion from pre-established
+    device anchors, and ``span_seconds`` waits for all streams on one control
+    stream. ``own_intervals`` contains each copy stream’s local event interval.
+    """
+    return cast(
+        dict[str, Any],
+        _machine_extension().measure_transfers(list(transfers), size, repeats),
+    )
+
+
+def measure_cpu(
+    numa_node: int,
+    repeats: int = 5,
+    *,
+    threads: int | None = None,
+    memory_node: int | None = None,
+) -> dict[str, Any]:
+    """Measure CPU throughput within allowed affinity, accessing the selected NUMA memory."""
+    return cast(
+        dict[str, Any],
+        _machine_extension().measure_cpu(
+            numa_node, repeats, threads, memory_node
+        ),
+    )
+
+
 __all__ = [
+    "host_numa_node",
+    "measure_cpu",
+    "measure_transfers",
+    "query_machine",
+    "sm_clock_hz",
     "NativeExtensionError",
     "NativeStatus",
     "cmake_prefix_path",

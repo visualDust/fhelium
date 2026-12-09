@@ -27,6 +27,7 @@ The Developer Guide explains FHElium's implementation mechanisms: public value s
 | How do operation declarations, lowerings, and implementation choices connect? | [Operation registration and implementation selection](operation-registration-and-selection.md) |
 | How are CKKS operations lowered and linked into exec schedules and Runners, and how do callable specializations reuse them? | [Lowering, linking, and the Runner](linking-and-runner.md) |
 | How are fused regions generated into pointwise and NTT kernels? | [Generated kernels, fusion, and NTT execution](compiled-execution-and-kernels.md) |
+| How do machine topology, GPU views and transfer routes enter cost estimates? | [Platform models and transfer costs](platform-and-cost.md) |
 | Where is an operation's definition, lowering, and implementation? | [Operations and implementations](ir-operation-implementation-index.md) |
 
 For executable tasks, use [the basic CKKS workflow](../tutorial/basic-ckks-workflow.md), [compose a pass pipeline](../how-to/compose-pass-pipeline.md), or [compile a callable](../how-to/compile-callable.md). These routes share the mechanisms documented here.

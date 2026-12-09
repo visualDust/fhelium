@@ -8,7 +8,7 @@ Lowering runs once per operation and operand layout: link lowers the operations 
 from __future__ import annotations
 
 import struct
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Hashable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -112,7 +112,7 @@ def active_builder() -> ExecBuilder | None:
 
 
 @contextmanager
-def isolated() -> Iterator[None]:
+def isolated() -> Generator[None, None, None]:
     """Suspend recording of an enclosing lowering, for link-time work or a nested schedule."""
     from torch.utils._python_dispatch import _disable_current_modes
 
@@ -490,7 +490,7 @@ class ExecBuilder:
         return id(tensor) in self._buffers
 
     @contextmanager
-    def tracing(self, *, host: bool = True) -> Iterator[None]:
+    def tracing(self, *, host: bool = True) -> Generator[None, None, None]:
         """Record PyTorch operator calls and kernel launches made inside this context.
 
         ``host`` keeps host scalars passed to operators as runtime inputs (:meth:`host_arguments`); a lowering whose operands and attributes hold no host scalar leaves it off.
@@ -507,7 +507,7 @@ class ExecBuilder:
             _ACTIVE.reset(token)
 
     @contextmanager
-    def host_arguments(self) -> Iterator[None]:
+    def host_arguments(self) -> Generator[None, None, None]:
         """Keep :class:`HostScalar` and :class:`HostInt` operator arguments made inside this context as runtime inputs of the recorded calls."""
         if self._host_mode:
             yield
@@ -520,7 +520,7 @@ class ExecBuilder:
             self._host_mode = False
 
     @contextmanager
-    def suspended(self) -> Iterator[None]:
+    def suspended(self) -> Generator[None, None, None]:
         """Run link-time preparation on placeholders without recording it."""
         with isolated():
             yield

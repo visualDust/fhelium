@@ -30,7 +30,7 @@ from fhelium.values.state import (
     ResidueRepresentation,
 )
 
-VALUE_SCHEMA_VERSION = 6
+VALUE_SCHEMA_VERSION = 7
 COMPRESSED_PLAINTEXT_FORMAT_VERSION = 1
 
 _KEY_TYPES: dict[str, type] = {
@@ -59,7 +59,7 @@ class ValueEnvelope:
     metadata: dict[str, Any]
     tensors: dict[str, torch.Tensor]
     parameter_digest: str | None = None
-    """:meth:`CkksConfig.parameter_digest <fhelium.config.CkksConfig.parameter_digest>` of the parameters the value belongs to, when recorded."""
+    """:meth:`CkksParameters.parameter_digest <fhelium.config.CkksParameters.parameter_digest>` of the parameters the value belongs to, when recorded."""
 
     @classmethod
     def from_value(
@@ -115,7 +115,6 @@ def _envelope_from_value(
             schema_version=VALUE_SCHEMA_VERSION,
             value_type="Plaintext",
             metadata={
-                "depth": value.depth,
                 "scale": value.scale,
                 "representation": value.representation,
                 "polynomial_domain": value.polynomial_domain,
@@ -136,7 +135,6 @@ def _envelope_from_value(
                 "ring_dimension": value.ring_dimension,
                 "compression_layout": value.compression_layout,
                 "compression_format_version": COMPRESSED_PLAINTEXT_FORMAT_VERSION,
-                "depth": value.depth,
                 "scale": value.scale,
                 "polynomial_domain": value.polynomial_domain,
                 "modulus_basis": value.modulus_basis,
@@ -160,7 +158,6 @@ def _envelope_from_value(
             schema_version=VALUE_SCHEMA_VERSION,
             value_type="Ciphertext",
             metadata={
-                "depth": value.depth,
                 "scale": value.scale,
                 "prime_ids": list(value.prime_ids),
                 "polynomial_domain": value.polynomial_domain,
@@ -193,6 +190,11 @@ def _envelope_from_value(
                 "polynomial_domain": key_value.polynomial_domain,
                 "modulus_basis": key_value.modulus_basis,
                 "residue_representation": key_value.residue_representation,
+                **(
+                    {"distribution": key_value.distribution}
+                    if isinstance(key_value, (SecretKey, KeySwitchKey))
+                    else {}
+                ),
                 **(
                     {
                         "digit_prime_ids": [
@@ -275,7 +277,6 @@ def _value_from_envelope(envelope: ValueEnvelope) -> TensorResident:
             metadata,
             value_type,
             {
-                "depth",
                 "scale",
                 "representation",
                 "polynomial_domain",
@@ -331,7 +332,6 @@ def _value_from_envelope(envelope: ValueEnvelope) -> TensorResident:
         )
         return Plaintext(
             message=message,
-            depth=_metadata_integer(metadata, "depth", value_type),
             scale=_metadata_scale(metadata, value_type),
             data=data,
             representation=cast(PlaintextRepresentation, representation),
@@ -349,7 +349,6 @@ def _value_from_envelope(envelope: ValueEnvelope) -> TensorResident:
             metadata,
             value_type,
             {
-                "depth",
                 "scale",
                 "prime_ids",
                 "polynomial_domain",
@@ -375,7 +374,6 @@ def _value_from_envelope(envelope: ValueEnvelope) -> TensorResident:
             )
         ciphertext = Ciphertext(
             data=data,
-            depth=_metadata_integer(metadata, "depth", value_type),
             scale=_metadata_scale(metadata, value_type),
             prime_ids=_metadata_prime_ids(metadata, value_type),
             polynomial_domain=cast(
@@ -402,7 +400,6 @@ def _value_from_envelope(envelope: ValueEnvelope) -> TensorResident:
                 "ring_dimension",
                 "compression_layout",
                 "compression_format_version",
-                "depth",
                 "scale",
                 "polynomial_domain",
                 "modulus_basis",
@@ -438,7 +435,6 @@ def _value_from_envelope(envelope: ValueEnvelope) -> TensorResident:
             compression_layout=cast(
                 CompressedPlaintextLayout, compression_layout
             ),
-            depth=_metadata_integer(metadata, "depth", value_type),
             scale=_metadata_scale(metadata, value_type),
             polynomial_domain=cast(
                 PolynomialDomain,
@@ -467,6 +463,8 @@ def _value_from_envelope(envelope: ValueEnvelope) -> TensorResident:
         "modulus_basis",
         "residue_representation",
     }
+    if issubclass(key_type, (SecretKey, KeySwitchKey)):
+        required_key_metadata.add("distribution")
     if issubclass(key_type, KeySwitchKey):
         required_key_metadata.add("digit_prime_ids")
     if key_type is RotationKey:
@@ -497,6 +495,8 @@ def _value_from_envelope(envelope: ValueEnvelope) -> TensorResident:
             metadata, value_type
         ),
     )
+    if issubclass(key_type, (SecretKey, KeySwitchKey)):
+        key_arguments["distribution"] = metadata["distribution"]
     if issubclass(key_type, KeySwitchKey):
         key_arguments["digit_prime_ids"] = tuple(
             tuple(rows) for rows in metadata["digit_prime_ids"]
@@ -600,7 +600,6 @@ def validate_value_description(
 
     if value_type == "Plaintext":
         fields = {
-            "depth",
             "scale",
             "representation",
             "polynomial_domain",
@@ -611,8 +610,6 @@ def validate_value_description(
             "has_data",
         }
         _require_metadata_fields(typed_metadata, value_type, fields)
-        if _metadata_integer(typed_metadata, "depth", value_type) < 0:
-            raise ValueError("Plaintext envelope depth must be non-negative")
         _metadata_scale(typed_metadata, value_type)
         has_message = _metadata_bool(typed_metadata, "has_message", value_type)
         has_data = _metadata_bool(typed_metadata, "has_data", value_type)
@@ -653,12 +650,9 @@ def validate_value_description(
         )
         prime_ids = _metadata_prime_ids(typed_metadata, value_type)
         if representation == "slots":
-            if (
-                any(
-                    item is not None
-                    for item in (polynomial_domain, modulus_basis, residue)
-                )
-                or prime_ids
+            if any(
+                item is not None
+                for item in (polynomial_domain, modulus_basis, residue)
             ):
                 raise ValueError("Slots Plaintext cannot declare RNS metadata")
         else:
@@ -683,7 +677,6 @@ def validate_value_description(
     if value_type == "Ciphertext":
         seeded = "seed" in typed_metadata
         fields = {
-            "depth",
             "scale",
             "prime_ids",
             "polynomial_domain",
@@ -692,8 +685,6 @@ def validate_value_description(
             *(("seed",) if seeded else ()),
         }
         _require_metadata_fields(typed_metadata, value_type, fields)
-        if _metadata_integer(typed_metadata, "depth", value_type) < 0:
-            raise ValueError("Ciphertext envelope depth must be non-negative")
         _metadata_scale(typed_metadata, value_type)
         _validate_required_rns_metadata(typed_metadata, value_type)
         if (
@@ -719,7 +710,6 @@ def validate_value_description(
             "ring_dimension",
             "compression_layout",
             "compression_format_version",
-            "depth",
             "scale",
             "polynomial_domain",
             "modulus_basis",
@@ -728,7 +718,7 @@ def validate_value_description(
             "has_implicit_data",
         }
         _require_metadata_fields(typed_metadata, value_type, fields)
-        for name in ("ring_dimension", "compression_format_version", "depth"):
+        for name in ("ring_dimension", "compression_format_version"):
             if _metadata_integer(typed_metadata, name, value_type) < 0:
                 raise ValueError(
                     f"CompressedPlaintext {name} must be non-negative"
@@ -783,6 +773,8 @@ def validate_value_description(
         "modulus_basis",
         "residue_representation",
     }
+    if issubclass(key_type, (SecretKey, KeySwitchKey)):
+        fields.add("distribution")
     if issubclass(key_type, KeySwitchKey):
         fields.add("digit_prime_ids")
     if key_type is RotationKey:

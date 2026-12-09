@@ -25,13 +25,7 @@ add_fhelium_library(
 add_fhelium_torch_library(
   fhelium_torch "${FHELIUM_CSRC}/torchops" "${FHELIUM_CSRC}/runner"
   "${FHELIUM_CSRC}/artifact" fhelium)
-if(FHELIUM_BUILD_CUDA)
-  add_fhelium_runtime_info_module(
-    cuda_info "${CMAKE_CURRENT_SOURCE_DIR}/csrc/runtime/cuda_info.cpp" cuda)
-elseif(FHELIUM_BUILD_HIP)
-  add_fhelium_runtime_info_module(
-    cuda_info "${CMAKE_CURRENT_SOURCE_DIR}/csrc/runtime/hip_info.cpp" cuda)
-endif()
+add_fhelium_runtime_info_module(runtime_info "${FHELIUM_CSRC}/runtime")
 
 # MLIR compiler and its Python package fhelium._mlir.
 if(SKBUILD_STATE STREQUAL "editable")

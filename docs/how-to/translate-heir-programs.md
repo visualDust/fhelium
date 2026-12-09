@@ -21,20 +21,22 @@ func.func @matvec(%arg0 : tensor<4xf32> {secret.secret}) -> tensor<8xf32> {
 
 ## 1. Plan the program on a configuration
 
-HEIR plans ciphertext management over levels $\ell=0,\ldots,M$, with fresh ciphertexts at level $M$ and one level consumed per rescale. `heir_options` assigns these levels to FHElium depths $d=d_1-\ell$ for the depth range $(d_0,d_1)$ returned by `fhelium_heir.depth_range`, writes a HEIR parameter file whose moduli follow the configuration's rescale ratios, and returns the `heir-opt` arguments that use it.
+HEIR and FHElium count remaining rescale steps. `heir_options` selects the inclusive FHElium range `(bottom, top)` returned by `fhelium_heir.level_range`; HEIR level $h$ corresponds to FHElium level $h+\mathrm{bottom}$. Without a bootstrap plan, `headroom_bits` can exclude the lowest FHElium levels. With a plan, `bottom` is one above the source level because HEIR's bootstrap model divides by its level-0 modulus, and `top` is the refreshed output level. The integer offset preserves that usable subchain while keeping the same decreasing level direction.
 
 ```python
 import fhelium as fh
 import fhelium_heir
 
-config = fh.CkksConfig.catalog_suffix_chain(logN=14, scale_bits=40, depth=6, p_count=2)
-options = fhelium_heir.heir_options(config, parameter_file="params.yaml")
+parameters = fh.assemble_chain(
+    ring=fh.Ring(logN=14), rescales=(40,) * 6, terminal=40, auxiliary=(2, 60), scale=2.0**40
+)
+options = fhelium_heir.heir_options(parameters, parameter_file="params.yaml")
 open("params.yaml", "w").write(options.parameters)
-print(options.depths)              # (0, 5)
+print(options.levels)              # (0, 5)
 print(options.command("heir-opt", "matvec.mlir"))
 ```
 
-Without a bootstrap plan, $d_1$ is the deepest depth whose modulus exceeds its default scale by `headroom_bits` bits (default 20), so a result at HEIR level 0 decodes values with $|x|<2^{19}$; $d_0$ is the shallowest depth from which every rescale ratio fits HEIR's 64-bit moduli. The arguments select HEIR's greedy ciphertext management with a level budget of $d_1-d_0$ and disable HEIR's linear-transform and Chebyshev kernels, whose operations the translator does not read. `pipeline_options` adds or replaces `--mlir-to-ckks` options.
+Without a bootstrap plan, `bottom` is the lowest level whose basis modulus exceeds its default scale by `headroom_bits` bits (default 20), so HEIR level 0 decodes values with $|x|<2^{19}$. `top` is the highest level above it whose intervening rescale ratios fit HEIR's 64-bit moduli. The arguments select greedy ciphertext management with level budget `top - bottom` and disable HEIR's linear-transform and Chebyshev kernels, whose operations the translator does not read. `pipeline_options` adds or replaces `--mlir-to-ckks` options.
 
 ## 2. Compile with HEIR
 
@@ -47,30 +49,30 @@ heir-opt --annotate-module="backend=openfhe scheme=ckks" \
   --mlir-print-op-generic --mlir-print-local-scope matvec.mlir > matvec.ckks.mlir
 ```
 
-`fhelium_heir.compile_source(source, config, heir_opt=...)` performs steps 1–3 in one call.
+`fhelium_heir.compile_source(source, parameters, heir_opt=...)` performs steps 1–3 in one call.
 
 ## 3. Translate and load
 
 ```python
-source = fhelium_heir.translate("matvec.ckks.mlir", config, output="matvec_program.py")
+source = fhelium_heir.translate("matvec.ckks.mlir", parameters, output="matvec_program.py")
 program = fhelium_heir.load_file("matvec_program.py")
 ```
 
-Pass the same `config`, `plan`, and `headroom_bits` given to `heir_options`; they determine the depth of each HEIR level. The command `python -m fhelium_heir translate matvec.ckks.mlir --config-file config.json -o matvec_program.py` performs the same translation for a configuration saved from `CkksConfig.dumps()`. A module written to a file is eligible for the disk cache of `fhelium.compile`; `fhelium_heir.load` returns a module translated in memory.
+Pass the same `parameters`, `plan`, and `headroom_bits` given to `heir_options`; they determine the chain basis of each HEIR level. The command `python -m fhelium_heir translate matvec.ckks.mlir --parameters-file parameters.json -o matvec_program.py` performs the same translation for a configuration saved from `CkksParameters.dumps()`. A module written to a file is eligible for the disk cache of `fhelium.compile`; `fhelium_heir.load` returns a module translated in memory.
 
 The translator evaluates the client and preprocessing functions of the HEIR module at translation time and emits:
 
 | Name | Content |
 | --- | --- |
-| `CONFIG`, `engine(device=None, **options)` | The configuration and an Engine for it; with `device`, `engine` also installs a secret key and a public key. |
+| `PARAMETERS`, `engine(device=None, **options)` | The configuration and an Engine for it; with `device`, `engine` also installs a secret key and a public key. |
 | `matvec(engine, arg0, ...)` | The server computation, compiled with `fhelium.compile`; `matvec.reference` is the Eager function. Arguments and results that HEIR types as tensors of ciphertexts are Python lists. |
-| `encrypt_arg<i>(engine, value, public_key=None)` | Packs argument `i` into HEIR's slot layout and encrypts it at the depth and scale of the server function's argument. |
+| `encrypt_arg<i>(engine, value, public_key=None)` | Packs argument `i` into HEIR's slot layout and encrypts it on the basis and at the scale of the server function's argument. |
 | `encrypt_zero<i>(engine, public_key=None, device=None)` | Encrypts a zero ciphertext that HEIR passes as an additional server argument. |
 | `decrypt_result<i>(engine, value, secret_key=None)` | Decrypts result `i` and gathers its elements from HEIR's slot layout. |
-| `create_keys(engine, secret_key=None, *, device=None)` | Adds the relinearization and rotation keys to `engine.keys` at the depths where the server computation uses them. |
+| `create_keys(engine, secret_key=None, *, device=None)` | Adds the relinearization and rotation keys to `engine.keys` for the chain bases on which the server computation uses them. |
 | `RELINEARIZATION_DEPTHS`, `ROTATIONS` | The key requirements read by `create_keys`; a HEIR rotation by $k$ is the FHElium step $-k$. |
 
-HEIR's preprocessed plaintexts become Tensor constants that the server function encodes at the depth and scale of each use. A layout of $R$ requested slots is repeated over all $N/2$ slots, which preserves HEIR's cyclic rotations over $R$ slots.
+HEIR's preprocessed plaintexts become Tensor constants that the server function encodes on the basis and at the scale of each use. A layout of $R$ requested slots is repeated over all $N/2$ slots, which preserves HEIR's cyclic rotations over $R$ slots.
 
 ## 4. Execute
 
@@ -91,15 +93,15 @@ The server needs only the public evaluation keys: build its Engine with `keys=en
 HEIR inserts `ckks.bootstrap` when a computation exceeds the level budget. Plan such a program with keyword arguments of `fhelium.bootstrap.plan`; `preset` names the profile.
 
 ```python
-config = fh.Preset.slots32768_scale40_depth29_boot13
+parameters = fh.Preset.slots32768_scale40_levels29_boot13
 plan = {"intermediate_weight": 48}
-options = fhelium_heir.heir_options(config, plan, parameter_file="params.yaml")
-print(options.depths)              # (16, 28)
+options = fhelium_heir.heir_options(parameters, plan, parameter_file="params.yaml")
+print(options.levels)              # (16, 28)
 # heir-opt ... as in step 2
-program = fhelium_heir.load("iterate.ckks.mlir", config, plan=plan)
+program = fhelium_heir.load("iterate.ckks.mlir", parameters, plan=plan)
 ```
 
-For a plan of source depth $s$ and output depth $b$, the depth range is $(b,s-1)$: HEIR's fresh and refreshed ciphertexts both start at depth $b$, and HEIR's target is configured to consume no levels in a bootstrap because the refresh raises into the configuration's bootstrap modulus segment. HEIR bootstraps level-0 ciphertexts, which can be products before their rescale; the translation rescales such a product from depth $s-1$ to $s$, switches other inputs to depth $s$, and switches the refreshed result to the depth that HEIR's type states. Each distinct bootstrap input scale has its own prepared refresh, listed in `BOOTSTRAP_INPUTS`:
+For source level $s$ and output level $b$, the exposed range is $(s+1,b)$. HEIR fresh and refreshed ciphertexts both start at its highest level, corresponding to FHElium level $b$. When HEIR bootstraps a pending product, the translator rescales it to level $s$ if this moves its scale toward the bootstrap input scale; other inputs are switched to the source basis. The refreshed result is switched to the level required by HEIR. Each distinct bootstrap input scale has its own prepared refresh, listed in `BOOTSTRAP_INPUTS`:
 
 ```python
 import fhelium.bootstrap as bootstrap
@@ -110,9 +112,9 @@ program.create_keys(engine, device="cuda:0")
 program.prepare_bootstrap(engine, device="cuda:0")
 ```
 
-## Depth and scale
+## Level and scale
 
-Every translated value carries an FHElium depth and an actual scale. A product has the product of its operands' scales, and a rescale from depth $d$ divides the scale by the configuration's rescale ratio $\rho_d$, which can differ from HEIR's nominal power of two. FHElium's additions require operands of equal actual scale, so the translator solves the encoding scale of each plaintext and the encryption scale of each input such that every addition in the program sees equal float64 scales; the solved scales are literals in the generated module. A level switch to a modulus that is a subset of the source basis keeps the scale; other switches use the configuration's default scale at the target depth.
+Every translated value carries the prime ids of its chain basis and an actual scale. A product has the product of its operands' scales, and a rescale from chain basis $B_d$ divides the scale by the configuration's rescale ratio $\rho_d$, which can differ from HEIR's nominal power of two. FHElium's additions require operands of equal actual scale, so the translator solves the encoding scale of each plaintext and the encryption scale of each input such that every addition in the program sees equal float64 scales; the solved scales are literals in the generated module. A level switch to a modulus that is a subset of the source basis keeps the scale; other switches use the configuration's default scale at the target level.
 
 ## Supported programs
 

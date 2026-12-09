@@ -11,6 +11,8 @@ from .ckks.codec._periodic import NativePrepareCompressedPlaintextImplementation
 from fhelium.backend.memory import TorchMemoryTransferImplementation
 from .distributed.operations import (
     TorchBroadcastImplementation,
+    TorchAllGatherImplementation,
+    TorchGatherImplementation,
     TorchCiphertextAllReduceImplementation,
     TorchProcessGroupQueryImplementation,
 )
@@ -86,12 +88,7 @@ def create_builtin_operation_registry(
         from .triton._weighted_sum import TritonWeightedSumImplementation
 
         weighted = (TritonWeightedSumImplementation(),)
-        generated = (
-            TritonFusionImplementation(),
-            TritonFusionImplementation(
-                name="triton-ntt-fused", include_ntt=True
-            ),
-        )
+        generated = (TritonFusionImplementation(),)
     return OperationImplementationRegistry(
         (
             *generated,
@@ -100,6 +97,8 @@ def create_builtin_operation_registry(
             TorchMemoryTransferImplementation(),
             TorchProcessGroupQueryImplementation(),
             TorchBroadcastImplementation(),
+            TorchAllGatherImplementation(),
+            TorchGatherImplementation(),
             TorchCiphertextAllReduceImplementation(),
             NativeRnsLinearImplementation(),
             NativeBatchSumImplementation(),

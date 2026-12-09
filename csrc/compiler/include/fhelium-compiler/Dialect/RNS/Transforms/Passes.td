@@ -8,20 +8,11 @@ include "mlir/Pass/PassBase.td"
 def FuseRns : Pass<"fhelium-fuse-rns", "::mlir::func::FuncOp"> {
   let summary = "Group RNS and NTT operations into generated-kernel regions";
   let description = [{
-    Within each window between key switches and the automorphism and ModDown
-    stages of lowered key switches, RNS and NTT operations
-    are scheduled in dependency order, preferring the earliest ready
-    operation that extends the current region. A region holds operations
-    on one prime basis; NTT transforms are anchors, at most `max-anchors`
-    per region, and a region with anchors keeps one batch shape across
-    its escaping results and transform inputs. Regions with arithmetic and at least `min-operations` operations (a
-    tensor product counts two) become `fhelium_rns.fused` operations whose `implementation` is
-    `triton-ntt-fused` with anchors and `triton-rns-fused` otherwise.
+    Operations are chosen one at a time among those whose operands exist, in program order. An open region takes the earliest ready operation that a generated kernel can evaluate and that reads one of the region's results, together with component selections and packs, when the Triton code generator plans the region within its capability and every planned kernel within the Montgomery-site limit selected by the `sites` option (72 by default); otherwise the region closes. An arithmetic operation that no region joins then joins, with the component selections and packs outside regions that produce its operands, the earliest region or group that reads one of their operands, when their operands are defined before that region's or group's last member, their other readers follow it and the plan admits them; otherwise it starts a group. Regions and groups of at least two arithmetic operations become `fhelium_rns.fused` operations of implementation `triton-fused`, and the operations take the chosen order. The cost provider registered with the context supplies the residue width and NTT algorithm of the plans; without one no region forms.
   }];
   let options = [
-    Option<"maxAnchors", "max-anchors", "int64_t", "8", "NTT transforms per region">,
-    Option<"minOperations", "min-operations", "int64_t", "2", "Computational operations of the smallest region">,
-    Option<"includeNtt", "include-ntt", "bool", "true", "Admit NTT transforms into regions">
+    Option<"sites", "sites", "int64_t", "72",
+           "Maximum Montgomery sites per generated kernel of a formed region">
   ];
   let statistics = [
     Statistic<"regions", "regions", "Fused regions">,

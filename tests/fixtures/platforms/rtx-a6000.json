@@ -1,0 +1,273 @@
+{
+  "format": "fhelium-platform-1",
+  "components": {
+    "sm_86-nvidia-rtx-a6000-300w": {
+      "identity": {
+        "backend": "cuda",
+        "architecture": "sm_86",
+        "name": "NVIDIA RTX A6000",
+        "power_limit_watts": 300.0
+      },
+      "compute": {
+        "class": "gpu",
+        "capabilities": {
+          "modmul": {
+            "int32": 1497965696519.6794,
+            "int64": 399609766023.7059
+          },
+          "launch_seconds": 1.2605439424514772e-06
+        },
+        "gpu": {
+          "multiprocessors": 84,
+          "clock_hz": 1899983853.3386328,
+          "sustained_clock_hz": 1635000000.0,
+          "max_clock_hz": 2100000000.0,
+          "warp_size": 32,
+          "max_warps_per_multiprocessor": 48,
+          "max_blocks_per_multiprocessor": 16,
+          "registers_per_multiprocessor": 65536,
+          "max_registers_per_thread": 255,
+          "shared_memory_per_multiprocessor": 102400,
+          "max_shared_memory_per_block": 101376,
+          "graph_node_seconds": 6.041600108146667e-07,
+          "block_seconds": 6.302083193077124e-10
+        },
+        "memory": "dram",
+        "caches": [
+          "l2"
+        ],
+        "copy_engines": 3
+      },
+      "memories": {
+        "l2": {
+          "kind": "cache",
+          "capacity_bytes": 6291456,
+          "read_bandwidth": 2529882308573.047,
+          "write_bandwidth": 2311335750258.4404,
+          "copy_bandwidth": 3072384000000.0,
+          "reuse_capacity_bytes": 6291456,
+          "latency_seconds": 1.3633333340597648e-07
+        }
+      },
+      "ports": {
+        "pcie": {
+          "kind": "pcie"
+        }
+      }
+    }
+  },
+  "nodes": {
+    "gpu0": {
+      "component": "sm_86-nvidia-rtx-a6000-300w",
+      "overrides": {}
+    },
+    "cpu0": {
+      "kind": "compute",
+      "compute": {
+        "class": "cpu",
+        "memory": "host0"
+      }
+    },
+    "host0": {
+      "kind": "memory",
+      "capacity_bytes": 540009418752,
+      "read_bandwidth": null,
+      "write_bandwidth": null,
+      "copy_bandwidth": null,
+      "reuse_capacity_bytes": null,
+      "latency_seconds": null,
+      "memory_kind": "host"
+    },
+    "rc0": {
+      "kind": "fabric",
+      "fabric": "pcie"
+    },
+    "gpu0.dram": {
+      "kind": "memory",
+      "capacity_bytes": 50899386368,
+      "read_bandwidth": 711864203209.5372,
+      "write_bandwidth": 713316998342.7046,
+      "copy_bandwidth": 684002595214.2134,
+      "reuse_capacity_bytes": null,
+      "latency_seconds": 2.9521874967031184e-07,
+      "memory_kind": "device"
+    }
+  },
+  "links": {
+    "gpu0.pcie--rc0": {
+      "source": "gpu0.dram",
+      "target": "rc0",
+      "kind": "pcie",
+      "latency_seconds": 0.0,
+      "capacity": {
+        "forward": null,
+        "reverse": null,
+        "total": null
+      }
+    },
+    "rc0--host0": {
+      "source": "rc0",
+      "target": "host0",
+      "kind": "pcie",
+      "latency_seconds": 0.0,
+      "capacity": {
+        "forward": null,
+        "reverse": null,
+        "total": null
+      }
+    },
+    "gpu0.ce-out": {
+      "source": "gpu0.dram",
+      "target": "gpu0.dram",
+      "kind": "copy-engine",
+      "owner": "gpu0",
+      "direction": "out",
+      "capacity": {
+        "forward": null,
+        "reverse": null,
+        "total": null
+      },
+      "latency_seconds": 0.0,
+      "serial": null
+    },
+    "gpu0.ce-in": {
+      "source": "gpu0.dram",
+      "target": "gpu0.dram",
+      "kind": "copy-engine",
+      "owner": "gpu0",
+      "direction": "in",
+      "capacity": {
+        "forward": null,
+        "reverse": null,
+        "total": null
+      },
+      "latency_seconds": 0.0,
+      "serial": null
+    },
+    "gpu0.p2p-write": {
+      "source": "gpu0.dram",
+      "target": "gpu0.dram",
+      "kind": "p2p-write",
+      "owner": "gpu0",
+      "direction": "in",
+      "capacity": {
+        "forward": null,
+        "reverse": null,
+        "total": null
+      },
+      "latency_seconds": 0.0
+    }
+  },
+  "routes": {
+    "gpu0.dram->host0": {
+      "path": [
+        "gpu0.ce-out",
+        "gpu0.pcie--rc0",
+        "rc0--host0"
+      ],
+      "modes": {
+        "pinned": {
+          "rate": 27069193635.669346
+        },
+        "pageable": {
+          "rate": 23292929799.458607
+        }
+      },
+      "fixed_seconds": 5.608684165054e-06
+    },
+    "host0->gpu0.dram": {
+      "path": [
+        "rc0--host0",
+        "gpu0.pcie--rc0",
+        "gpu0.ce-in"
+      ],
+      "modes": {
+        "pinned": {
+          "rate": 26819173508.290813
+        },
+        "pageable": {
+          "rate": 25325996757.455242
+        }
+      },
+      "fixed_seconds": 5.959273417829536e-06
+    }
+  },
+  "sources": {
+    "components.sm_86-nvidia-rtx-a6000-300w.identity.backend": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.identity.architecture": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.identity.name": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.identity.power_limit_watts": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.compute.class": "nominal",
+    "components.sm_86-nvidia-rtx-a6000-300w.compute.capabilities.modmul.int32": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.compute.capabilities.modmul.int64": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.compute.capabilities.launch_seconds": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.compute.gpu.multiprocessors": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.compute.gpu.clock_hz": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.compute.gpu.sustained_clock_hz": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.compute.gpu.max_clock_hz": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.compute.gpu.warp_size": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.compute.gpu.max_warps_per_multiprocessor": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.compute.gpu.max_blocks_per_multiprocessor": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.compute.gpu.registers_per_multiprocessor": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.compute.gpu.max_registers_per_thread": "nominal",
+    "components.sm_86-nvidia-rtx-a6000-300w.compute.gpu.shared_memory_per_multiprocessor": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.compute.gpu.max_shared_memory_per_block": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.compute.gpu.graph_node_seconds": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.compute.gpu.block_seconds": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.compute.memory": "nominal",
+    "components.sm_86-nvidia-rtx-a6000-300w.compute.caches": "nominal",
+    "components.sm_86-nvidia-rtx-a6000-300w.compute.copy_engines": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.memories.l2.kind": "nominal",
+    "components.sm_86-nvidia-rtx-a6000-300w.memories.l2.capacity_bytes": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.memories.l2.read_bandwidth": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.memories.l2.write_bandwidth": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.memories.l2.copy_bandwidth": "nominal",
+    "components.sm_86-nvidia-rtx-a6000-300w.memories.l2.reuse_capacity_bytes": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.memories.l2.latency_seconds": "class",
+    "components.sm_86-nvidia-rtx-a6000-300w.ports.pcie.kind": "nominal",
+    "nodes.gpu0.component": "nominal",
+    "nodes.cpu0.kind": "nominal",
+    "nodes.cpu0.compute.class": "nominal",
+    "nodes.cpu0.compute.memory": "nominal",
+    "nodes.host0.kind": "nominal",
+    "nodes.host0.capacity_bytes": "nominal",
+    "nodes.host0.read_bandwidth": "nominal",
+    "nodes.host0.write_bandwidth": "nominal",
+    "nodes.host0.copy_bandwidth": "nominal",
+    "nodes.host0.reuse_capacity_bytes": "nominal",
+    "nodes.host0.latency_seconds": "nominal",
+    "nodes.host0.memory_kind": "nominal",
+    "nodes.rc0.kind": "nominal",
+    "nodes.rc0.fabric": "nominal",
+    "nodes.gpu0.dram.kind": "nominal",
+    "nodes.gpu0.dram.capacity_bytes": "class",
+    "nodes.gpu0.dram.read_bandwidth": "class",
+    "nodes.gpu0.dram.write_bandwidth": "class",
+    "nodes.gpu0.dram.copy_bandwidth": "class",
+    "nodes.gpu0.dram.reuse_capacity_bytes": "nominal",
+    "nodes.gpu0.dram.latency_seconds": "class",
+    "nodes.gpu0.dram.memory_kind": "nominal",
+    "links.gpu0.pcie--rc0.source": "nominal",
+    "links.gpu0.pcie--rc0.target": "nominal",
+    "links.gpu0.pcie--rc0.kind": "nominal",
+    "links.gpu0.pcie--rc0.latency_seconds": "nominal",
+    "links.gpu0.pcie--rc0.capacity.forward": "nominal",
+    "links.gpu0.pcie--rc0.capacity.reverse": "nominal",
+    "links.gpu0.pcie--rc0.capacity.total": "nominal",
+    "links.rc0--host0.source": "nominal",
+    "links.rc0--host0.target": "nominal",
+    "links.rc0--host0.kind": "nominal",
+    "links.rc0--host0.latency_seconds": "nominal",
+    "links.rc0--host0.capacity.forward": "nominal",
+    "links.rc0--host0.capacity.reverse": "nominal",
+    "links.rc0--host0.capacity.total": "nominal",
+    "routes.gpu0.dram->host0.path": "nominal",
+    "routes.gpu0.dram->host0.modes.pinned.rate": "class",
+    "routes.gpu0.dram->host0.modes.pageable.rate": "class",
+    "routes.gpu0.dram->host0.fixed_seconds": "class",
+    "routes.host0->gpu0.dram.path": "nominal",
+    "routes.host0->gpu0.dram.modes.pinned.rate": "class",
+    "routes.host0->gpu0.dram.modes.pageable.rate": "class",
+    "routes.host0->gpu0.dram.fixed_seconds": "class"
+  }
+}

@@ -37,7 +37,7 @@ Under `fc.compile`, capture records a named request as the `implementation` attr
 import fhelium as fh
 from fhelium.eager import Engine
 
-engine = Engine(fh.Preset.slots8192_scale40_depth7, ntt_backend="radix2_indexed")
+engine = Engine(fh.Preset.slots8192_scale40_levels7, ntt_backend="radix2_indexed")
 ```
 
 The NTT policy selects the transform algorithm used by the NTT tables and kernels of every device the Engine uses, in Eager and in compiled functions of that Engine. [Choose an NTT implementation](choose-ntt-implementation.md) measures the compatible policies.

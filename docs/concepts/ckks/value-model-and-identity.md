@@ -11,7 +11,7 @@ classDiagram
     class Plaintext {
       message or data
       representation
-      depth
+      prime_ids
       scale
       polynomial_domain
       modulus_basis
@@ -21,7 +21,7 @@ classDiagram
       data and optional implicit_data
       compression_layout
       ring_dimension
-      depth and scale
+      scale
       prime_ids
       polynomial_domain
       modulus_basis
@@ -29,7 +29,6 @@ classDiagram
     }
     class Ciphertext {
       data
-      depth
       scale
       prime_ids
       polynomial_domain
@@ -52,7 +51,7 @@ mindmap
   root((Value description))
     CKKS value state
       concrete type and tensor topology
-      depth scale prime IDs
+      scale and prime IDs
       plaintext representation where applicable
       polynomial domain and residue representation
       Q or QP modulus basis
@@ -68,7 +67,7 @@ mindmap
 These dimensions contribute independently:
 
 - polynomial domain and residue representation are separate coordinates;
-- modulus basis and depth are separate coordinates;
+- the Q basis (`prime_ids`) and the Q/QP modulus basis are separate coordinates;
 - device movement preserves cryptographic meaning;
 - shape compatibility also requires compatible CKKS parameters and prime IDs;
 - rotation-key compatibility includes the normalized rotation step.
@@ -95,13 +94,13 @@ Ciphertext batch_shape     = data.shape[1:-2]
 
 An empty `batch_shape` preserves the original unbatched layouts. `(1,)` is a real singleton batch and is never silently squeezed. Empty batch extents are invalid.
 
-All members of one value share depth, scale, polynomial domain, modulus basis, dtype, component count, and RNS row identity. Their tensor fields also share one physical placement. Ciphertext members must have a compatible external encryption-key relation. The application retains parameter and key-lineage provenance.
+All members of one value share scale, polynomial domain, modulus basis, dtype, component count, and RNS row identity. Their tensor fields also share one physical placement. Ciphertext members must have a compatible external encryption-key relation. The application retains parameter and key-lineage provenance.
 
 Message batch axes represent independent local messages. Ciphertext components, RNS limbs, hybrid-decomposition digits, packed slots, distributed ranks, and placement metadata retain their own structural roles.
 
 `select_batch` and `unbind_batch` return storage-sharing views. `stack_batch` is a named allocating copy for compatible existing values.
 
-Two-operand arithmetic broadcasts batch shapes. For ciphertext addition, subtraction and multiplication, and for the addition or multiplication of a ciphertext and an ordinary or compressed plaintext, the two batch shapes combine as in `torch.broadcast_shapes`: they are right-aligned, an axis that is missing or has size one repeats the operand along that axis, and other axes have equal extents. The result has the broadcast batch shape. A batch `[16, 8]` thus combines with `[16, 1]`, `[8]` and `[]`, and `[16]` is incompatible with it. Component, limb and coefficient axes do not broadcast. Repeated operand members are read from their existing storage. An in-place operation writes into its left operand, which therefore already has the broadcast batch shape. Depth, scale and prime rows are properties of the whole value, so broadcasting determines only which members are combined and leaves the operand state requirements unchanged.
+Two-operand arithmetic broadcasts batch shapes. For ciphertext addition, subtraction and multiplication, and for the addition or multiplication of a ciphertext and an ordinary or compressed plaintext, the two batch shapes combine as in `torch.broadcast_shapes`: they are right-aligned, an axis that is missing or has size one repeats the operand along that axis, and other axes have equal extents. The result has the broadcast batch shape. A batch `[16, 8]` thus combines with `[16, 1]`, `[8]` and `[]`, and `[16]` is incompatible with it. Component, limb and coefficient axes do not broadcast. Repeated operand members are read from their existing storage. An in-place operation writes into its left operand, which therefore already has the broadcast batch shape. Level, scale and prime rows are properties of the whole value, so broadcasting determines only which members are combined and leaves the operand state requirements unchanged.
 
 ## Plaintext owns one representation
 
@@ -116,11 +115,11 @@ A `Plaintext` contains exactly one active representation:
 
 The complete plaintext and ciphertext transition graphs, strict source-state preconditions, and operation-oriented preparation equivalences are defined in [Value-state transitions](value-state-transitions.md). Decryption names its bounded tail-Q binary64 reconstruction `approximate_coefficients`. Exact integer-coefficient output requires an exact reconstruction operation with its own numerical contract.
 
-If the same semantic weight is needed in two operation states or at two depths, the application creates two distinct values. Each `Plaintext` owns one active representation and depth.
+If the same semantic weight is needed in two operation states or on two bases, the application creates two distinct values. Each `Plaintext` owns one active representation and basis.
 
 ## Compressed plaintext represents a structured RNS layout
 
-`CompressedPlaintext` stores a losslessly expandable polynomial or NTT layout. Its compact Tensor has axes `[*batch, limb, unique_index]`; the expanded final extent is `ring_dimension`. It retains the plaintext's depth, actual scale, domain, basis, residue representation, and prime IDs.
+`CompressedPlaintext` stores a losslessly expandable polynomial or NTT layout. Its compact Tensor has axes `[*batch, limb, unique_index]`; the expanded final extent is `ring_dimension`. It retains the plaintext's actual scale, domain, basis, residue representation, and prime IDs.
 
 | Compression layout | Expansion along the polynomial or NTT axis |
 | --- | --- |
@@ -170,7 +169,7 @@ Compatibility includes stored structure, arithmetic state, and application-owned
 graph LR
     A[type dtype tensor ndim]
     B[ring extent dtype device]
-    C[depth prime IDs modulus basis]
+    C[prime IDs and modulus basis]
     D[polynomial domain residue representation components]
     E[actual scale and stored key specialization]
     F[application parameter provenance and key relation]
@@ -181,11 +180,11 @@ graph LR
 
 For example:
 
-- addition requires compatible two- or three-component layouts, depth, active rows, polynomial domain, modulus basis, residue representation, and scale;
+- addition requires compatible two- or three-component layouts, prime rows, polynomial domain, modulus basis, residue representation, and scale;
 - multiplication requires two two-component NTT/Montgomery ciphertexts;
 - relinearization requires three components and a compatible relinearization key;
 - rotation requires a two-component ciphertext and a key for the requested normalized step;
-- rescale accepts coefficient/standard or NTT/Montgomery residues, requires every expected active row for the Q or QP modulus basis and another legal depth, preserves the selected arithmetic state, and records the actual scale quotient.
+- rescale accepts coefficient/standard or NTT/Montgomery residues, requires the rows of a Q basis (followed by the auxiliary rows for QP) and a target basis that drops at least one prime, preserves the selected arithmetic state, and records the actual scale quotient.
 
 The caller remains responsible for the mathematical relationship among the chosen configuration, values, and keys. These objects carry no parameter-set identity for FHElium to compare.
 
@@ -206,7 +205,7 @@ When diagnosing a mismatch, inspect the complete state:
 
 ```text
 type
-depth and scale
+scale
 prime_ids
 plaintext representation
 polynomial domain

@@ -11,7 +11,7 @@ void launch_forward_ntt_montgomery_indexed_cuda(
     const torch::Tensor rns_params) {
   // Retrieve the device index, then set the corresponding device and stream.
   auto device_id = a.device().index();
-  cudaSetDevice(device_id);
+  fhelium::gpu::set_device(device_id);
 
   // Use a preallocated pytorch stream.
   auto stream = at::cuda::getCurrentCUDAStream(device_id);
@@ -33,9 +33,25 @@ void launch_forward_ntt_montgomery_indexed_cuda(
   const auto params_acc = FHELIUM_CUDA_ACCESSOR32(rns_params, scalar_t, 2);
 
   for (int i = 0; i < logN; ++i) {
-    forward_ntt_indexed_stage_kernel<scalar_t>
-        <<<dim_grid, dim_block, 0, stream>>>(
-            a_acc, even_acc, odd_acc, forward_twiddles_acc, params_acc, i);
+    fhelium_launch(
+        forward_ntt_indexed_stage_kernel<scalar_t>,
+        dim_grid,
+        dim_block,
+        0,
+        stream,
+        [&](fhelium::describe::Work& work) {
+          describe_ntt_stages(work,
+                              a_acc,
+                              1,
+                              forward_twiddles_acc.data(),
+                              int64_t{a.size(2)} / 2);
+        },
+        a_acc,
+        even_acc,
+        odd_acc,
+        forward_twiddles_acc,
+        params_acc,
+        i);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 }

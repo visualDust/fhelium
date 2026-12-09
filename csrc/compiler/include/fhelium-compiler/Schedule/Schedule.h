@@ -122,6 +122,9 @@ struct Instruction {
   // live, and a collective issued on a communication stream.
   std::vector<int64_t> keeps;
   bool side = false;
+  // The program step whose operation the instruction translates (the line of
+  // a `step` file location, see `instantiate`), -1 for none.
+  int64_t step = -1;
 };
 
 struct BufferSpec {

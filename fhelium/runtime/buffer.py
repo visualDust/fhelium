@@ -104,6 +104,11 @@ class CopyHandle:
         self._source_tensors = source_tensors
         self._bytes_copied = int(bytes_copied)
         self._target_token = target_token
+        # An event recorded during CUDA stream capture cannot be queried; its
+        # copy is a node of the captured graph and never runs on the stream.
+        self._captured = (
+            event is not None and torch.cuda.is_current_stream_capturing()
+        )
 
     @property
     def event(self) -> torch.cuda.Event | None:
@@ -129,6 +134,8 @@ class CopyHandle:
         if self._event is None:
             self._source_tensors = ()
             return True
+        if self._captured:
+            return not torch.cuda.is_current_stream_capturing()
         complete = bool(self._event.query())
         if complete:
             self._source_tensors = ()

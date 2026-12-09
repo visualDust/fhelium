@@ -255,6 +255,7 @@ class ScheduleFunction:
         self._floats = tuple(i for i, k in enumerate(kinds) if k == "float")
         self._direct = all(kind == "buffer" for kind, _ in schedule.outputs)
         self._python = schedule.python_calls
+        _FUNCTIONS.add(self)
 
     def with_materials(
         self, materials: Mapping[str, object]
@@ -664,6 +665,17 @@ def shared_arena(device: int) -> Any:
         arena = _classes().Arena(device)
         _SHARED_ARENAS[device] = weakref.ref(arena)
     return arena
+
+
+_FUNCTIONS: weakref.WeakSet[ScheduleFunction] = weakref.WeakSet()
+
+
+def detach_returned_outputs() -> None:
+    """Move the outputs of schedule executions that callers still reference out of Runner-owned storage and the shared arenas, as the next execution of each Runner would."""
+    for function in list(_FUNCTIONS):
+        for runner in (function._runner, function._private):
+            if runner is not None:
+                runner.detach_outputs()
 
 
 def compiled_execution_bytes(device: int) -> int:

@@ -4,7 +4,7 @@
 
 ## Why it is needed
 
-Ciphertext operators in Python (`+`, `-`, `*`, `roll`, `sum`) and capture of operator code record `fhelium_logical` operations, which state the slot arithmetic without CKKS management. A ciphertext product leaves three components at scale $\Delta_a\Delta_b$; it must be relinearized before a rotation and rescaled before the scale grows past the modulus, and operands of an addition must share depth and actual scale. Placing these steps eagerly after each product spends one key switch and one rescale per product. The lazy rule defers them: products summed before their next use are relinearized and rescaled once on the sum, and a rotation of a product sum relinearizes without rescaling. Without the pass, `fhelium-lower-logical-to-ckks` cannot lower logical operations, because their operands are not in the state the CKKS operations require.
+Ciphertext operators in Python (`+`, `-`, `*`, `roll`, `sum`) and capture of operator code record `fhelium_logical` operations, which state the slot arithmetic without CKKS management. A ciphertext product leaves three components at scale $\Delta_a\Delta_b$; it must be relinearized before a rotation and rescaled before the scale grows past the modulus, and operands of an addition must share basis and actual scale. Placing these steps eagerly after each product spends one key switch and one rescale per product. The lazy rule defers them: products summed before their next use are relinearized and rescaled once on the sum, and a rotation of a product sum relinearizes without rescaling. Without the pass, `fhelium-lower-logical-to-ckks` cannot lower logical operations, because their operands are not in the state the CKKS operations require.
 
 ## Transformation rules
 
@@ -12,9 +12,9 @@ The pass visits operations in program order. A value that no logical operation p
 
 | Operation | Operands are given | Result state |
 | --- | --- | --- |
-| Ciphertext × ciphertext `multiply` | Both ready, then aligned in depth only | 3 components, NTT/Montgomery, scale $\Delta_a\Delta_b$, rescale pending |
+| Ciphertext × ciphertext `multiply` | Both ready, then aligned in basis only | 3 components, NTT/Montgomery, scale $\Delta_a\Delta_b$, rescale pending |
 | `add`, `subtract` of two ciphertexts with equal managed state | As they are | State of the operands |
-| `add`, `subtract` of two ciphertexts with different state | Both ready, then aligned in depth and actual scale | Ready |
+| `add`, `subtract` of two ciphertexts with different state | Both ready, then aligned in basis and actual scale | Ready |
 | `roll` by a nonzero step, `sum` | Relinearized; a pending rescale stays (a written source is made ready) | Pending rescale of the source |
 | `roll` by a multiple of the slot count, `negate`, integer `multiply_scalar` | As it is | State of the source |
 | Tensor `add`/`subtract`, real `add_scalar` | Ready | Ready |
@@ -22,13 +22,13 @@ The pass visits operations in program order. A value that no logical operation p
 
 A non-logical operation or the function return that uses a managed value receives it materialized: a three-component value whose logical type had two components is relinearized with the pending rescale fused into the relinearization; otherwise a pending rescale is applied. The materialized value replaces the managed value for later uses.
 
-Alignment of two ready operands at depths $d_a \le d_b$ (the left operand moves when the depths agree) uses `planAlignment`. When $d_a < d_b$ and `mod_switch` to $d_b$ yields $\Delta_b$, or only depths are aligned, the moving operand is mod-switched. Otherwise the target depth is $t = d_b$ if $d_a < d_b$ and $t = d_b + 1$ if they agree; at equal depths the other operand is also mod-switched to $t$. The moving operand is mod-switched to $t-1$ if needed, multiplied by the integer
+Alignment of two ready operands on chain bases $B_{d_a}$ and $B_{d_b}$ with $d_a \le d_b$ (the left operand moves when the bases agree) uses `planAlignment`. When $d_a < d_b$ and `mod_switch` to $B_{d_b}$ yields $\Delta_b$, or only bases are aligned, the moving operand is mod-switched. Otherwise the target position is $t = d_b$ if $d_a < d_b$ and $t = d_b + 1$ if they agree; on equal bases the other operand is also mod-switched to $B_t$. The moving operand is mod-switched to $B_{t-1}$ if needed, multiplied by the integer
 
 $$
 m = \operatorname{round}\!\left(\frac{\Delta_b \, \rho_{t-1}}{\Delta_a}\right),
 $$
 
-rescaled to $t$, and recorded at $\Delta_b$ with `reinterpret_scale` when its computed scale $\Delta_a m / \rho_{t-1}$ differs. Alignment fails when the chain has no depth $t$ or when $m$ rounds to zero.
+rescaled to $B_t$, and recorded at $\Delta_b$ with `reinterpret_scale` when its computed scale $\Delta_a m / \rho_{t-1}$ differs. Alignment fails when the chain has no basis $B_t$ or when $m$ rounds to zero.
 
 With `explicit=true`, written `relinearize` and `rescale` operations with default key-switch options and nearest rounding become pending state of their source instead of operations, and written `add`, `subtract`, `negate`, `multiply_integer_scalar` and `rotate` follow the same rule; erased written steps are reinserted where the rule applies them.
 

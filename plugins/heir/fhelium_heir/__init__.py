@@ -19,7 +19,7 @@ import types
 from typing import Any
 
 from ._heir import HEIR_NIGHTLY, UnsupportedProgram
-from ._options import HeirOptions, depth_range, heir_options
+from ._options import HeirOptions, level_range, heir_options
 from ._syntax import ParseError
 from ._translate import translate_text
 
@@ -36,7 +36,7 @@ def _text(source: str | os.PathLike[str]) -> str:
 
 def translate(
     source: str | os.PathLike[str],
-    config: Any = None,
+    parameters: Any = None,
     *,
     plan: Mapping[str, Any] | None = None,
     headroom_bits: float = 20.0,
@@ -45,12 +45,12 @@ def translate(
 ) -> str:
     """Return the FHElium module source for a HEIR CKKS module.
 
-    ``source`` is a path or the generic-form text of the module. ``config`` is the :class:`fhelium.CkksConfig` or :class:`fhelium.Preset` that HEIR planned for (see :func:`heir_options`); without it the module's own scheme parameters must form an FHElium suffix chain. ``config``, ``plan`` and ``headroom_bits`` must be those given to :func:`heir_options`, which determine the depth of each HEIR level. ``plan`` holds keyword arguments of :func:`fhelium.bootstrap.plan` (``preset`` names the profile) and is required when the module bootstraps. ``compile=False`` leaves the server function undecorated. The source is also written to ``output`` when given.
+    ``source`` is a path or the generic-form text of the module. ``parameters`` is the :class:`fhelium.CkksParameters` or :class:`fhelium.Preset` that HEIR planned for (see :func:`heir_options`); without it the module's own scheme parameters must form an FHElium suffix chain. ``parameters``, ``plan`` and ``headroom_bits`` must be those given to :func:`heir_options`, which determine the level of each HEIR level. ``plan`` holds keyword arguments of :func:`fhelium.bootstrap.plan` (``preset`` names the profile) and is required when the module bootstraps. ``compile=False`` leaves the server function undecorated. The source is also written to ``output`` when given.
     """
 
     text = translate_text(
         _text(source),
-        config,
+        parameters,
         plan=plan,
         headroom_bits=headroom_bits,
         compile=compile,
@@ -77,7 +77,7 @@ def _module(text: str, name: str, path: str | None) -> types.ModuleType:
 
 def load(
     source: str | os.PathLike[str],
-    config: Any = None,
+    parameters: Any = None,
     *,
     plan: Mapping[str, Any] | None = None,
     headroom_bits: float = 20.0,
@@ -90,7 +90,11 @@ def load(
     """
 
     text = translate(
-        source, config, plan=plan, headroom_bits=headroom_bits, compile=compile
+        source,
+        parameters,
+        plan=plan,
+        headroom_bits=headroom_bits,
+        compile=compile,
     )
     return _module(text, name, None)
 
@@ -108,7 +112,7 @@ def load_file(
 
 def compile_source(
     source: str | os.PathLike[str],
-    config: Any,
+    parameters: Any,
     *,
     plan: Mapping[str, Any] | None = None,
     heir_opt: str | os.PathLike[str] | None = None,
@@ -117,7 +121,7 @@ def compile_source(
     output: str | os.PathLike[str] | None = None,
     name: str = "heir_program",
 ) -> types.ModuleType:
-    """Run ``heir-opt`` on an MLIR program for ``config`` and ``plan`` and load the translation.
+    """Run ``heir-opt`` on an MLIR program for ``parameters`` and ``plan`` and load the translation.
 
     ``source`` is a path or MLIR text with ``secret.secret`` arguments. ``heir_opt`` defaults to ``heir-opt`` on ``PATH``. With ``output``, the generated source is written there and imported from that file.
     """
@@ -128,15 +132,15 @@ def compile_source(
     if executable is None:
         raise FileNotFoundError("heir-opt was not found; pass heir_opt=...")
     with tempfile.TemporaryDirectory(prefix="fhelium-heir-") as directory:
-        parameters = Path(directory, "params.yaml")
+        parameter_path = Path(directory, "params.yaml")
         options = heir_options(
-            config,
+            parameters,
             plan,
-            parameter_file=str(parameters),
+            parameter_file=str(parameter_path),
             pipeline_options=pipeline_options,
             headroom_bits=headroom_bits,
         )
-        parameters.write_text(options.parameters)
+        parameter_path.write_text(options.parameters)
         program = Path(directory, "program.mlir")
         program.write_text(_text(source))
         completed = subprocess.run(
@@ -148,7 +152,7 @@ def compile_source(
     if completed.returncode != 0:
         raise RuntimeError(f"heir-opt failed:\n{completed.stderr}")
     text = translate_text(
-        completed.stdout, config, plan=plan, headroom_bits=headroom_bits
+        completed.stdout, parameters, plan=plan, headroom_bits=headroom_bits
     )
     if output is not None:
         Path(output).write_text(text)
@@ -162,7 +166,7 @@ __all__ = [
     "ParseError",
     "UnsupportedProgram",
     "compile_source",
-    "depth_range",
+    "level_range",
     "heir_options",
     "load",
     "load_file",

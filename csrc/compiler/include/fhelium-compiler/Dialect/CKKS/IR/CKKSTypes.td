@@ -28,14 +28,16 @@ def CKKS_CiphertextType : CKKS_Type<"Ciphertext", "ciphertext"> {
   let summary = "CKKS ciphertext with its value state";
   let description = [{
     A value of `batch_shape` holds one ciphertext per batch index, all
-    sharing this state. Its residues are modulo the Q basis of `depth`,
-    followed for `modulus_basis = QP` by the P rows of the key switch that
-    produced it. `scale` is the actual scale $\Delta$ of the value. Depth
-    `-1` and scale `0` denote a depth and a scale that are not assigned yet.
+    sharing this state. Its residues are modulo the primes of the Q basis
+    `prime_ids` of the module's prime pool, followed for
+    `modulus_basis = QP` by the pool primes outside every chain basis. The
+    type lists only the Q basis; an Eager QP value lists every row in its
+    `prime_ids`. `scale` is the actual scale $\Delta$ of the value. An
+    empty `prime_ids` and scale `0` denote a basis and a scale that are not
+    assigned yet.
   }];
   let parameters = (ins
-    "ChainAttr":$chain,
-    "int64_t":$depth,
+    CKKS_IntegersParameter:$prime_ids,
     "::mlir::FloatAttr":$scale,
     EnumParameter<CKKS_Domain>:$domain,
     EnumParameter<CKKS_Residues>:$residues,
@@ -45,28 +47,30 @@ def CKKS_CiphertextType : CKKS_Type<"Ciphertext", "ciphertext"> {
   );
   let skipDefaultBuilders = 1;
   let builders = [
-    TypeBuilderWithInferredContext<(ins "ChainAttr":$chain, "int64_t":$depth,
+    TypeBuilderWithInferredContext<(ins
+        "::llvm::ArrayRef<int64_t>":$prime_ids,
         "::mlir::FloatAttr":$scale, "Domain":$domain, "Residues":$residues,
         "int64_t":$components,
         CArg<"ModulusBasis", "ModulusBasis::Q">:$modulus_basis,
         CArg<"::llvm::ArrayRef<int64_t>", "{}">:$batch_shape), [{
-      return $_get(chain.getContext(), chain, depth, scale, domain, residues,
+      return $_get(scale.getContext(), prime_ids, scale, domain, residues,
                    components, modulus_basis, batch_shape);
     }]>,
-    TypeBuilder<(ins "ChainAttr":$chain, "int64_t":$depth,
+    TypeBuilder<(ins "::llvm::ArrayRef<int64_t>":$prime_ids,
         "::mlir::FloatAttr":$scale, "Domain":$domain, "Residues":$residues,
         "int64_t":$components,
         CArg<"ModulusBasis", "ModulusBasis::Q">:$modulus_basis,
         CArg<"::llvm::ArrayRef<int64_t>", "{}">:$batch_shape), [{
-      return $_get($_ctxt, chain, depth, scale, domain, residues,
+      return $_get($_ctxt, prime_ids, scale, domain, residues,
                    components, modulus_basis, batch_shape);
     }]>
   ];
   let assemblyFormat = "`<` struct(params) `>`";
   let extraClassDeclaration = [{
     double getScaleValue() const { return getScale().getValueAsDouble(); }
-    /// The same value at `depth` with actual scale `scale`.
-    CiphertextType withDepth(int64_t depth, ::mlir::FloatAttr scale) const;
+    /// The same value on the Q basis `primeIds` with actual scale `scale`.
+    CiphertextType withBasis(::llvm::ArrayRef<int64_t> primeIds,
+                             ::mlir::FloatAttr scale) const;
     CiphertextType withScale(::mlir::FloatAttr scale) const;
     /// The value in `domain`: NTT values hold Montgomery residues,
     /// coefficient values standard residues.
@@ -79,12 +83,12 @@ def CKKS_PlaintextType : CKKS_Type<"Plaintext", "plaintext"> {
   let summary = "CKKS plaintext with its value state";
   let description = [{
     An `integer_coefficients` plaintext holds the integers of $m(X)$ before
-    RNS reduction; an `rns` plaintext holds residues modulo the basis of
-    `depth` and `modulus_basis`.
+    RNS reduction for the Q basis `prime_ids`; an `rns` plaintext holds
+    residues modulo `prime_ids` and, for `modulus_basis = QP`, the pool
+    primes outside every chain basis.
   }];
   let parameters = (ins
-    "ChainAttr":$chain,
-    "int64_t":$depth,
+    CKKS_IntegersParameter:$prime_ids,
     "::mlir::FloatAttr":$scale,
     EnumParameter<CKKS_Encoding>:$encoding,
     EnumParameter<CKKS_Domain>:$domain,
@@ -94,27 +98,29 @@ def CKKS_PlaintextType : CKKS_Type<"Plaintext", "plaintext"> {
   );
   let skipDefaultBuilders = 1;
   let builders = [
-    TypeBuilderWithInferredContext<(ins "ChainAttr":$chain, "int64_t":$depth,
+    TypeBuilderWithInferredContext<(ins
+        "::llvm::ArrayRef<int64_t>":$prime_ids,
         "::mlir::FloatAttr":$scale, "Encoding":$encoding, "Domain":$domain,
         "Residues":$residues,
         CArg<"ModulusBasis", "ModulusBasis::Q">:$modulus_basis,
         CArg<"::llvm::ArrayRef<int64_t>", "{}">:$batch_shape), [{
-      return $_get(chain.getContext(), chain, depth, scale, encoding, domain,
+      return $_get(scale.getContext(), prime_ids, scale, encoding, domain,
                    residues, modulus_basis, batch_shape);
     }]>,
-    TypeBuilder<(ins "ChainAttr":$chain, "int64_t":$depth,
+    TypeBuilder<(ins "::llvm::ArrayRef<int64_t>":$prime_ids,
         "::mlir::FloatAttr":$scale, "Encoding":$encoding, "Domain":$domain,
         "Residues":$residues,
         CArg<"ModulusBasis", "ModulusBasis::Q">:$modulus_basis,
         CArg<"::llvm::ArrayRef<int64_t>", "{}">:$batch_shape), [{
-      return $_get($_ctxt, chain, depth, scale, encoding, domain, residues,
-                   modulus_basis, batch_shape);
+      return $_get($_ctxt, prime_ids, scale, encoding, domain,
+                   residues, modulus_basis, batch_shape);
     }]>
   ];
   let assemblyFormat = "`<` struct(params) `>`";
   let extraClassDeclaration = [{
     double getScaleValue() const { return getScale().getValueAsDouble(); }
-    PlaintextType withDepth(int64_t depth, ::mlir::FloatAttr scale) const;
+    PlaintextType withBasis(::llvm::ArrayRef<int64_t> primeIds,
+                            ::mlir::FloatAttr scale) const;
     PlaintextType withScale(::mlir::FloatAttr scale) const;
   }];
 }
@@ -129,8 +135,7 @@ def CKKS_CompressedPlaintextType
     $N/U$ apart over a per-row implicit value.
   }];
   let parameters = (ins
-    "ChainAttr":$chain,
-    "int64_t":$depth,
+    CKKS_IntegersParameter:$prime_ids,
     "::mlir::FloatAttr":$scale,
     EnumParameter<CKKS_Domain>:$domain,
     EnumParameter<CKKS_Residues>:$residues,

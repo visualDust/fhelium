@@ -17,7 +17,7 @@ void launch_forward_ntt_to_montgomery_indexed_inplace_cuda(
   const auto params_acc = FHELIUM_CUDA_ACCESSOR32(rns_params, scalar_t, 2);
   // Retrieve device idx and stream.
   auto device_id = a.device().index();
-  cudaSetDevice(device_id);
+  fhelium::gpu::set_device(device_id);
 
   // Use a preallocated pytorch stream.
   auto stream = at::cuda::getCurrentCUDAStream(device_id);
@@ -42,15 +42,40 @@ void launch_forward_ntt_to_montgomery_indexed_inplace_cuda(
       FHELIUM_CUDA_ACCESSOR32(forward_twiddles, scalar_t, 3);
 
   // Convert the source residues to Montgomery representation.
-  ntt_to_montgomery_inplace_kernel<scalar_t>
-      <<<to_montgomery_grid, dim_block, 0, stream>>>(a_acc, params_acc);
+  fhelium_launch(
+      ntt_to_montgomery_inplace_kernel<scalar_t>,
+      to_montgomery_grid,
+      dim_block,
+      0,
+      stream,
+      [&](fhelium::describe::Work& work) {
+        describe_coefficients(work, a_acc, 1);
+      },
+      a_acc,
+      params_acc);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   // ntt.
   for (int i = 0; i < logN; ++i) {
-    forward_ntt_indexed_stage_kernel<scalar_t>
-        <<<dim_grid_ntt, ntt_block, 0, stream>>>(
-            a_acc, even_acc, odd_acc, forward_twiddles_acc, params_acc, i);
+    fhelium_launch(
+        forward_ntt_indexed_stage_kernel<scalar_t>,
+        dim_grid_ntt,
+        ntt_block,
+        0,
+        stream,
+        [&](fhelium::describe::Work& work) {
+          describe_ntt_stages(work,
+                              a_acc,
+                              1,
+                              forward_twiddles_acc.data(),
+                              int64_t{a.size(2)} / 2);
+        },
+        a_acc,
+        even_acc,
+        odd_acc,
+        forward_twiddles_acc,
+        params_acc,
+        i);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 }
@@ -65,7 +90,7 @@ void launch_forward_ntt_to_montgomery_indexed_out_cuda(
     const torch::Tensor rns_params) {
   const auto params_acc = FHELIUM_CUDA_ACCESSOR32(rns_params, scalar_t, 2);
   auto device_id = a.device().index();
-  cudaSetDevice(device_id);
+  fhelium::gpu::set_device(device_id);
 
   auto stream = at::cuda::getCurrentCUDAStream(device_id);
 
@@ -90,15 +115,40 @@ void launch_forward_ntt_to_montgomery_indexed_out_cuda(
   // First stage is src -> out, so functional standard-to-Montgomery NTT avoids
   // cloning the source ciphertext shard before the subsequent in-place NTT
   // stages.
-  ntt_to_montgomery_out_kernel<scalar_t>
-      <<<to_montgomery_grid, dim_block, 0, stream>>>(
-          out_acc, a_acc, params_acc);
+  fhelium_launch(
+      ntt_to_montgomery_out_kernel<scalar_t>,
+      to_montgomery_grid,
+      dim_block,
+      0,
+      stream,
+      [&](fhelium::describe::Work& work) {
+        describe_coefficients(work, out_acc, 1, a_acc.data());
+      },
+      out_acc,
+      a_acc,
+      params_acc);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   for (int i = 0; i < logN; ++i) {
-    forward_ntt_indexed_stage_kernel<scalar_t>
-        <<<dim_grid_ntt, ntt_block, 0, stream>>>(
-            out_acc, even_acc, odd_acc, forward_twiddles_acc, params_acc, i);
+    fhelium_launch(
+        forward_ntt_indexed_stage_kernel<scalar_t>,
+        dim_grid_ntt,
+        ntt_block,
+        0,
+        stream,
+        [&](fhelium::describe::Work& work) {
+          describe_ntt_stages(work,
+                              out_acc,
+                              1,
+                              forward_twiddles_acc.data(),
+                              int64_t{a.size(2)} / 2);
+        },
+        out_acc,
+        even_acc,
+        odd_acc,
+        forward_twiddles_acc,
+        params_acc,
+        i);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 }

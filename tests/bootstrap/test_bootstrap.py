@@ -1,4 +1,4 @@
-"""Bootstrap depth placement and message recovery on a small ring."""
+"""Bootstrap basis placement and message recovery on a small ring."""
 
 from __future__ import annotations
 
@@ -14,14 +14,14 @@ from fhelium.eager import Engine
 
 
 def _small_engine() -> Engine:
-    config = fh.CkksConfig.catalog_suffix_chain(
-        logN=12,
-        scale_bits=40,
-        depth=20,
-        p_count=4,
-        enforce_security_budget=False,
+    parameters = fh.assemble_chain(
+        ring=fh.Ring(logN=12, enforce_security_budget=False),
+        rescales=(40,) * 20,
+        terminal=40,
+        auxiliary=(4, 60),
+        scale=2.0**40,
     )
-    return Engine(config, allow_automatic_key_generation=False)
+    return Engine(parameters, allow_automatic_key_generation=False)
 
 
 def _message(engine: Engine) -> torch.Tensor:
@@ -40,7 +40,7 @@ def test_encapsulated_bootstrap_refreshes_message() -> None:
     keys = bootstrap.create_evaluation_keys(engine, plan, secret_key)
     values = _message(engine)
     ciphertext = engine.encrypt_message(
-        values, public_key, depth=plan.source_depth
+        values, public_key, basis=plan.source_basis
     )
 
     refreshed = bootstrap.bootstrap(engine, ciphertext, plan, keys=keys)
@@ -50,9 +50,14 @@ def test_encapsulated_bootstrap_refreshes_message() -> None:
     finally:
         prepared.close()
 
-    assert [stage.output_depth for stage in plan.stages()] == [0, 4, 4, 13, 16]
+    assert [
+        (len(plan.chain) - 1 - plan.chain.level(stage.output_basis))
+        for stage in plan.stages()
+    ] == [0, 4, 4, 13, 16]
     for value in (refreshed, repeated):
-        assert value.depth == plan.output_depth == 16
+        assert (
+            value.prime_ids == plan.output_basis == engine.parameters.chain[-17]
+        )
         error = (engine.decrypt_message(value, secret_key) - values).abs().max()
         assert error < 2e-4
 
@@ -69,12 +74,16 @@ def test_sparse_slot_bootstrap_refreshes_periodic_message() -> None:
         )
         values = _message(engine)[:period].repeat(engine.num_slots // period)
         ciphertext = engine.encrypt_message(
-            values, public_key, depth=plan.source_depth
+            values, public_key, basis=plan.source_basis
         )
 
         refreshed = bootstrap.bootstrap(engine, ciphertext, plan, keys=keys)
 
-        assert refreshed.depth == plan.output_depth == 16
+        assert (
+            refreshed.prime_ids
+            == plan.output_basis
+            == engine.parameters.chain[-17]
+        )
         error = (engine.decrypt_message(refreshed, secret_key) - values).abs()
         assert error.max() < 2e-4
     assert len(keys.encapsulation_keys) == 2
@@ -85,11 +94,11 @@ def test_default_plan_generates_missing_engine_keys() -> None:
     engine.allow_automatic_key_generation = True
     plan = bootstrap.plan(engine)
     values = _message(engine)
-    ciphertext = engine.encrypt_message(values, depth=plan.source_depth)
+    ciphertext = engine.encrypt_message(values, basis=plan.source_basis)
 
     refreshed = bootstrap.bootstrap(engine, ciphertext, plan)
 
-    assert refreshed.depth == plan.output_depth
+    assert refreshed.prime_ids == plan.output_basis
     error = (engine.decrypt_message(refreshed) - values).abs().max()
     assert error < 2e-4
 
@@ -118,8 +127,8 @@ class _SeedAndDoubleAngle:
         self.seed_plan = polynomial.BlockedChebyshevPlan(baby_step=8)
 
     @property
-    def required_depths(self) -> int:
-        return self.seed_plan.required_depths(self.seed) + self.iterations
+    def consumed_levels(self) -> int:
+        return self.seed_plan.consumed_levels(self.seed) + self.iterations
 
     def _constants(self):
         return [
@@ -164,17 +173,18 @@ def test_custom_eval_mod_replaces_builtin_component() -> None:
     keys = bootstrap.create_evaluation_keys(engine, plan, secret_key)
     values = _message(engine)
     ciphertext = engine.encrypt_message(
-        values, public_key, depth=plan.source_depth
+        values, public_key, basis=plan.source_basis
     )
 
     refreshed = bootstrap.bootstrap(engine, ciphertext, plan, keys=keys)
 
     eval_mod_stage = next(s for s in plan.stages() if s.name == "eval_mod")
     assert (
-        eval_mod_stage.output_depth - eval_mod_stage.input_depth
-        == eval_mod.required_depths
-    )
-    assert refreshed.depth == plan.output_depth
+        len(plan.chain) - 1 - plan.chain.level(eval_mod_stage.output_basis)
+    ) - (
+        len(plan.chain) - 1 - plan.chain.level(eval_mod_stage.input_basis)
+    ) == eval_mod.consumed_levels
+    assert refreshed.prime_ids == plan.output_basis
     error = (engine.decrypt_message(refreshed, secret_key) - values).abs().max()
     assert error < 2e-4
 
@@ -188,7 +198,7 @@ def test_batched_bootstrap_matches_items_and_prepared_accepts_any_batch() -> (
     plan = bootstrap.plan(engine, intermediate_weight=16)
     keys = bootstrap.create_evaluation_keys(engine, plan, secret_key)
     values = torch.stack((_message(engine), _message(engine).conj()))
-    batch = engine.encrypt_message(values, public_key, depth=plan.source_depth)
+    batch = engine.encrypt_message(values, public_key, basis=plan.source_basis)
     items = [batch.select_batch(index) for index in range(2)]
 
     refreshed = bootstrap.bootstrap(engine, batch, plan, keys=keys)

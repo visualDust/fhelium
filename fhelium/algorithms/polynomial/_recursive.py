@@ -18,14 +18,14 @@ from fhelium.values import Ciphertext, EvaluationKeySet, RelinearizationKey
 
 @dataclass(frozen=True)
 class _Node:
-    """One factor of the split tree, evaluated at ``output_depth``.
+    """One factor of the split tree, evaluated at ``output_consumed_levels``.
 
-    Depths are relative to the input. A node multiplies its terms at
-    ``output_depth - rescale`` and rescales once when ``rescale`` is set.
+    Counts record levels consumed from the input. A node multiplies its terms at
+    ``output_consumed_levels - rescale`` and rescales once when ``rescale`` is set.
     """
 
     coefficients: tuple[complex, ...]
-    output_depth: int
+    output_consumed_levels: int
     rescale: bool
     split_degree: int = 0
     low: _Node | None = None
@@ -34,8 +34,8 @@ class _Node:
     high_constant: complex = 0j
 
     @property
-    def working_depth(self) -> int:
-        return self.output_depth - int(self.rescale)
+    def working_consumed_levels(self) -> int:
+        return self.output_consumed_levels - int(self.rescale)
 
     @property
     def product_components(self) -> int:
@@ -51,22 +51,22 @@ class _Node:
 
 @dataclass(frozen=True)
 class _Basis:
-    """$T_n=2T_{left}T_{right}-T_{subtract}$ produced at relative ``depth``."""
+    """$T_n=2T_{left}T_{right}-T_{subtract}$ produced at relative ``consumed_levels``."""
 
     degree: int
     left: int
     right: int
     subtract: int
-    depth: int
+    consumed_levels: int
 
 
 @dataclass(frozen=True)
 class _Schedule:
-    required_depths: int
+    consumed_levels: int
     root: _Node
     basis: tuple[_Basis, ...]
     inventory: tuple[tuple[str, int], ...]
-    relinearization_depths: tuple[int, ...]
+    relinearization_consumed_levels: tuple[int, ...]
 
 
 def _trim(coefficients) -> tuple[complex, ...]:
@@ -76,11 +76,13 @@ def _trim(coefficients) -> tuple[complex, ...]:
     return tuple(values)
 
 
-def _tree(coefficients, margin, baby_step, output_depth, rescale) -> _Node:
+def _tree(
+    coefficients, margin, baby_step, output_consumed_levels, rescale
+) -> _Node:
     degree = len(coefficients) - 1
-    leaf_depth = (degree - 1).bit_length() + 1 if degree else 1
-    if degree < baby_step and leaf_depth <= margin:
-        return _Node(coefficients, output_depth, rescale)
+    leaf_consumed_levels = (degree - 1).bit_length() + 1 if degree else 1
+    if degree < baby_step and leaf_consumed_levels <= margin:
+        return _Node(coefficients, output_consumed_levels, rescale)
     split = 1 << (degree.bit_length() - 1)
     # T_{m+j} = 2 T_m T_j - T_{m-j} moves a_{m+j} into H and L.
     low, high = list(coefficients[:split]), list(coefficients[split:])
@@ -88,10 +90,10 @@ def _tree(coefficients, margin, baby_step, output_depth, rescale) -> _Node:
         low[split - j] -= high[j]
         high[j] *= 2
     low, high = _trim(low), _trim(high)
-    working = output_depth - int(rescale)
+    working = output_consumed_levels - int(rescale)
     return _Node(
         coefficients,
-        output_depth,
+        output_consumed_levels,
         rescale,
         split,
         _tree(low, margin, baby_step, working, False) if len(low) > 1 else None,
@@ -130,14 +132,14 @@ def _schedule(coefficients: tuple[complex, ...], baby_step: int | None):
         if n == 1:
             return 0
         if n in bases:
-            return bases[n].depth
+            return bases[n].consumed_levels
         left = n // 2 if n & (n - 1) == 0 else 1 << (n.bit_length() - 1)
         right, subtract = n - left, 2 * left - n
-        depth = max(basis(left), basis(right)) + 1
+        consumed_levels = max(basis(left), basis(right)) + 1
         if subtract:
             basis(subtract)
-        bases[n] = _Basis(n, left, right, subtract, depth)
-        return depth
+        bases[n] = _Basis(n, left, right, subtract, consumed_levels)
+        return consumed_levels
 
     coefficient_products = ciphertext_products = rescales = 0
     relinearizations = []
@@ -155,12 +157,12 @@ def _schedule(coefficients: tuple[complex, ...], baby_step: int | None):
         if node.rescale:
             rescales += 1
             if node.product_components == 3:
-                relinearizations.append(node.working_depth)
+                relinearizations.append(node.working_consumed_levels)
     steps = tuple(bases[n] for n in sorted(bases))
     coefficient_products += sum(bool(step.subtract) for step in steps)
     ciphertext_products += len(steps)
     rescales += len(steps)
-    relinearizations.extend(step.depth - 1 for step in steps)
+    relinearizations.extend(step.consumed_levels - 1 for step in steps)
     inventory = {
         'ciphertext_multiplications': ciphertext_products,
         'coefficient_multiplications': coefficient_products,
@@ -206,7 +208,7 @@ class RecursiveChebyshevPlan:
     $\deg H=d-m<m$; $L$ and $H$ split recursively until a factor of degree
     below ``baby_step`` (default $2^{\lceil r/2\rceil}$ for
     $r=\lceil\log_2(d+1)\rceil$) can be summed directly over the basis values
-    $T_j$ within its depth. The result consumes $r$ depths.
+    $T_j$ within its level. The result consumes $r$ levels.
 
     Basis values follow $T_{a+b}=2T_aT_b-T_{a-b}$ with $a$ the largest power of
     two below $a+b$ ($T_{2a}=2T_a^2-1$): the subtracted term multiplies
@@ -227,7 +229,7 @@ class RecursiveChebyshevPlan:
     $\Delta_{out}$ is the evaluation's target output scale. The output scale is
     ``working_scale`` divided by the last rescale ratio.
 
-    Reusing a basis value from depth $d$ at depth $t$ selects rows when
+    Reusing a basis value from level $d$ at level $t$ selects rows when
     $B_t\subseteq B_d$. Otherwise it multiplies by the integer
     $c=\operatorname{round}(\Delta_t\rho/s_d)$ and rescales directly to $B_t$,
     where $\rho$ is the source-to-target modulus ratio. Its scale is recorded
@@ -235,7 +237,7 @@ class RecursiveChebyshevPlan:
     constants use this actual scale and avoid the relative normalization bias
     of at most $1/(2c)$. Integer rounding changes the scale; rescale rounding
     contributes the usual CKKS approximation error. This alignment reaches an
-    existing schedule depth and does not increase the $r$ consumed depths.
+    existing schedule level and does not increase the $r$ consumed levels.
     Both nested and non-nested parameter bases are supported.
     """
 
@@ -256,25 +258,27 @@ class RecursiveChebyshevPlan:
         _validate_polynomial_coefficients(polynomial)
         return _schedule(_trim(polynomial.coefficients), self.baby_step)
 
-    def required_depths(self, polynomial: Polynomial) -> int:
+    def consumed_levels(self, polynomial: Polynomial) -> int:
         """Return $\\lceil\\log_2(d+1)\\rceil$ for degree $d$ (at least one)."""
-        return self._schedule(polynomial).required_depths
+        return self._schedule(polynomial).consumed_levels
 
     def operation_inventory(self, polynomial: Polynomial) -> dict[str, int]:
         """Count the split schedule's products, relinearizations and rescales.
 
         Non-nested basis alignment adds integer products and rescales depending
-        on the parameter chain and input depth; these are outside this count.
+        on the parameter chain and input level; these are outside this count.
         """
         return dict(self._schedule(polynomial).inventory)
 
-    def relinearization_depths(
-        self, polynomial: Polynomial, *, input_depth: int = 0
+    def relinearization_levels(
+        self, polynomial: Polynomial, *, input_level: int
     ) -> tuple[int, ...]:
-        """Return the depths of the three-component values relinearized."""
+        """Return the levels of the three-component values relinearized."""
         return tuple(
-            input_depth + depth
-            for depth in self._schedule(polynomial).relinearization_depths
+            input_level - level
+            for level in self._schedule(
+                polynomial
+            ).relinearization_consumed_levels
         )
 
     def evaluate(
@@ -292,15 +296,18 @@ class RecursiveChebyshevPlan:
 
         schedule = self._schedule(polynomial)
         engine = arithmetic.engine
-        config = engine.config
-        entry = ciphertext.depth
-        if schedule.relinearization_depths and relinearization_key is None:
+        parameters = engine.parameters
+        entry = arithmetic.level(ciphertext)
+        if (
+            schedule.relinearization_consumed_levels
+            and relinearization_key is None
+        ):
             raise ValueError(
                 'nonlinear Chebyshev evaluation requires relinearization key'
             )
         divisors = tuple(
-            float(config.rescale_divisor(entry + depth))
-            for depth in range(schedule.required_depths)
+            float(parameters.rescale_divisor(parameters.chain[entry - level]))
+            for level in range(schedule.consumed_levels)
         )
         domain = ciphertext.polynomial_domain
         x = (
@@ -311,19 +318,20 @@ class RecursiveChebyshevPlan:
         values: dict[int, Ciphertext] = {1: x}
         restricted: dict[tuple[int, int], Ciphertext] = {}
 
-        def at_depth(degree: int, relative: int) -> Ciphertext:
+        def at_consumed_levels(degree: int, relative: int) -> Ciphertext:
             value = values[degree]
-            if value.depth == entry + relative:
+            if arithmetic.level(value) == entry - relative:
                 return value
             token = (degree, relative)
             if token not in restricted:
-                target_depth = entry + relative
-                moved = engine.mod_switch_to_depth(value, target_depth)
-                if not config.is_subbasis(value.depth, target_depth):
-                    ratio = config.transition_ratio(value.depth, target_depth)
+                target_level = entry - relative
+                target = parameters.chain[target_level]
+                moved = engine.mod_switch(value, target)
+                if not set(target) <= set(value.prime_ids):
+                    ratio = parameters.transition_ratio(value.prime_ids, target)
                     source_scale = Fraction(value.scale)
                     multiplier = round(
-                        Fraction(config.scale_at(target_depth))
+                        Fraction(parameters.chain.scales[target_level])
                         * ratio
                         / source_scale
                     )
@@ -356,7 +364,7 @@ class RecursiveChebyshevPlan:
 
         def finish(value: Ciphertext, components: int) -> Ciphertext:
             if components == 3:
-                # Three-component products occur only at relinearization depths.
+                # Three-component products occur only at relinearization levels.
                 assert relinearization_key is not None
                 return arithmetic.relinearize(
                     value,
@@ -364,19 +372,22 @@ class RecursiveChebyshevPlan:
                     rescale=True,
                     output_domain='ntt',
                 )
-            return engine.rescale_to_next_depth(value)
+            return engine.rescale(value)
 
         for step in schedule.basis:
-            depth = step.depth - 1
+            level = step.consumed_levels - 1
             product = engine.multiply(
-                at_depth(step.left, depth), at_depth(step.right, depth)
+                at_consumed_levels(step.left, level),
+                at_consumed_levels(step.right, level),
             )
             product = engine.add(product, product)
             if step.subtract:
                 product = engine.add(
                     product,
                     constant_product(
-                        at_depth(step.subtract, depth), -1.0, product.scale
+                        at_consumed_levels(step.subtract, level),
+                        -1.0,
+                        product.scale,
                     ),
                 )
             result = finish(product, 3)
@@ -389,7 +400,11 @@ class RecursiveChebyshevPlan:
                 accumulator = None
                 for degree, value in _leaf_terms(node):
                     term = constant_product(
-                        at_depth(degree, node.working_depth), value, scale
+                        at_consumed_levels(
+                            degree, node.working_consumed_levels
+                        ),
+                        value,
+                        scale,
                     )
                     accumulator = (
                         term
@@ -398,7 +413,9 @@ class RecursiveChebyshevPlan:
                     )
                 pending = node.coefficients[0]
             else:
-                split = at_depth(node.split_degree, node.working_depth)
+                split = at_consumed_levels(
+                    node.split_degree, node.working_consumed_levels
+                )
                 if node.high is None:
                     accumulator = constant_product(
                         split, node.high_constant, scale
@@ -406,7 +423,9 @@ class RecursiveChebyshevPlan:
                 else:
                     high, _ = evaluate(
                         node.high,
-                        scale / split.scale * divisors[node.high.working_depth],
+                        scale
+                        / split.scale
+                        * divisors[node.high.working_consumed_levels],
                     )
                     accumulator = at_scale(engine.multiply(high, split), scale)
                 if node.low is None:
@@ -424,12 +443,16 @@ class RecursiveChebyshevPlan:
 
         working = self.working_scale
         if working is None:
-            target = arithmetic.target_scales[entry + schedule.required_depths]
+            target = arithmetic.target_scales[entry - schedule.consumed_levels]
             working = math.nextafter(
                 math.ldexp(1.0, round(math.log2(target * divisors[-1]))),
                 math.inf,
             )
         result, _ = evaluate(schedule.root, working)
+        # The recursive closure keeps its cells alive until garbage collection;
+        # release the power ciphertexts it references now.
+        values.clear()
+        restricted.clear()
         if domain == 'coefficient' or not arithmetic.retain_ntt:
             result = engine.ntt_domain_to_coefficient_domain(result)
         return result

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <type_traits>
 
+#include "../../common/backend_dispatch.h"
 #include "../../common/cuda/kernel_support.cuh"
 #include "../../common/key_rows.h"
 #include "../../common/montgomery.hpp"
@@ -39,8 +40,9 @@ inline void check_keyswitch_cuda_peer(const torch::Tensor& reference,
                                       const torch::Tensor& peer,
                                       const char* operation,
                                       const char* peer_name) {
-  TORCH_CHECK(reference.is_cuda(), operation, " requires CUDA tensors");
-  TORCH_CHECK(peer.is_cuda(),
+  TORCH_CHECK(
+      fhelium::detail::on_gpu(reference), operation, " requires CUDA tensors");
+  TORCH_CHECK(fhelium::detail::on_gpu(peer),
               operation,
               " requires ",
               peer_name,
@@ -122,7 +124,7 @@ __global__ void keyswitch_moddown_prepare_p_basis_kernel(
 // Each thread produces one coefficient of rows_per_block <= Rows
 // consecutive Q rows, so one load of each prepared P digit serves all of them.
 // Fewer rows per block keep short Q bases spread over at least four row blocks.
-constexpr int kModDownRows = 4;
+using fhelium::work::kModDownRows;
 
 template <typename scalar_t, bool Nearest, int Rows>
 __global__ void keyswitch_moddown_qp_to_q_kernel(
@@ -273,46 +275,70 @@ void keyswitch_moddown_qp_to_q_cuda_impl(
                       q.size(1) + p.size(1) - 1,
               "keyswitch_moddown inverse table shape mismatch");
   const int device = q_residues.device().index();
-  cudaSetDevice(device);
+  fhelium::gpu::set_device(device);
   auto stream = at::cuda::getCurrentCUDAStream(device);
-  dim3 prepare_grid(
-      q.size(0), (q.size(2) + kCudaBlockSize - 1) / kCudaBlockSize, 1);
+  const fhelium::work::Planes q_planes{q.size(0), q.size(1), q.size(2)};
+  const fhelium::work::Planes p_planes{
+      p_source.size(0), p_source.size(1), p_source.size(2)};
   const int rows_per_block =
-      std::max<int>(1, std::min<int>(kModDownRows, q.size(1) / 4));
-  dim3 moddown_grid(q.size(0),
-                    (q.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-                    (q.size(1) + rows_per_block - 1) / rows_per_block);
+      static_cast<int>(fhelium::work::moddown_rows_per_block(q.size(1)));
   AT_DISPATCH_INTEGRAL_TYPES(
       q_residues.scalar_type(), "keyswitch_moddown_qp_to_q", [&] {
         const scalar_t* half_values = nullptr;
         if constexpr (Nearest) half_values = half->data_ptr<scalar_t>();
-        keyswitch_moddown_prepare_p_basis_kernel<scalar_t, Nearest>
-            <<<prepare_grid, kCudaBlockSize, 0, stream>>>(
-                FHELIUM_CUDA_ACCESSOR32(p, scalar_t, 3),
-                FHELIUM_CUDA_ACCESSOR32(p_source, scalar_t, 3),
-                FHELIUM_CUDA_ACCESSOR32(
-                    moddown_p_drop_inverses_montgomery, scalar_t, 2),
-                FHELIUM_CUDA_ACCESSOR32(rns_params, scalar_t, 2),
-                q.size(1),
-                p.size(1),
-                half_values);
+        fhelium_launch(
+            keyswitch_moddown_prepare_p_basis_kernel<scalar_t, Nearest>,
+            fhelium::work::moddown_prepare_config(q_planes),
+            stream,
+            [&](fhelium::describe::Work& work) {
+              const fhelium::describe::Operands operands{
+                  p_source, p, moddown_p_drop_inverses_montgomery};
+              work.add(
+                  fhelium::work::moddown_prepare(
+                      Nearest, p_planes, sizeof(scalar_t), operands.bytes()),
+                  operands);
+            },
+            FHELIUM_CUDA_ACCESSOR32(p, scalar_t, 3),
+            FHELIUM_CUDA_ACCESSOR32(p_source, scalar_t, 3),
+            FHELIUM_CUDA_ACCESSOR32(
+                moddown_p_drop_inverses_montgomery, scalar_t, 2),
+            FHELIUM_CUDA_ACCESSOR32(rns_params, scalar_t, 2),
+            q.size(1),
+            p.size(1),
+            half_values);
         const auto moddown = [&](auto rows) {
-          keyswitch_moddown_qp_to_q_kernel<scalar_t,
-                                           Nearest,
-                                           decltype(rows)::value>
-              <<<moddown_grid,
-                 kCudaBlockSize,
-                 rows_per_block * p.size(1) * sizeof(scalar_t),
-                 stream>>>(FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
-                           FHELIUM_CUDA_ACCESSOR32(q, scalar_t, 3),
-                           FHELIUM_CUDA_ACCESSOR32(p, scalar_t, 3),
-                           FHELIUM_CUDA_ACCESSOR32(
-                               moddown_p_drop_inverses_montgomery, scalar_t, 2),
-                           FHELIUM_CUDA_ACCESSOR32(rns_params, scalar_t, 2),
-                           half_values,
-                           rows_per_block,
-                           FHELIUM_CUDA_ACCESSOR32(addend_rows, scalar_t, 3),
-                           addend.has_value());
+          fhelium_launch(
+              keyswitch_moddown_qp_to_q_kernel<scalar_t,
+                                               Nearest,
+                                               decltype(rows)::value>,
+              fhelium::work::moddown_config(
+                  q_planes, p.size(1), sizeof(scalar_t)),
+              stream,
+              [&](fhelium::describe::Work& work) {
+                const fhelium::describe::Operands operands{
+                    q,
+                    p,
+                    moddown_p_drop_inverses_montgomery,
+                    addend_rows,
+                    output};
+                work.add(fhelium::work::moddown(Nearest,
+                                                q_planes,
+                                                p.size(1),
+                                                addend.has_value(),
+                                                sizeof(scalar_t),
+                                                operands.bytes()),
+                         operands);
+              },
+              FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
+              FHELIUM_CUDA_ACCESSOR32(q, scalar_t, 3),
+              FHELIUM_CUDA_ACCESSOR32(p, scalar_t, 3),
+              FHELIUM_CUDA_ACCESSOR32(
+                  moddown_p_drop_inverses_montgomery, scalar_t, 2),
+              FHELIUM_CUDA_ACCESSOR32(rns_params, scalar_t, 2),
+              half_values,
+              rows_per_block,
+              FHELIUM_CUDA_ACCESSOR32(addend_rows, scalar_t, 3),
+              addend.has_value());
         };
         if (rows_per_block == 1) {
           moddown(std::integral_constant<int, 1>{});
@@ -403,8 +429,7 @@ struct KeyswitchDigitPointers {
   int64_t coefficient_stride[kMaximumGroupedKeyDigits];
 };
 
-// Rotations of one hoisted decomposition that share a product launch.
-constexpr int kMaximumGroupedRotations = 16;
+using fhelium::work::kMaximumGroupedRotations;
 
 template <typename scalar_t>
 struct KeyswitchRotationPointers {
@@ -502,7 +527,7 @@ __global__ void keyswitch_accumulate_products_kernel(
 
 // Threads per block of seeded-key product kernels; their register use leaves
 // more resident warps at this granularity.
-constexpr int kSeededBlockSize = 128;
+using fhelium::work::kSeededBlockSize;
 // Coefficients of one warp tile: each lane samples one eight-coefficient call
 // and the warp then reads the tile with one coefficient per lane per pass.
 constexpr int kSeededTile = 32 * seeded::kSeededKeyCoefficientsPerCall;
@@ -802,12 +827,10 @@ void keyswitch_accumulate_digit_products_inplace_cuda(
   }
   if (key_seed) {
     const int device = extended_digit_ntt_qp.device().index();
-    cudaSetDevice(device);
+    fhelium::gpu::set_device(device);
     auto stream = at::cuda::getCurrentCUDAStream(device);
-    constexpr int width = seeded::kSeededKeyCoefficientsPerCall;
-    dim3 grid(digit.size(0),
-              (digit.size(2) / width + kSeededBlockSize - 1) / kSeededBlockSize,
-              digit.size(1));
+    const fhelium::work::Planes planes{
+        digit.size(0), digit.size(1), digit.size(2)};
     seeded::dispatch_seeded_key_rounds(key_rounds, [&](auto rounds_constant) {
       constexpr int kRounds = decltype(rounds_constant)::value;
       AT_DISPATCH_INTEGRAL_TYPES(
@@ -827,7 +850,25 @@ void keyswitch_accumulate_digit_products_inplace_cuda(
                             scalar_t,
                             false,
                             kRounds>;
-              kernel<<<grid, kSeededBlockSize, 0, stream>>>(
+              fhelium_launch(
+                  kernel,
+                  fhelium::work::products_config(kRounds, planes),
+                  stream,
+                  [&](fhelium::describe::Work& work) {
+                    const fhelium::describe::Operands operands{
+                        digit,
+                        accumulator0,
+                        accumulator1,
+                        permutation,
+                        key_switch_key_digit.data_ptr()};
+                    work.add(
+                        fhelium::work::digit_products(kRounds,
+                                                      permutation != nullptr,
+                                                      planes,
+                                                      sizeof(scalar_t),
+                                                      operands.bytes()),
+                        operands);
+                  },
                   FHELIUM_CUDA_ACCESSOR32(accumulator0, scalar_t, 3),
                   FHELIUM_CUDA_ACCESSOR32(accumulator1, scalar_t, 3),
                   FHELIUM_CUDA_ACCESSOR32(digit, scalar_t, 3),
@@ -845,11 +886,10 @@ void keyswitch_accumulate_digit_products_inplace_cuda(
     return;
   }
   const int device = extended_digit_ntt_qp.device().index();
-  cudaSetDevice(device);
+  fhelium::gpu::set_device(device);
   auto stream = at::cuda::getCurrentCUDAStream(device);
-  dim3 grid(digit.size(0),
-            (digit.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-            digit.size(1));
+  const fhelium::work::Planes planes{
+      digit.size(0), digit.size(1), digit.size(2)};
   AT_DISPATCH_INTEGRAL_TYPES(
       extended_digit_ntt_qp.scalar_type(),
       "keyswitch_accumulate_digit_products",
@@ -858,7 +898,24 @@ void keyswitch_accumulate_digit_products_inplace_cuda(
             permutation
                 ? keyswitch_accumulate_digit_products_kernel<scalar_t, true>
                 : keyswitch_accumulate_digit_products_kernel<scalar_t, false>;
-        kernel<<<grid, kCudaBlockSize, 0, stream>>>(
+        fhelium_launch(
+            kernel,
+            fhelium::work::products_config(0, planes),
+            stream,
+            [&](fhelium::describe::Work& work) {
+              const fhelium::describe::Operands operands{
+                  digit,
+                  accumulator0,
+                  accumulator1,
+                  permutation,
+                  key_switch_key_digit.data_ptr()};
+              work.add(fhelium::work::digit_products(0,
+                                                     permutation != nullptr,
+                                                     planes,
+                                                     sizeof(scalar_t),
+                                                     operands.bytes()),
+                       operands);
+            },
             FHELIUM_CUDA_ACCESSOR32(accumulator0, scalar_t, 3),
             FHELIUM_CUDA_ACCESSOR32(accumulator1, scalar_t, 3),
             FHELIUM_CUDA_ACCESSOR32(digit, scalar_t, 3),
@@ -999,11 +1056,23 @@ void keyswitch_accumulate_products_inplace_cuda(
   strides.source_index =
       source_indices.empty() ? 0 : source_indices.front().stride(0);
   const int device = prototype_tensor.device().index();
-  cudaSetDevice(device);
+  fhelium::gpu::set_device(device);
   auto stream = at::cuda::getCurrentCUDAStream(device);
-  dim3 grid(prototype.size(0),
-            (prototype.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-            prototype.size(1));
+  const fhelium::work::Planes planes{
+      prototype.size(0), prototype.size(1), prototype.size(2)};
+  const auto digits = static_cast<int64_t>(extended_digits_ntt_qp.size());
+  // Operands of one product launch (fhelium::work::grouped_products).
+  const auto grouped_operands = [&](const auto& rotations, int count) {
+    fhelium::describe::Operands operands{};
+    for (const auto& digit : extended_digits_ntt_qp) operands.push_back(digit);
+    for (int r = 0; r < count; ++r) {
+      operands.push_back(rotations.accumulator0[r]);
+      operands.push_back(rotations.accumulator1[r]);
+      operands.push_back(rotations.source_indices[r]);
+      operands.push_back(rotations.key[r]);
+    }
+    return operands;
+  };
   AT_DISPATCH_INTEGRAL_TYPES(prototype_tensor.scalar_type(), operation, [&] {
     KeyswitchDigitPointers<scalar_t> pointers{};
     for (int digit_index = 0;
@@ -1020,11 +1089,6 @@ void keyswitch_accumulate_products_inplace_cuda(
       if constexpr (sizeof(scalar_t) < 4) {
         TORCH_CHECK(false, operation, " requires int32 or int64 seeded keys");
       } else {
-        constexpr int width = seeded::kSeededKeyCoefficientsPerCall;
-        dim3 seeded_grid(prototype.size(0),
-                         (prototype.size(2) / width + kSeededBlockSize - 1) /
-                             kSeededBlockSize,
-                         prototype.size(1));
         seeded::dispatch_seeded_key_rounds(
             key_rounds, [&](auto rounds_constant) {
               constexpr int kRounds = decltype(rounds_constant)::value;
@@ -1056,7 +1120,22 @@ void keyswitch_accumulate_products_inplace_cuda(
                   seeds.rows[r] =
                       key_seeds[first + r].const_data_ptr<int64_t>();
                 }
-                kernel<<<seeded_grid, kSeededBlockSize, 0, stream>>>(
+                fhelium_launch(
+                    kernel,
+                    fhelium::work::products_config(kRounds, planes),
+                    stream,
+                    [&](fhelium::describe::Work& work) {
+                      const auto operands = grouped_operands(rotations, count);
+                      work.add(fhelium::work::grouped_products(
+                                   kRounds,
+                                   !source_indices.empty(),
+                                   digits,
+                                   count,
+                                   planes,
+                                   sizeof(scalar_t),
+                                   operands.bytes()),
+                               operands);
+                    },
                     rotations,
                     seeds,
                     count,
@@ -1093,7 +1172,21 @@ void keyswitch_accumulate_products_inplace_cuda(
                 ? nullptr
                 : source_indices[first + r].data_ptr<int32_t>();
       }
-      kernel<<<grid, kCudaBlockSize, 0, stream>>>(
+      fhelium_launch(
+          kernel,
+          fhelium::work::products_config(0, planes),
+          stream,
+          [&](fhelium::describe::Work& work) {
+            const auto operands = grouped_operands(rotations, count);
+            work.add(fhelium::work::grouped_products(0,
+                                                     !source_indices.empty(),
+                                                     digits,
+                                                     count,
+                                                     planes,
+                                                     sizeof(scalar_t),
+                                                     operands.bytes()),
+                     operands);
+          },
           rotations,
           count,
           strides,

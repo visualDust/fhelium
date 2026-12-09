@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from fractions import Fraction
+from math import prod
 
 import pytest
 import torch
 
-from fhelium import CkksConfig, Preset
+from fhelium import CkksParameters, ModulusChain, Preset, Ring
 from fhelium.eager import Engine
 from fhelium.values import Ciphertext
 
@@ -17,10 +18,10 @@ def _assert_congruent(
     lhs: torch.Tensor,
     rhs: torch.Tensor,
     *,
-    depth: int,
+    basis: tuple[int, ...],
 ) -> None:
     moduli = torch.tensor(
-        engine.config.active_q_moduli(depth),
+        engine.parameters.moduli_of(basis),
         dtype=lhs.dtype,
         device=lhs.device,
     ).view(*([1] * (lhs.ndim - 2)), -1, 1)
@@ -36,7 +37,7 @@ def test_ntt_domain_ckks_operations_match_coefficient_results(
     torch.manual_seed(20260905)
     with torch.device(device):
         engine = Engine(
-            Preset.slots8192_scale40_depth7,
+            Preset.slots8192_scale40_levels7,
             allow_automatic_key_generation=False,
         )
         secret = engine.create_secret_key()
@@ -77,18 +78,16 @@ def test_ntt_domain_ckks_operations_match_coefficient_results(
             engine,
             coefficient_relinearized.data,
             engine.ntt_domain_to_coefficient_domain(ntt_relinearized).data,
-            depth=product.depth,
+            basis=product.prime_ids,
         )
 
-        coefficient_rescaled = engine.rescale_to_next_depth(
-            coefficient_relinearized
-        )
-        ntt_rescaled = engine.rescale_to_next_depth(ntt_relinearized)
+        coefficient_rescaled = engine.rescale(coefficient_relinearized)
+        ntt_rescaled = engine.rescale(ntt_relinearized)
         _assert_congruent(
             engine,
             coefficient_rescaled.data,
             engine.ntt_domain_to_coefficient_domain(ntt_rescaled).data,
-            depth=coefficient_rescaled.depth,
+            basis=coefficient_rescaled.prime_ids,
         )
 
         coefficient_switched = engine.switch_key(source, switching)
@@ -97,7 +96,7 @@ def test_ntt_domain_ckks_operations_match_coefficient_results(
             engine,
             coefficient_switched.data,
             engine.ntt_domain_to_coefficient_domain(ntt_switched).data,
-            depth=source.depth,
+            basis=source.prime_ids,
         )
 
         coefficient_conjugated = engine.conjugate(source, conjugation)
@@ -108,7 +107,7 @@ def test_ntt_domain_ckks_operations_match_coefficient_results(
             engine,
             coefficient_conjugated.data,
             engine.ntt_domain_to_coefficient_domain(ntt_conjugated).data,
-            depth=source.depth,
+            basis=source.prime_ids,
         )
 
         coefficient_rotated = engine.rotate_with_key(source, rotation)
@@ -119,7 +118,7 @@ def test_ntt_domain_ckks_operations_match_coefficient_results(
             engine,
             coefficient_rotated.data,
             engine.ntt_domain_to_coefficient_domain(ntt_rotated).data,
-            depth=source.depth,
+            basis=source.prime_ids,
         )
         for output_domain in ("coefficient", "ntt"):
             expected, hoisted = (
@@ -130,7 +129,7 @@ def test_ntt_domain_ckks_operations_match_coefficient_results(
             )
             assert hoisted.polynomial_domain == output_domain
             _assert_congruent(
-                engine, expected.data, hoisted.data, depth=source.depth
+                engine, expected.data, hoisted.data, basis=source.prime_ids
             )
 
         addend = engine.encode(
@@ -147,7 +146,7 @@ def test_ntt_domain_ckks_operations_match_coefficient_results(
             engine,
             coefficient_sum.data,
             engine.ntt_domain_to_coefficient_domain(ntt_sum).data,
-            depth=source.depth,
+            basis=source.prime_ids,
         )
 
 
@@ -155,8 +154,8 @@ def test_ntt_domain_ckks_operations_match_coefficient_results(
 @pytest.mark.parametrize(
     "preset",
     [
-        Preset.slots8192_scale40_depth7,
-        Preset.slots8192_scale30_depth9,
+        Preset.slots8192_scale40_levels7,
+        Preset.slots8192_scale30_levels9,
     ],
 )
 def test_plaintext_product_sum_matches_individual_operations(
@@ -185,8 +184,19 @@ def test_plaintext_product_sum_matches_individual_operations(
             engine.prepare_plaintext_for_multiplication(
                 engine.encode(
                     torch.full_like(message, (index + 1) / 7),
-                    depth=source.depth,
-                    scale=engine.config.scale_at(source.depth),
+                    basis=source.prime_ids,
+                    scale=engine.parameters.chain.scales[
+                        (
+                            -1
+                            - (
+                                len(engine.parameters.chain)
+                                - 1
+                                - engine.parameters.chain.level(
+                                    source.prime_ids
+                                )
+                            )
+                        )
+                    ],
                 )
             )
             for index in range(4)
@@ -237,9 +247,9 @@ def test_plaintext_product_sum_matches_individual_operations(
             engine,
             actual.data,
             expected.data,
-            depth=source.depth,
+            basis=source.prime_ids,
         )
-        assert actual.depth == source.depth
+        assert actual.prime_ids == source.prime_ids
         assert actual.scale == source.scale * plaintexts[0].scale
         assert actual.polynomial_domain == "ntt"
         assert actual.residue_representation == "montgomery"
@@ -248,13 +258,13 @@ def test_plaintext_product_sum_matches_individual_operations(
             engine,
             grouped_values[0].data,
             actual.data,
-            depth=source.depth,
+            basis=source.prime_ids,
         )
         _assert_congruent(
             engine,
             grouped_values[1].data,
             reversed_expected.data,
-            depth=source.depth,
+            basis=source.prime_ids,
         )
         assert grouped.scale == actual.scale
         assert grouped.polynomial_domain == "ntt"
@@ -262,7 +272,7 @@ def test_plaintext_product_sum_matches_individual_operations(
             engine,
             rotated_grouped.data,
             rotated_expected.data,
-            depth=source.depth,
+            basis=source.prime_ids,
         )
         for value, original in zip(
             (*ciphertexts, *plaintexts),
@@ -277,23 +287,27 @@ def test_plaintext_product_sum_matches_individual_operations(
 def test_group_rescale_matches_integer_quotients(device: str) -> None:
     if device.startswith("cuda") and not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
-    base = CkksConfig.parse(Preset.slots8192_scale30_depth9)
-    q = base.q_moduli[:6]
-    config = CkksConfig.suffix_chain(
+    base = CkksParameters.parse(Preset.slots8192_scale30_levels9)
+    q = base.moduli_of(base.chain[-1])[:6]
+    parameters = CkksParameters.suffix_chain(
+        ring=Ring(logN=13, enforce_security_budget=False),
+        groups=(q[:2], q[2:3], q[3:]),
+        auxiliary=base.moduli_of(base.spare_prime_ids),
         scale=2.0**50,
-        q_depth_groups=(q[:2], q[2:3], q[3:]),
-        p_moduli=base.p_moduli,
-        logN=13,
-        enforce_security_budget=False,
     )
-    engine = Engine(config)
-    divisor = int(config.rescale_divisor(0))
+    engine = Engine(parameters)
+    divisor = int(parameters.rescale_divisor(parameters.chain[-1]))
     x = (
-        torch.arange(config.N, dtype=torch.int64, device=device) - config.N // 2
+        torch.arange(parameters.ring.N, dtype=torch.int64, device=device)
+        - parameters.ring.N // 2
     ) * 2**40
     coefficients = torch.stack((x, -x - 1))
     for basis in ("Q", "QP"):
-        moduli = q + (config.p_moduli if basis == "QP" else ())
+        moduli = q + (
+            parameters.moduli_of(parameters.spare_prime_ids)
+            if basis == "QP"
+            else ()
+        )
         modulus_tensor = torch.tensor(
             moduli, dtype=torch.int64, device=device
         ).view(1, -1, 1)
@@ -302,7 +316,6 @@ def test_group_rescale_matches_integer_quotients(device: str) -> None:
         )
         source = Ciphertext(
             data=data,
-            depth=0,
             scale=2.0**100,
             prime_ids=tuple(range(len(moduli))),
             modulus_basis=basis,
@@ -320,39 +333,47 @@ def test_group_rescale_matches_integer_quotients(device: str) -> None:
                 source,
                 engine.coefficient_domain_to_ntt_domain(source),
             ):
-                result = engine.rescale_to_next_depth(value, rounding=rounding)
+                result = engine.rescale(value, rounding=rounding)
                 coefficient_result = (
                     result
                     if result.polynomial_domain == "coefficient"
                     else engine.ntt_domain_to_coefficient_domain(result)
                 )
                 assert torch.equal(coefficient_result.data, expected)
-                assert result.depth == 1
+                assert result.prime_ids == (
+                    *parameters.chain[-2],
+                    *source.prime_ids[len(parameters.chain[-1]) :],
+                )
                 assert result.scale == source.scale / divisor
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda:0"])
-def test_rational_rescale_matches_integer_quotients(device: str) -> None:
+@pytest.mark.parametrize("rns_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("target_ids", [(1, 2, 3), (3, 4)])
+def test_rational_rescale_matches_integer_quotients(
+    device: str, rns_dtype: torch.dtype, target_ids: tuple[int, ...]
+) -> None:
     r"""Check $\lfloor(xR+H)/D\rfloor$ for a transition that restores a prime."""
 
     if device.startswith("cuda") and not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
-    base = CkksConfig.parse(Preset.slots8192_scale30_depth9)
-    q = base.q_moduli[:4]
-    config = CkksConfig(
-        q_moduli=q,
-        q_bases=((0, 1, 2, 3), (0, 1, 2), (1, 2, 3)),
-        scales=(2.0**30,) * 3,
-        p_moduli=base.p_moduli[:1],
-        logN=8,
-        enforce_security_budget=False,
+    base = CkksParameters.parse(Preset.slots8192_scale30_levels9)
+    q = base.moduli_of(base.chain[-1])[:5]
+    parameters = CkksParameters(
+        ring=Ring(logN=8, enforce_security_budget=False),
+        primes=(*q, *base.moduli_of(base.spare_prime_ids)[:1]),
+        chain=ModulusChain(
+            (target_ids, (0, 1, 2), tuple(range(5))), (2.0**30,) * 3
+        ),
     )
-    engine = Engine(config)
-    source_moduli, target_moduli = q[:3], q[1:]
-    modulus, dropped, restored = q[0] * q[1] * q[2], q[0], q[3]
+    engine = Engine(parameters, rns_dtype=rns_dtype)
+    source_moduli, target_moduli = q[:3], tuple(q[i] for i in target_ids)
+    modulus = prod(source_moduli)
+    dropped = prod(q[i] for i in range(3) if i not in target_ids)
+    restored = prod(q[i] for i in target_ids if i >= 3)
     generator = torch.Generator().manual_seed(17)
     words = torch.randint(
-        0, 1 << 30, (2, config.N, 4), generator=generator
+        0, 1 << 30, (2, parameters.ring.N, 4), generator=generator
     ).tolist()
     coefficients = [
         [
@@ -372,11 +393,12 @@ def test_rational_rescale_matches_integer_quotients(device: str) -> None:
 
     source = Ciphertext(
         data=residues(coefficients, source_moduli),
-        depth=1,
         scale=2.0**60,
         prime_ids=(0, 1, 2),
     )
-    assert config.transition_ratio(1, 2) == Fraction(dropped, restored)
+    assert parameters.transition_ratio(
+        parameters.chain[-2], parameters.chain[-3]
+    ) == Fraction(dropped, restored)
     for rounding, offset in (("floor", 0), ("nearest", (dropped - 1) // 2)):
         expected = residues(
             [
@@ -386,11 +408,15 @@ def test_rational_rescale_matches_integer_quotients(device: str) -> None:
             target_moduli,
         )
         for value in (source, engine.coefficient_domain_to_ntt_domain(source)):
-            result = engine.rescale_to_next_depth(value, rounding=rounding)
-            assert result.depth == 2
-            assert result.prime_ids == (1, 2, 3)
+            result = engine.rescale(value, rounding=rounding)
+            assert (
+                len(engine.parameters.chain)
+                - 1
+                - engine.parameters.chain.level(result.prime_ids)
+            ) == 2
+            assert result.prime_ids == target_ids
             assert result.scale == engine.rescale_output_scale(
-                source.scale, depth=1
+                source.scale, engine.parameters.chain[-2]
             )
             if result.polynomial_domain == "ntt":
                 result = engine.ntt_domain_to_coefficient_domain(result)

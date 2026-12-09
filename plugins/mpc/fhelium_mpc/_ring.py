@@ -1,6 +1,6 @@
 """Residue arithmetic shared by the protocol shares and their combination.
 
-Share tensors use the layouts of FHElium keys and ciphertexts. Key material is ``[digit, QP row, N]`` NTT/Montgomery data in the rows of the key layout; secret shares are depth-zero QP NTT/Montgomery ``[row, N]`` data; ciphertext shares are coefficient-domain standard residues ``[*batch, row, N]`` in the rows of the ciphertext.
+Share tensors use the layouts of FHElium keys and ciphertexts. Key material is ``[digit, QP row, N]`` NTT/Montgomery data in the rows of the key layout; secret shares are first-chain-basis QP NTT/Montgomery ``[row, N]`` data; ciphertext shares are coefficient-domain standard residues ``[*batch, row, N]`` in the rows of the ciphertext.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ def sum_standard(
 
 
 def secret_rows(secret: SecretKey, prime_ids: tuple[int, ...]) -> torch.Tensor:
-    """Return the NTT/Montgomery rows of a depth-zero secret for ``prime_ids``."""
+    """Return the NTT/Montgomery rows of a first-chain-basis secret for ``prime_ids``."""
 
     position = {prime_id: row for row, prime_id in enumerate(secret.prime_ids)}
     index = torch.tensor(
@@ -47,7 +47,7 @@ def secret_rows(secret: SecretKey, prime_ids: tuple[int, ...]) -> torch.Tensor:
 
 
 def negate_secret(engine: Engine, secret: SecretKey) -> SecretKey:
-    """Return $-s$ in the same depth-zero QP NTT/Montgomery state."""
+    """Return $-s$ in the same first-chain-basis QP NTT/Montgomery state."""
 
     rns = engine.rns_context(secret.device)
     data = rns.sub_lazy(
@@ -59,7 +59,7 @@ def negate_secret(engine: Engine, secret: SecretKey) -> SecretKey:
 def subtract_secrets(
     engine: Engine, lhs: SecretKey, rhs: SecretKey
 ) -> SecretKey:
-    """Return $s_\\mathrm{lhs}-s_\\mathrm{rhs}$ in depth-zero QP NTT/Montgomery state."""
+    """Return $s_\\mathrm{lhs}-s_\\mathrm{rhs}$ in first-chain-basis QP NTT/Montgomery state."""
 
     rns = engine.rns_context(lhs.device)
     data = rns.sub_lazy(lhs.data, rhs.data, include_p=True)
@@ -85,11 +85,11 @@ def scale_secret(engine: Engine, secret: SecretKey, factor: int) -> SecretKey:
 def montgomery_scalars(
     engine: Engine, secret: SecretKey, factor: int
 ) -> torch.Tensor:
-    r"""Return $fR \bmod q_i$ for the rows of a depth-zero QP secret."""
+    r"""Return $fR \bmod q_i$ for the rows of a first-chain-basis QP secret."""
 
     rns = engine.rns_context(secret.device)
     radix = rns.montgomery_parameters.R
-    moduli = engine.config.moduli
+    moduli = engine.parameters.primes
     return torch.tensor(
         [factor * radix % moduli[i] for i in secret.prime_ids],
         dtype=secret.data.dtype,
@@ -102,10 +102,10 @@ def parameter_rows(
 ) -> torch.Tensor:
     """Place ``[digit, key row, N]`` data at its QP parameter rows, as key generation reads a supplied uniform component."""
 
-    if prime_ids == tuple(range(engine.config.total_num_primes)):
+    if prime_ids == tuple(range(len(engine.parameters.primes))):
         return key_rows
     full = key_rows.new_zeros(
-        (key_rows.size(0), engine.config.total_num_primes, key_rows.size(-1))
+        (key_rows.size(0), len(engine.parameters.primes), key_rows.size(-1))
     )
     full.index_copy_(
         1,
@@ -120,14 +120,12 @@ def ntt_to_coefficient(
     first: torch.Tensor,
     second: torch.Tensor,
     *,
-    depth: int,
     prime_ids: tuple[int, ...],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Inverse-transform two NTT/Montgomery ``[*batch, row, N]`` polynomials to standard coefficients."""
 
     value = Ciphertext(
         data=torch.stack((first, second)),
-        depth=depth,
         scale=1.0,
         prime_ids=prime_ids,
         polynomial_domain="ntt",
@@ -167,6 +165,5 @@ def secret_product(
         engine,
         product,
         product,
-        depth=ciphertext.depth,
         prime_ids=ciphertext.prime_ids,
     )[0]

@@ -23,9 +23,9 @@
 
 namespace fhelium::ntt::compact {
 
-constexpr int kRoundBits = 3;
+constexpr int kRoundBits = fhelium::work::kNttRoundBits;
 constexpr int kRoundSize = 1 << kRoundBits;
-constexpr int kPassThreads = 256;
+constexpr int kPassThreads = fhelium::work::kNttPassThreads;
 
 template <typename T>
 struct Modulus {
@@ -475,6 +475,42 @@ __global__ void __launch_bounds__(kPassThreads)
   }
 }
 
+// L1 output and operands of a final-pass output (fhelium::work::ntt_pass):
+// slots 2 and later of the pass.
+struct OutputWork {
+  fhelium::work::NttOutput kind;
+  int64_t modmuls;
+  fhelium::describe::Operand data;
+  fhelium::describe::Operand second;
+  fhelium::describe::Operand third;
+};
+
+template <typename T>
+OutputWork output_work(const StoreValues&, const T* destination) {
+  return {fhelium::work::NttOutput::store, 0, destination};
+}
+
+template <typename T, InverseOutput Output>
+OutputWork output_work(const StoreInverse<T, Output>& output, const T*) {
+  return {fhelium::work::NttOutput::scale,
+          Output == InverseOutput::Montgomery ? 1 : 2,
+          output.data};
+}
+
+template <typename T>
+OutputWork output_work(const StoreAddScaled<T>& output, const T*) {
+  return {fhelium::work::NttOutput::add_scaled, 1, output.data, output.addend};
+}
+
+template <typename T>
+OutputWork output_work(const AccumulateKeyProducts<T>& output, const T*) {
+  return {fhelium::work::NttOutput::key_products,
+          2,
+          output.accumulator0,
+          output.key,
+          output.accumulator1};
+}
+
 struct PassGeometry {
   int log_n;
   int column_bits;      // stages of the column pass
@@ -508,30 +544,50 @@ void launch_pass_m(const T* source,
                    int batches,
                    RowSkip skip,
                    cudaStream_t stream) {
-  constexpr int K = kRoundBits;
-  const int lanes_per_block = kPassThreads >> (M - K);
-  const int groups = 1 << (log_n - M);
-  const int lanes = lanes_per_block < groups ? lanes_per_block : groups;
-  int log_columns = 0;
-  while ((1 << log_columns) < lanes) ++log_columns;
-  const int tile = (1 << M) << log_columns;
-  const size_t shared_bytes =
-      static_cast<size_t>(tile + tile / 32 + 1) * sizeof(T);
-  // Batches of one row run adjacently and share its twiddles in L2.
-  const dim3 grid(batches, groups >> log_columns, rows - skip.count);
-  compact_ntt_pass_kernel<T, Twiddles, INVERSE, M, COLUMN, LOAD, Output>
-      <<<grid, lanes << (M - K), shared_bytes, stream>>>(source,
-                                                         source_layout,
-                                                         destination,
-                                                         destination_layout,
-                                                         output,
-                                                         twiddles,
-                                                         params,
-                                                         param_stride,
-                                                         log_n,
-                                                         first_stage,
-                                                         log_columns,
-                                                         skip);
+  const fhelium::work::NttPass pass{log_n,
+                                    M,
+                                    COLUMN,
+                                    INVERSE,
+                                    LOAD == Load::ToMontgomery,
+                                    std::is_same_v<Twiddles, Shoup32Twiddles>};
+  const fhelium::work::Planes planes{
+      batches, rows - skip.count, int64_t{1} << log_n};
+  const int log_columns =
+      static_cast<int>(fhelium::work::ntt_pass_log_columns(pass));
+  fhelium_launch(
+      compact_ntt_pass_kernel<T, Twiddles, INVERSE, M, COLUMN, LOAD, Output>,
+      fhelium::work::ntt_pass_config(pass, planes, sizeof(T)),
+      stream,
+      [&](fhelium::describe::Work& work) {
+        const auto out =
+            output_work(output, static_cast<const T*>(destination));
+        const fhelium::describe::Operands operands{
+            source,
+            twiddles.data,
+            COLUMN == INVERSE ? out.data
+                              : fhelium::describe::Operand(destination),
+            out.second,
+            out.third};
+        work.add(fhelium::work::ntt_pass(pass,
+                                         out.kind,
+                                         out.modmuls,
+                                         planes,
+                                         sizeof(T),
+                                         operands.bytes()),
+                 operands);
+      },
+      source,
+      source_layout,
+      destination,
+      destination_layout,
+      output,
+      twiddles,
+      params,
+      param_stride,
+      log_n,
+      first_stage,
+      log_columns,
+      skip);
 }
 
 template <typename T,

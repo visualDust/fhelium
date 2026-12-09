@@ -1,8 +1,8 @@
-r"""CKKS arithmetic with depth-dependent scale targets for algorithm components."""
+r"""CKKS arithmetic with per-chain-level scale targets for algorithm components."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, MutableMapping, Sequence
+from collections.abc import Generator, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import cached_property
@@ -25,7 +25,7 @@ _overlays = threading.local()
 
 
 @contextmanager
-def constant_cache_overlay() -> Iterator[None]:
+def constant_cache_overlay() -> Generator[None, None, None]:
     """Direct constant-cache writes on this thread to a scope dropped on exit.
 
     Within the scope, constants stored into a caller's cache are kept in an
@@ -75,7 +75,7 @@ def _cached_constant(
     return cache[key]
 
 
-def _align_depths(
+def _align_levels(
     arithmetic: Arithmetic,
     lhs: Ciphertext,
     rhs: Ciphertext,
@@ -83,23 +83,24 @@ def _align_depths(
     constant_cache: MutableMapping[object, object] | None = None,
     retain_ntt: bool = True,
 ) -> tuple[Ciphertext, Ciphertext]:
-    r"""Advance operands to the same Q-chain position using encoded one.
+    r"""Advance operands to the same Q-chain level using encoded one.
 
     Each advancement performs a plaintext multiplication and one group
-    rescale, targeting the arithmetic owner's scale at the next depth.
-    Operands already at the selected depth are returned unchanged; addition
+    rescale, targeting the arithmetic owner's scale at the next chain basis.
+    Operands already at the selected level are returned unchanged; addition
     still requires their actual scales to agree.
     """
 
-    while lhs.depth < rhs.depth:
-        lhs = _advance_depth(
+    level = arithmetic.level
+    while level(lhs) > level(rhs):
+        lhs = _consume_level(
             arithmetic,
             lhs,
             constant_cache=constant_cache,
             retain_ntt=retain_ntt,
         )
-    while rhs.depth < lhs.depth:
-        rhs = _advance_depth(
+    while level(rhs) > level(lhs):
+        rhs = _consume_level(
             arithmetic,
             rhs,
             constant_cache=constant_cache,
@@ -108,18 +109,18 @@ def _align_depths(
     return lhs, rhs
 
 
-def _advance_depth(
+def _consume_level(
     arithmetic: Arithmetic,
     ciphertext: Ciphertext,
     *,
     constant_cache: MutableMapping[object, object] | None = None,
     retain_ntt: bool = True,
 ) -> Ciphertext:
-    r"""Preserve the message while advancing one depth.
+    r"""Preserve the message while advancing one chain basis.
 
     Multiplication by an encoded one uses plaintext scale
-    $\rho_d s_{d+1}/\Delta(c)$. Rescaling therefore returns the message at
-    target scale $s_{d+1}$ without a metadata-only adjustment.
+    $\rho_d s_{d-1}/\Delta(c)$. Rescaling therefore returns the message at
+    target scale $s_{d-1}$ without a metadata-only adjustment.
     """
 
     return _multiply_scalar(
@@ -147,8 +148,8 @@ def _multiply_relinearize_rescale(
     Component convolution produces three components at actual scale
     $\Delta_l\Delta_r$. Relinearization restores two components; rescale
     divides the scale by $\rho_d$. When both operands have scheduled scale
-    $s_d$, the result has $s_{d+1}=s_d^2/\rho_d$. No scale metadata is replaced.
-    An evaluation-key inventory is looked up at the product depth; a supplied
+    $s_d$, the result has $s_{d-1}=s_d^2/\rho_d$. No scale metadata is replaced.
+    An evaluation-key inventory is looked up for the product's Q basis; a supplied
     primitive key is used directly. The result retains NTT form when requested
     by ``retain_ntt`` and the
     input representation; otherwise it is coefficient/standard.
@@ -156,7 +157,7 @@ def _multiply_relinearize_rescale(
 
     engine = arithmetic.engine
 
-    lhs, rhs = _align_depths(
+    lhs, rhs = _align_levels(
         arithmetic,
         lhs,
         rhs,
@@ -207,7 +208,7 @@ def _rescale(
 
     if not retain_ntt and ciphertext.polynomial_domain == 'ntt':
         ciphertext = engine.ntt_domain_to_coefficient_domain(ciphertext)
-    return engine.rescale_to_next_depth(ciphertext)
+    return engine.rescale(ciphertext)
 
 
 def _multiply_scalar(
@@ -218,10 +219,10 @@ def _multiply_scalar(
     constant_cache: MutableMapping[object, object] | None = None,
     retain_ntt: bool = True,
 ) -> Ciphertext:
-    r"""Multiply the represented message by $a$ and advance one depth.
+    r"""Multiply the represented message by $a$ and advance one chain basis.
 
-    The scalar plaintext scale targets $s_{d+1}$ through
-    $p=\rho_d s_{d+1}/\Delta(c)$; execution records the actual binary64
+    The scalar plaintext scale targets $s_{d-1}$ through
+    $p=\rho_d s_{d-1}/\Delta(c)$; execution records the actual binary64
     quotient $(\Delta(c)p)/\rho_d$. It preserves the represented multiplication
     apart from encoding and quotient rounding. It retains the
     input representation unless coefficient output is requested.
@@ -263,7 +264,7 @@ def _prepare_multiply_scalar(
     engine = arithmetic.engine
 
     plaintext_scale = arithmetic.plaintext_scale(
-        ciphertext.scale, ciphertext.depth
+        ciphertext.scale, arithmetic.level(ciphertext)
     )
     return _prepare_scalar(
         engine,
@@ -304,7 +305,6 @@ def _prepare_scalar(
         engine,
         ciphertext.device,
         engine.dtype,
-        ciphertext.depth,
         ciphertext.prime_ids,
         scale,
         domain,
@@ -324,7 +324,7 @@ def _prepare_scalar(
                     dtype=torch.complex128,
                     device=ciphertext.device,
                 ),
-                depth=ciphertext.depth,
+                basis=ciphertext,
                 scale=scale,
                 device=ciphertext.device,
                 polynomial_domain=domain,
@@ -341,22 +341,22 @@ def _weighted_scalar_sum(
     constant_cache: MutableMapping[object, object] | None = None,
     retain_ntt: bool = True,
 ) -> Ciphertext:
-    r"""Compute $\sum_j a_jc_j$ with one rescale for a common-depth group."""
+    r"""Compute $\sum_j a_jc_j$ with one rescale for a group on one Q basis."""
 
     engine = arithmetic.engine
 
     if not terms:
         raise ValueError('weighted scalar sum requires at least one term')
-    depth = terms[0][0].depth
+    basis = terms[0][0].prime_ids
     input_domain = terms[0][0].polynomial_domain
     pending: Ciphertext | None = None
     for ciphertext, scalar in terms:
         if (
-            ciphertext.depth != depth
+            ciphertext.prime_ids != basis
             or ciphertext.polynomial_domain != input_domain
         ):
             raise ValueError(
-                'weighted scalar terms require one depth and polynomial domain'
+                'weighted scalar terms require one Q basis and polynomial domain'
             )
         ciphertext_ntt = (
             ciphertext
@@ -395,7 +395,7 @@ def _add_scalar(
     the ciphertext's actual scale, and prepared for the ciphertext's current
     coefficient/standard or NTT/Montgomery representation over the same Q
     `prime_ids`. Addition updates only $c_0$. The functional output preserves
-    data shape, depth, scale, two components, represented domain, basis, and
+    data shape, scale, two components, represented domain, basis, and
     `prime_ids`.
     """
 
@@ -415,24 +415,26 @@ def _add_scalar(
 
 @dataclass(frozen=True)
 class Arithmetic:
-    r"""CKKS operations that evaluation components use to reach per-depth target scales.
+    r"""CKKS operations that evaluation components use to reach per-chain-level target scales.
 
     Polynomial plans, linear-transform plans and periodic reductions receive an
     ``Arithmetic`` as the first argument of their ``evaluate`` method and
-    perform their scalar, constant, product and depth operations through it.
-    ``target_scales[d]`` is the target $s_d$ of depth $d$; without supplied
-    targets it follows $s_d=\sqrt{\rho_d s_{d+1}}$ backward from
-    ``engine.config.scale_at(engine.max_depth)``, where $\rho_d$ is
-    ``engine.config.rescale_divisor(d)``. With these targets:
+    perform their scalar, constant, product and rescale operations through it.
+    Values lie on bases of the Engine's modulus chain; :meth:`level` gives
+    the chain level $d$ of a value's Q basis $B_d$.
+    ``target_scales[d]`` is the target $s_d$ of level $d$; without supplied
+    targets it follows $s_d=\sqrt{\rho_d s_{d-1}}$ backward from the chain
+    scale of the last basis, where $\rho_d$ is
+    ``engine.parameters.rescale_divisor(chain[d])``. With these targets:
 
-    - ``multiply_scalar``, ``weighted_scalar_sum`` and ``advance_depth`` move
-      depth $d\to d+1$ and return actual scale $s_{d+1}$; the plaintext scale
-      is $\rho_d s_{d+1}/\Delta$ for input scale $\Delta$
+    - ``multiply_scalar``, ``weighted_scalar_sum`` and ``consume_level`` move
+      level $d\to d-1$ and return actual scale $s_{d-1}$; the plaintext scale
+      is $\rho_d s_{d-1}/\Delta$ for input scale $\Delta$
       (``plaintext_scale``);
     - ``multiply_relinearize_rescale`` and ``relinearize(..., rescale=True)``
-      move $d\to d+1$ with actual scale $\Delta_{lhs}\Delta_{rhs}/\rho_d$;
-    - ``add_scalar`` and ``multiply_by_monomial`` keep depth, scale, domain and
-      basis; ``align_depths`` advances the shallower operand.
+      move $d\to d-1$ with actual scale $\Delta_{lhs}\Delta_{rhs}/\rho_d$;
+    - ``add_scalar`` and ``multiply_by_monomial`` keep the basis, scale and
+      domain; ``align_levels`` advances the operand earlier on the chain.
 
     Every rescale records its actual quotient scale. ``for_input`` and
     ``scaled_targets`` derive views with other targets for intermediate
@@ -442,7 +444,7 @@ class Arithmetic:
     Keys and encoded constants pass through the object, so the same
     ``evaluate`` call serves both preparation and prepared execution: during
     :func:`fhelium.bootstrap.prepare`, :func:`fhelium.algorithms.linear.prepare`
-    and :func:`fhelium.algorithms.polynomial.prepare` a relinearization inventory selects and records one key per depth and
+    and :func:`fhelium.algorithms.polynomial.prepare` a relinearization inventory selects and records one key per chain level and
     ``constant_cache`` records each scalar plaintext with its first stochastic
     encoding sample; prepared calls read the recorded entries and encode
     nothing. A component therefore obtains keys and constants only through
@@ -470,43 +472,48 @@ class Arithmetic:
 
     @cached_property
     def target_scales(self) -> tuple[float, ...]:
-        r"""Return the selected per-depth arithmetic scales.
+        r"""Return the selected per-chain-level arithmetic scales.
 
         The default selection is computed backward from the terminal default
-        scale using $s_d^2/\rho_d=s_{d+1}$. ``for_input`` follows an actual input
-        scale forward over the requested depths. ``scaled_targets`` instead
+        scale using $s_d^2/\rho_d=s_{d-1}$. ``for_input`` follows an actual input
+        scale forward over the requested number of rescales. ``scaled_targets`` instead
         describes coefficient accumulators multiplied by unscaled basis nodes.
         """
 
         if self._scales is not None:
             return self._scales
-        scales = [self.engine.config.scale_at(self.engine.max_depth)] * (
-            self.engine.max_depth + 1
-        )
-        for depth in reversed(range(self.engine.max_depth)):
-            scales[depth] = math.sqrt(
-                self.engine.config.rescale_divisor(depth) * scales[depth + 1]
+        parameters = self.engine.parameters
+        chain = parameters.chain
+        scales = [chain.scales[0]] * len(chain)
+        for level in range(1, len(chain)):
+            scales[level] = math.sqrt(
+                parameters.rescale_divisor(chain[level]) * scales[level - 1]
             )
         return tuple(scales)
 
+    def level(self, ciphertext: Ciphertext) -> int:
+        """Return the chain level of the ciphertext's Q basis."""
+
+        return self.engine.parameters.chain.level(ciphertext.prime_ids)
+
     def for_input(
-        self, ciphertext: Ciphertext, required_depths: int
+        self, ciphertext: Ciphertext, consumed_levels: int
     ) -> Arithmetic:
-        r"""Follow $s_{d+1}=s_d^2/\rho_d$ from the input's actual scale.
+        r"""Follow $s_{d-1}=s_d^2/\rho_d$ from the input's actual scale.
 
         Polynomial basis nodes use this recurrence through their required
-        depths; coefficient products may select a different output scale.
+        rescales; coefficient products may select a different output scale.
         """
 
+        chain = self.engine.parameters.chain
         scales = list(self.target_scales)
-        scales[ciphertext.depth] = ciphertext.scale
-        for depth in range(
-            ciphertext.depth, ciphertext.depth + required_depths
-        ):
-            scales[depth + 1] = (
-                scales[depth]
-                * scales[depth]
-                / self.engine.config.rescale_divisor(depth)
+        start = self.level(ciphertext)
+        scales[start] = ciphertext.scale
+        for level in range(start, start - consumed_levels, -1):
+            scales[level - 1] = (
+                scales[level]
+                * scales[level]
+                / self.engine.parameters.rescale_divisor(chain[level])
             )
         return replace(self, _scales=tuple(scales))
 
@@ -517,18 +524,16 @@ class Arithmetic:
             self, _scales=tuple(scale * factor for scale in self.target_scales)
         )
 
-    def plaintext_scale(self, input_scale: float, depth: int) -> float:
-        r"""Choose $s_{d+1}\rho_d/\Delta$ for a plaintext product and rescale."""
+    def plaintext_scale(self, input_scale: float, level: int) -> float:
+        r"""Choose $s_{d-1}\rho_d/\Delta$ for a plaintext product and rescale at chain level $d$."""
 
-        divisor = self.engine.config.rescale_divisor(depth)
-        target = self.target_scales[depth + 1]
+        divisor = self.engine.parameters.rescale_divisor(
+            self.engine.parameters.chain[level]
+        )
+        target = self.target_scales[level - 1]
         if target == (input_scale * input_scale) / divisor:
             return input_scale
-        return (
-            self.target_scales[depth + 1]
-            * self.engine.config.rescale_divisor(depth)
-            / input_scale
-        )
+        return target * divisor / input_scale
 
     def multiply_by_monomial(
         self, ciphertext: Ciphertext, exponent: int
@@ -537,12 +542,12 @@ class Arithmetic:
 
         return self.engine.multiply_by_monomial(ciphertext, exponent)
 
-    def align_depths(
+    def align_levels(
         self, lhs: Ciphertext, rhs: Ciphertext
     ) -> tuple[Ciphertext, Ciphertext]:
-        """Advance the shallower value to the deeper value's Q depth."""
+        """Advance the value earlier on the chain to the other value's chain basis."""
 
-        return _align_depths(
+        return _align_levels(
             self,
             lhs,
             rhs,
@@ -550,10 +555,10 @@ class Arithmetic:
             retain_ntt=self.retain_ntt,
         )
 
-    def advance_depth(self, ciphertext: Ciphertext) -> Ciphertext:
-        """Advance one depth and return at the next target scale."""
+    def consume_level(self, ciphertext: Ciphertext) -> Ciphertext:
+        """Advance to the next chain basis and return at its target scale."""
 
-        return _advance_depth(
+        return _consume_level(
             self,
             ciphertext,
             constant_cache=self.constant_cache,
@@ -574,10 +579,10 @@ class Arithmetic:
 
         A primitive key is consumed directly. During material preparation an
         inventory selects a key covering the product's Q rows. Prepared execution
-        reads its selected per-depth references. The basis conversion and requested
+        reads its selected per-chain-level references. The basis conversion and requested
         polynomial representation are forwarded to the Eager operation. Without
-        rescaling, Q depth and actual scale are preserved. With ``rescale=True``,
-        the operation advances depth once and returns actual scale
+        rescaling, the Q basis and actual scale are preserved. With ``rescale=True``,
+        the operation advances one chain basis and returns actual scale
         $\Delta/\rho_d$ using a common quotient with the auxiliary product.
         """
         if isinstance(key, EvaluationKeySet):
@@ -588,24 +593,25 @@ class Arithmetic:
                     None,
                     ciphertext.prime_ids,
                     ciphertext.device,
+                    rescale=rescale,
                 )
                 if key is self.engine.keys
                 else key.select_relinearization(
                     q_prime_ids=ciphertext.prime_ids,
                     p_prime_ids=None,
-                    ring_dimension=self.engine.config.N,
+                    ring_dimension=self.engine.parameters.ring.N,
                     dtype=self.engine.dtype,
                     device=ciphertext.device,
                 )
             )
             if selected is None:
                 raise ValueError(
-                    f"Missing relinearization key at depth {ciphertext.depth}"
+                    f"Missing relinearization key for Q basis {list(ciphertext.prime_ids)}"
                 )
             key = selected
         else:
             if isinstance(key, Mapping):
-                key = key[ciphertext.depth]
+                key = key[self.level(ciphertext)]
             if (
                 self._prepare_materials
                 and self._explicit_relinearization_keys is not None
@@ -615,7 +621,7 @@ class Arithmetic:
             self._prepare_materials
             and self._relinearization_bindings is not None
         ):
-            self._relinearization_bindings[ciphertext.depth] = key
+            self._relinearization_bindings[self.level(ciphertext)] = key
         return self.engine.relinearize(
             ciphertext,
             key,
@@ -670,7 +676,7 @@ class Arithmetic:
         )
 
     def add_scalar(self, ciphertext: Ciphertext, scalar: complex) -> Ciphertext:
-        """Add a scalar without changing depth, scale, domain, or RNS basis."""
+        """Add a scalar without changing scale, domain, or RNS basis."""
 
         return _add_scalar(
             self.engine,

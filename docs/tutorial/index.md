@@ -18,7 +18,7 @@ Start with [installation](installation.md) and [security](../developer/security.
 | --- | --- | --- |
 | [01](https://github.com/VisualDust/fhelium/blob/main/examples/01_eager_basics.py) | [Basic CKKS workflow](basic-ckks-workflow.md) | Evaluate one function on Tensors and Ciphertexts, and write the same CKKS steps as Engine operations |
 | [02](https://github.com/VisualDust/fhelium/blob/main/examples/02_eager_key_materials.py) | [Evaluation keys](key-materials.md) | Generate keys on demand and ahead of time, and evaluate on a server that holds no secret key |
-| [03](https://github.com/VisualDust/fhelium/blob/main/examples/03_eager_depth_and_scale.py) | [Depth and scale](depth-and-scale.md) | Inspect per-depth Q bases and plan per-value scales |
+| [03](https://github.com/VisualDust/fhelium/blob/main/examples/03_eager_level_and_scale.py) | [Modulus chain and scale](level-and-scale.md) | Inspect chain bases and plan per-value scales |
 | [04](https://github.com/VisualDust/fhelium/blob/main/examples/04_eager_ntt_reuse.py) | [NTT reuse and late relinearization](late-relinearization-and-ntt-reuse.md) | Schedule reusable NTT operands and delay three-component reduction |
 | [05](https://github.com/VisualDust/fhelium/blob/main/examples/05_eager_rotation_hoisting.py) | [Rotation hoisting](rotation-hoisting.md) | Request grouped rotations and compare with independent calls |
 | [06](https://github.com/VisualDust/fhelium/blob/main/examples/06_eager_batching.py) | [Homogeneous batching](homogeneous-batching.md) | Use leading Tensor batch axes instead of an evaluation loop |
@@ -29,7 +29,7 @@ Start with [installation](installation.md) and [security](../developer/security.
 | Example | Tutorial | Demonstrates |
 | --- | --- | --- |
 | [08](https://github.com/VisualDust/fhelium/blob/main/examples/08_algorithms_linear_polynomial.py) | [Linear layer and polynomial activation](linear-layer-and-polynomial.md) | Apply a planned matrix-vector product and a Chebyshev activation |
-| [09](https://github.com/VisualDust/fhelium/blob/main/examples/09_algorithms_bootstrap.py) | [Bootstrapping](composable-ckks-bootstrap.md) | Refresh a maximum-depth ciphertext on a built-in bootstrap preset |
+| [09](https://github.com/VisualDust/fhelium/blob/main/examples/09_algorithms_bootstrap.py) | [Bootstrapping](composable-ckks-bootstrap.md) | Refresh a maximum-level ciphertext on a built-in bootstrap preset |
 
 ### Values and storage
 

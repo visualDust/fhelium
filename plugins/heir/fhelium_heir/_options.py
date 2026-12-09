@@ -1,8 +1,8 @@
-r"""HEIR parameter files and ``heir-opt`` options for an FHElium configuration.
+r"""HEIR parameter files and ``heir-opt`` options for an FHElium parameter set.
 
-HEIR plans a program over levels $\ell=0,\ldots,M$: fresh ciphertexts are at level $M$, a rescale lowers the level by one, and the greedy policy bootstraps a ciphertext at level 0. The plugin assigns these levels to the FHElium depths $d_0\le d\le d_1$ by $d=d_1-\ell$ with $M=d_1-d_0$, the depth range of :func:`depth_range`. With a bootstrap plan of source depth $s$, $d_1=s-1$ and $d_0$ is the plan's output depth, so HEIR's fresh and refreshed ciphertexts both start at depth $d_0$. HEIR bootstraps a level-0 ciphertext, possibly a product before its rescale; the translation rescales such a product to depth $s$ and switches other inputs to depth $s$ before the refresh. HEIR's target is configured to consume no levels in a bootstrap because the refresh raises into FHElium's separate bootstrap modulus segment. Without a plan, $d_1$ is the largest depth whose modulus $Q_{d_1}$ exceeds its default scale by at least ``headroom_bits`` bits, so a level-0 result decodes values with $|x|<2^{h-1}$ for headroom $h$, and $d_0$ is the smallest depth from which every rescale ratio up to $d_1$ is below $2^{61}$, the range of HEIR's 64-bit moduli.
+Both systems count remaining rescale steps: a rescale lowers the level by one. :func:`level_range` selects the inclusive FHElium range ``(bottom, top)`` exposed to HEIR. HEIR level $h$ maps to FHElium level $h+\mathrm{bottom}$; the integer offset is zero when the complete application chain is exposed. Without a bootstrap plan, ``bottom`` is the lowest level with at least ``headroom_bits`` bits of modulus above its default scale, and ``top`` is the highest reachable level whose rescale ratios fit HEIR's 64-bit moduli. With a plan, ``bottom`` is one above the bootstrap source level, since HEIR's bootstrap model divides by its level-0 modulus; ``top`` is the refreshed output level. The translator rescales pending products or switches other inputs to the source basis before refreshing them.
 
-Level $\ell\ge1$ represents the rescale from depth $d_1-\ell$: for a suffix chain it lists the dropped prime group, and for another chain it holds one prime near the rescale ratio $\rho_{d_1-\ell}$, so HEIR's scale arithmetic follows the configuration's scales. Without a plan, level 0 represents the modulus $Q_{d_1}$ (its primes for a suffix chain, otherwise one prime near $\min(Q_{d_1},2^{60})$). With a plan, level 0 represents the rescale from depth $d_1$ to the bootstrap source depth, because HEIR's bootstrap model divides a level-0 input by the level-0 modulus; the translator reads only the level count, and the configuration supplies the primes. P is the configuration's auxiliary basis and ``logDefaultScale`` the rounded $\log_2$ of the default scale at depth $d_0$.
+HEIR's level-0 modulus represents the selected bottom basis without a plan, or the transition to the bootstrap source basis with one. Higher HEIR levels list dropped prime groups for suffix chains, or primes near the corresponding rescale ratios for other chains. The FHElium parameter set supplies the actual primes during execution. P is the auxiliary basis, and ``logDefaultScale`` is the rounded logarithm of the default scale at ``top``.
 """
 
 from __future__ import annotations
@@ -26,8 +26,8 @@ class HeirOptions:
     """Path named by the ``parameter-file`` pipeline option."""
     arguments: tuple[str, ...]
     """``heir-opt`` arguments before the input file."""
-    depths: tuple[int, int]
-    """FHElium depths $(d_0, d_1)$ of HEIR's levels $M$ and 0."""
+    levels: tuple[int, int]
+    """Inclusive FHElium levels ``(bottom, top)``; HEIR level 0 maps to ``bottom``."""
 
     def command(self, heir_opt: str, source: str) -> list[str]:
         """The ``heir-opt`` command that prints the CKKS module of ``source`` in generic form."""
@@ -40,13 +40,13 @@ class HeirOptions:
         ]
 
 
-def configuration(config: Any) -> fh.CkksConfig:
-    """The :class:`fhelium.CkksConfig` of a configuration, :class:`fhelium.Preset` or preset name."""
-    if isinstance(config, str):
-        config = fh.Preset(config)
-    if isinstance(config, fh.Preset):
-        return fh.CkksConfig.parse(config)
-    return config
+def resolve_parameters(parameters: Any) -> fh.CkksParameters:
+    """The :class:`fhelium.CkksParameters` of a parameter set, :class:`fhelium.Preset` or preset name."""
+    if isinstance(parameters, str):
+        parameters = fh.Preset(parameters)
+    if isinstance(parameters, fh.Preset):
+        return fh.CkksParameters.parse(parameters)
+    return parameters
 
 
 def bootstrap_plan(engine: Any, plan: Mapping[str, Any]) -> Any:
@@ -59,37 +59,42 @@ def bootstrap_plan(engine: Any, plan: Mapping[str, Any]) -> Any:
     return bootstrap.plan(engine, *positional, **arguments)
 
 
-def _plan(config: fh.CkksConfig, plan: Any) -> Any:
+def _plan(parameters: fh.CkksParameters, plan: Any) -> Any:
     if plan is not None and isinstance(plan, Mapping):
-        return bootstrap_plan(Engine(config), plan)
+        return bootstrap_plan(Engine(parameters), plan)
     return plan
 
 
-def depth_range(
-    config: Any, plan: Any = None, *, headroom_bits: float = 20.0
+def level_range(
+    parameters: Any, plan: Any = None, *, headroom_bits: float = 20.0
 ) -> tuple[int, int]:
-    """FHElium depths $(d_0, d_1)$ that HEIR's levels $M$ and 0 represent; see the module documentation."""
-    config = configuration(config)
-    plan = _plan(config, plan)
+    """Inclusive FHElium levels ``(bottom, top)`` represented by HEIR; see the module documentation."""
+    parameters = resolve_parameters(parameters)
+    plan = _plan(parameters, plan)
+    chain = parameters.chain
     if plan is not None:
-        return plan.stages()[-1].output_depth, plan.source_depth - 1
+        return chain.level(plan.source_basis) + 1, chain.level(
+            plan.output_basis
+        )
     log_q = [
-        math.log2(math.prod(config.q_moduli[i] for i in config.q_prime_ids(d)))
-        for d in range(config.max_depth + 1)
+        math.log2(math.prod(parameters.moduli_of(basis))) for basis in chain
     ]
     usable = [
-        d
-        for d in range(config.max_depth + 1)
-        if log_q[d] - math.log2(config.scale_at(d)) >= headroom_bits
+        level
+        for level in range(len(chain))
+        if log_q[level] - math.log2(chain.scales[level]) >= headroom_bits
     ]
     if not usable:
         raise ValueError(
-            f"no depth of the configuration has {headroom_bits} bits of modulus above its scale"
+            f"no chain basis of the parameter set has {headroom_bits} bits of modulus above its scale"
         )
-    top = max(usable)
-    bottom = top
-    while bottom > 0 and config.rescale_divisor(bottom - 1) < 2**61:
-        bottom -= 1
+    bottom = min(usable)
+    top = bottom
+    while (
+        top + 1 < len(chain)
+        and parameters.rescale_divisor(chain[top + 1]) < 2**61
+    ):
+        top += 1
     return bottom, top
 
 
@@ -113,33 +118,35 @@ def _is_prime(n: int) -> bool:
 
 
 def _levels(
-    config: fh.CkksConfig, bottom: int, top: int, bootstrapped: bool
+    parameters: fh.CkksParameters, bottom: int, top: int, bootstrapped: bool
 ) -> tuple[list[int], list[int]]:
-    if config.is_suffix_chain:
-        groups = config.suffix_groups
+    chain = parameters.chain
+    if chain.is_suffix_chain:
+        groups = [parameters.moduli_of(chain[0])] + [
+            parameters.moduli_of(
+                sorted(set(chain[level]) - set(chain[level - 1]))
+            )
+            for level in range(1, len(chain))
+        ]
         first = (
-            list(groups[top])
+            list(groups[bottom])
             if bootstrapped
-            else [p for g in groups[top:] for p in g]
+            else list(parameters.moduli_of(chain[bottom]))
         )
         levels = [first] + [
-            list(groups[top - level]) for level in range(1, top - bottom + 1)
+            list(groups[level]) for level in range(bottom + 1, top + 1)
         ]
         return [p for level in levels for p in level], [
             len(level) for level in levels
         ]
-    if bootstrapped:
-        targets = [round(config.rescale_divisor(top))]
-    else:
-        targets = [
-            min(
-                math.prod(config.q_moduli[i] for i in config.q_prime_ids(top)),
-                2**60,
-            )
-        ]
+    targets = [
+        round(parameters.rescale_divisor(chain[bottom]))
+        if bootstrapped
+        else min(math.prod(parameters.moduli_of(chain[bottom])), 2**60)
+    ]
     targets += [
-        round(config.rescale_divisor(top - level))
-        for level in range(1, top - bottom + 1)
+        round(parameters.rescale_divisor(chain[level]))
+        for level in range(bottom + 1, top + 1)
     ]
     chosen: list[int] = []
     for target in targets:
@@ -151,7 +158,7 @@ def _levels(
 
 
 def heir_options(
-    config: Any,
+    parameters: Any,
     plan: Any = None,
     *,
     parameter_file: str = "fhelium-params.yaml",
@@ -159,21 +166,21 @@ def heir_options(
     pipeline_options: Mapping[str, Any] | None = None,
     headroom_bits: float = 20.0,
 ) -> HeirOptions:
-    """HEIR parameter file and ``heir-opt`` options that plan a program on ``config``.
+    """HEIR parameter file and ``heir-opt`` options that plan a program on ``parameters``.
 
-    ``plan`` is a :class:`fhelium.bootstrap.BootstrapPlan` or keyword arguments of :func:`fhelium.bootstrap.plan` (``preset`` names the profile). ``headroom_bits`` selects the deepest depth without a plan, as described in the module documentation. ``pipeline_options`` adds or replaces ``--mlir-to-ckks`` options.
+    ``plan`` is a :class:`fhelium.bootstrap.BootstrapPlan` or keyword arguments of :func:`fhelium.bootstrap.plan` (``preset`` names the profile). ``headroom_bits`` selects the lowest usable level without a plan, as described in the module documentation. ``pipeline_options`` adds or replaces ``--mlir-to-ckks`` options.
     """
 
-    config = configuration(config)
-    plan = _plan(config, plan)
-    bottom, top = depth_range(config, plan, headroom_bits=headroom_bits)
-    q, per_level = _levels(config, bottom, top, plan is not None)
-    scale_bits = round(math.log2(config.scale_at(bottom)))
-    parameters = "\n".join(
+    parameters = resolve_parameters(parameters)
+    plan = _plan(parameters, plan)
+    bottom, top = level_range(parameters, plan, headroom_bits=headroom_bits)
+    q, per_level = _levels(parameters, bottom, top, plan is not None)
+    scale_bits = round(math.log2(parameters.chain.scales[top]))
+    parameter_text = "\n".join(
         [
-            f"logN: {config.logN}",
+            f"logN: {parameters.ring.logN}",
             f"Q: [{', '.join(map(str, q))}]",
-            f"P: [{', '.join(map(str, config.p_moduli))}]",
+            f"P: [{', '.join(map(str, parameters.moduli_of(parameters.spare_prime_ids)))}]",
             f"logDefaultScale: {scale_bits}",
             f"moduliPerLevel: [{', '.join(map(str, per_level))}]",
             "",
@@ -196,13 +203,13 @@ def heir_options(
         f"--apply-config-override=config={','.join(overrides)}",
         "--mlir-to-ckks=" + " ".join(f"{k}={v}" for k, v in options.items()),
     )
-    return HeirOptions(parameters, parameter_file, arguments, (bottom, top))
+    return HeirOptions(parameter_text, parameter_file, arguments, (bottom, top))
 
 
 __all__ = [
     "HeirOptions",
     "bootstrap_plan",
-    "configuration",
-    "depth_range",
+    "resolve_parameters",
+    "level_range",
     "heir_options",
 ]

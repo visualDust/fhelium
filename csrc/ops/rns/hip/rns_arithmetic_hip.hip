@@ -24,11 +24,11 @@ enum class UnaryRnsOperation : int {
   kShiftPositive,
 };
 
-template <typename scalar_t, BinaryRnsOperation operation>
+template <typename scalar_t, BinaryRnsOperation operation, typename offsets_t>
 __global__ void rns_binary_kernel(
-    RnsRowsAccessor32<scalar_t> out,
-    const RnsRowsAccessor32<scalar_t> lhs,
-    const RnsRowsAccessor32<scalar_t> rhs,
+    RnsRowsAccessor32<scalar_t, offsets_t> out,
+    const RnsRowsAccessor32<scalar_t, offsets_t> lhs,
+    const RnsRowsAccessor32<scalar_t, offsets_t> rhs,
     const HipTensorAccessor32<scalar_t, 2> params) {
   const int row = blockIdx.x;
   const int coefficient = blockIdx.y * blockDim.x + threadIdx.x;
@@ -55,11 +55,11 @@ __global__ void rns_binary_kernel(
   }
 }
 
-template <typename scalar_t, RepetitionLayout layout>
+template <typename scalar_t, RepetitionLayout layout, typename offsets_t>
 __global__ void rns_montgomery_mul_compressed_kernel(
-    RnsRowsAccessor32<scalar_t> out,
-    const RnsRowsAccessor32<scalar_t> lhs,
-    const RnsRowsAccessor32<scalar_t> compressed_rhs,
+    RnsRowsAccessor32<scalar_t, offsets_t> out,
+    const RnsRowsAccessor32<scalar_t, offsets_t> lhs,
+    const RnsRowsAccessor32<scalar_t, offsets_t> compressed_rhs,
     const HipTensorAccessor32<scalar_t, 2> params,
     int unique_mask,
     int repeat_shift) {
@@ -90,11 +90,15 @@ void launch_binary(const RnsRows& out,
   dim3 grid(lhs.size(1),
             (lhs.size(2) + kHipBlockSize - 1) / kHipBlockSize,
             lhs.size(0));
-  rns_binary_kernel<scalar_t, operation><<<grid, kHipBlockSize, 0, stream>>>(
-      FHELIUM_RNS_ROWS32(out, scalar_t),
-      FHELIUM_RNS_ROWS32(lhs, scalar_t),
-      FHELIUM_RNS_ROWS32(rhs, scalar_t),
-      FHELIUM_HIP_ACCESSOR32(params, scalar_t, 2));
+  dispatch_rns_rows32<scalar_t>(
+      [&](auto out_view, auto lhs_view, auto rhs_view) {
+        rns_binary_kernel<scalar_t, operation><<<grid, kHipBlockSize, 0, stream>>>(
+            out_view,
+            lhs_view,
+            rhs_view,
+            FHELIUM_HIP_ACCESSOR32(params, scalar_t, 2));
+      },
+      out, lhs, rhs);
 }
 
 template <BinaryRnsOperation operation>
@@ -216,11 +220,11 @@ __global__ void rns_montgomery_mul_row_scalars_kernel(
                      params[RNS_PARAM_NEG_INV_MODULUS_HI][row]);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename offsets_t>
 __global__ void rns_add_lazy_twice_modulus_kernel(
-    RnsRowsAccessor32<scalar_t> out,
-    const RnsRowsAccessor32<scalar_t> lhs,
-    const RnsRowsAccessor32<scalar_t> rhs,
+    RnsRowsAccessor32<scalar_t, offsets_t> out,
+    const RnsRowsAccessor32<scalar_t, offsets_t> lhs,
+    const RnsRowsAccessor32<scalar_t, offsets_t> rhs,
     const HipTensorAccessor32<scalar_t, 1> twice_modulus) {
   const int row = blockIdx.x;
   const int coefficient = blockIdx.y * blockDim.x + threadIdx.x;
@@ -330,14 +334,18 @@ void rns_montgomery_mul_compressed_hip(const torch::Tensor lhs,
         dim3 grid(lhs_rows.size(1),
                   (lhs_rows.size(2) + kHipBlockSize - 1) / kHipBlockSize,
                   lhs_rows.size(0));
-        rns_montgomery_mul_compressed_kernel<scalar_t, layout>
-            <<<grid, kHipBlockSize, 0, stream>>>(
-                FHELIUM_RNS_ROWS32(out_rows, scalar_t),
-                FHELIUM_RNS_ROWS32(lhs_rows, scalar_t),
-                FHELIUM_RNS_ROWS32(rhs_rows, scalar_t),
-                FHELIUM_HIP_ACCESSOR32(rns_params, scalar_t, 2),
-                unique_mask,
-                repeat_shift);
+        dispatch_rns_rows32<scalar_t>(
+            [&](auto out_rows_view, auto lhs_rows_view, auto rhs_rows_view) {
+              rns_montgomery_mul_compressed_kernel<scalar_t, layout>
+                  <<<grid, kHipBlockSize, 0, stream>>>(
+                      out_rows_view,
+                      lhs_rows_view,
+                      rhs_rows_view,
+                      FHELIUM_HIP_ACCESSOR32(rns_params, scalar_t, 2),
+                      unique_mask,
+                      repeat_shift);
+            },
+            out_rows, lhs_rows, rhs_rows);
       });
 }
 
@@ -438,12 +446,16 @@ void rns_add_lazy_with_twice_modulus_out_hip(const torch::Tensor lhs,
         dim3 grid(lhs_rows.size(1),
                   (lhs_rows.size(2) + kHipBlockSize - 1) / kHipBlockSize,
                   lhs_rows.size(0));
-        rns_add_lazy_twice_modulus_kernel<scalar_t>
-            <<<grid, kHipBlockSize, 0, stream>>>(
-                FHELIUM_RNS_ROWS32(out_rows, scalar_t),
-                FHELIUM_RNS_ROWS32(lhs_rows, scalar_t),
-                FHELIUM_RNS_ROWS32(rhs_rows, scalar_t),
-                FHELIUM_HIP_ACCESSOR32(twice_modulus, scalar_t, 1));
+        dispatch_rns_rows32<scalar_t>(
+            [&](auto out_rows_view, auto lhs_rows_view, auto rhs_rows_view) {
+              rns_add_lazy_twice_modulus_kernel<scalar_t>
+                  <<<grid, kHipBlockSize, 0, stream>>>(
+                      out_rows_view,
+                      lhs_rows_view,
+                      rhs_rows_view,
+                      FHELIUM_HIP_ACCESSOR32(twice_modulus, scalar_t, 1));
+            },
+            out_rows, lhs_rows, rhs_rows);
       });
 }
 

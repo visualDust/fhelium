@@ -1,6 +1,6 @@
 # Multiplication, key switching, and rescale
 
-Ciphertext multiplication forms a component convolution, key switching changes the secret-key relation, and rescale computes a rounded quotient that replaces one depth's Q basis by the next. Their implementations share RNS basis-conversion and NTT algorithms while preserving active rows, per-value scale, and residue representation.
+Ciphertext multiplication forms a component convolution, key switching changes the secret-key relation, and rescale computes a rounded quotient that replaces one level's Q basis by the next. Their implementations share RNS basis-conversion and NTT algorithms while preserving active rows, per-value scale, and residue representation.
 
 ## Numerical implementation path
 
@@ -43,7 +43,7 @@ flowchart LR
     PT --> M1
 ```
 
-The output scale is multiplied, but depth is unchanged until a rescale. `multiply_plaintext` does not perform hidden forward or inverse NTTs; the caller places transitions around a multiplication region directly or through selected Compile passes. Compatible products may be added in NTT form and converted to coefficient-domain standard residues once before rescale. Prepared plaintext reuse must match depth, scale, basis, prime IDs, domain, and residue representation exactly.
+The output scale is multiplied, but level is unchanged until a rescale. `multiply_plaintext` does not perform hidden forward or inverse NTTs; the caller places transitions around a multiplication region directly or through selected Compile passes. Compatible products may be added in NTT form and converted to coefficient-domain standard residues once before rescale. Prepared plaintext reuse must match level, scale, basis, prime IDs, domain, and residue representation exactly.
 
 ## Ciphertext multiplication
 
@@ -54,7 +54,7 @@ $$
 (c_0d_0,\;c_0d_1+c_1d_0,\;c_1d_1).
 $$
 
-Two-component multiplication requires compatible NTT/Montgomery inputs and returns a three-component NTT/Montgomery ciphertext. The result scale is the product $\Delta_c\Delta_d$; equal input scales give $\Delta^2$. The caller or selected scheduling passes place relinearization and rescale. A caller may request them separately or select a relinearization that also performs the rescale to the next depth.
+Two-component multiplication requires compatible NTT/Montgomery inputs and returns a three-component NTT/Montgomery ciphertext. The result scale is the product $\Delta_c\Delta_d$; equal input scales give $\Delta^2$. The caller or selected scheduling passes place relinearization and rescale. A caller may request them separately or select a relinearization that also performs the rescale to the next level.
 
 ## Relinearization
 
@@ -74,9 +74,9 @@ graph LR
     T --> OUT
 ```
 
-The original first two components are combined with corrections that replace the $s^2$ dependency represented by `e2`. With `rescale=False`, depth, Q rows and actual scale are preserved. Coefficient output inverses all required terms. NTT output inverses only `e2` for digit decomposition, retains the first two components as evaluations, and adds NTT-domain corrections.
+The original first two components are combined with corrections that replace the $s^2$ dependency represented by `e2`. With `rescale=False`, level, Q rows and actual scale are preserved. Coefficient output inverses all required terms. NTT output inverses only `e2` for digit decomposition, retains the first two components as evaluations, and adds NTT-domain corrections.
 
-`Engine.relinearize(product, key, rescale=True, ...)` combines relinearization with the rescale to the next depth. Let $P$ be the key's auxiliary product, $D$ the product of the dropped Q primes $D_l$, $R$ the product of the introduced Q primes $R_l$ (one for a suffix chain), $v_i$ the accumulated key products before adding the original component $a_i$, and $H_P,H_D$ the respective rounding offsets. Floor uses offset zero; nearest uses $(M-1)/2$ for an odd divisor $M$. Coefficient-wise integer division satisfies
+`Engine.relinearize(product, key, rescale=True, ...)` combines relinearization with the rescale to the next level. Let $P$ be the key's auxiliary product, $D$ the product of the dropped Q primes $D_l$, $R$ the product of the introduced Q primes $R_l$ (one for a suffix chain), $v_i$ the accumulated key products before adding the original component $a_i$, and $H_P,H_D$ the respective rounding offsets. Floor uses offset zero; nearest uses $(M-1)/2$ for an odd divisor $M$. Coefficient-wise integer division satisfies
 
 $$
 \left\lfloor\frac{\left\lfloor(v_i+H_P)/P\right\rfloor+a_i+H_D}{D}\right\rfloor
@@ -84,7 +84,7 @@ $$
 \left\lfloor\frac{v_i+P a_i+H_P+P H_D}{P D}\right\rfloor.
 $$
 
-When $R_l$ is nonempty, the numerator is first multiplied by $R$ on every product row, and the quotient is taken over the ordered basis $(B_{l+1},P,D_l)$. The key is selected at the product's input depth. The result has two components, advances depth by one, carries the prime IDs of $B_{l+1}$, and carries actual scale $\Delta_{product}R/D$. `moddown_rounding` and `rescale_rounding` choose the two offsets independently. When both select nearest, their combined offset is $(PD-1)/2$.
+When $R_l$ is nonempty, the numerator is first multiplied by $R$ on every product row, and the quotient is taken over the ordered basis $(B_{l+1},P,D_l)$. The key is selected for the product's input basis. The result has two components, moves to the next chain basis, carries the prime IDs of $B_{l+1}$, and carries actual scale $\Delta_{product}R/D$. `moddown_rounding` and `rescale_rounding` choose the two offsets independently. When both select nearest, their combined offset is $(PD-1)/2$.
 
 RNS owns the shared quotient over $PD$ and its ordered numerical operands. The numerator adds $P a_i$ on Q rows and zero on P rows. Coefficient output evaluates this quotient in coefficient representation. NTT output retains the surviving Q evaluations, inverses only the dropped Q and P rows, and transforms the resulting quotient correction. Whole execution and logical lowering use the same numerator, offset and output-state equations. Capture records the compound operation's joint materials; separately requested relinearization and rescale retain their own operands and transitions.
 
@@ -107,13 +107,13 @@ flowchart TB
 
 Each stage has distinct row, basis, and representation requirements. Fusing stages may be useful, but a fused operator must preserve the same observable state and residue-range assumptions.
 
-## Hybrid digits across depths
+## Hybrid digits across levels
 
 `KeySwitchKey.digit_prime_ids` records the mathematical Q-prime support of each stored key plane. `prime_ids` records the stored QP rows. These facts travel with copies, device moves, subclasses and serialized keys; neither an Engine default nor a Tensor shape supplies a missing partition.
 
-Reusing an existing key on a smaller Q basis intersects each original digit support with active Q and retains its stored Tensor plane index. Fresh generation with `source_depth=0` and the default P uses the configured depth-zero decomposition. Selecting another source depth or supplying `p_prime_ids` uses a greedy partition of the active Q basis constrained by the chosen auxiliary product. In either scope, `digit_prime_ids=` supplies a caller-selected partition. The resulting supports are recorded on the new key. Restricting an existing key and generating a compact key therefore retain their respective mathematical digit definitions.
+Reusing an existing key on a smaller Q basis intersects each original digit support with active Q and retains its stored Tensor plane index. Fresh generation for a chain basis with the default auxiliary primes uses the decomposition of `parameters.key_layout(source_basis)`. Supplying `p_prime_ids` uses a greedy partition of the source basis constrained by the chosen auxiliary product. In either scope, `digit_prime_ids=` supplies a caller-selected partition. The resulting supports are recorded on the new key. Restricting an existing key and generating a compact key therefore retain their respective mathematical digit definitions.
 
-Key generation stores `[Q_source | P_key]` in that order. Operand preparation projects parameters and NTT tables into `[Q_active | P_key]`, retaining the key's physical Q offset and original digit-plane indices. RNS quotient tables use the same ordered basis. The product $P_{key}^{-1}$ is computed only on the active Q rows, which are disjoint from P; inactive catalog Q rows may themselves belong to P. Prepared numerical operands carry these projections through whole execution and logical lowering. When supplied operands already determine the physical extent, absent depth or row identities remain unknown rather than being inferred from the configuration's default P.
+Key generation stores `[Q_source | P_key]` in that order. Operand preparation projects parameters and NTT tables into `[Q_active | P_key]`, retaining the key's physical Q offset and original digit-plane indices. RNS quotient tables use the same ordered basis. The product $P_{key}^{-1}$ is computed only on the active Q rows, which are disjoint from P; inactive catalog Q rows may themselves belong to P. Prepared numerical operands carry these projections through whole execution and logical lowering. When supplied operands already determine the physical extent, absent level or row identities remain unknown rather than being inferred from the configuration's default P.
 
 `key_row_start` is a physical offset into the supplied key Tensor. Operand preparation, whole-operation execution and lowering use the actual partition and ordered row IDs. A shared `EvaluationKeySet` may contain multiple layouts for one role or step. Selection checks active Q support, P rows, physical layout, ring dimension, dtype and device. Keys selected for one hoisted or aggregated group must share the effective digit partition and physical interpretation required by that operation.
 
@@ -142,7 +142,7 @@ The native product accumulator can gather the prepared digit's NTT indices while
 
 ### Keeping key-switch outputs in NTT representation
 
-`Engine.rotate_with_key(..., output_domain="ntt")`, `Engine.rotate_many_with_keys(..., output_domain="ntt")`, `relinearize`, `switch_key`, `conjugate`, and the corresponding CKKS operation attributes request NTT/Montgomery outputs. The default remains coefficient/standard. Output representation alone preserves Q rows, depth and actual scale; `relinearize(..., rescale=True)` additionally applies the complete-group state transition described above.
+`Engine.rotate_with_key(..., output_domain="ntt")`, `Engine.rotate_many_with_keys(..., output_domain="ntt")`, `relinearize`, `switch_key`, `conjugate`, and the corresponding CKKS operation attributes request NTT/Montgomery outputs. The default remains coefficient/standard. Output representation alone preserves Q rows, level and actual scale; `relinearize(..., rescale=True)` additionally applies the complete-group state transition described above.
 
 The logical `rns.ModDownNttQpToQOp` removes P without inverting the Q rows. For QP NTT data $\widehat{x}$, let $r\in[0,P)$ be the coefficient representative reconstructed from the P residues. Then
 
@@ -162,7 +162,7 @@ The same NTT policy also supports streaming digit consumption: the last NTT stag
 
 ## Rescale
 
-For the transition from depth $l$ to $l+1$, let $D_l=B_l\setminus B_{l+1}$ be the dropped primes, $R_l=B_{l+1}\setminus B_l$ the introduced primes, $D=\prod D_l$, $R=\prod R_l$, and $H=\lfloor D/2\rfloor$ for nearest or $0$ for floor rounding. `rns.RescaleOp` computes
+For the transition from basis $B_l$ to $B_{l+1}$, let $D_l=B_l\setminus B_{l+1}$ be the dropped primes, $R_l=B_{l+1}\setminus B_l$ the restored primes, $D=\prod D_l$, $R=\prod R_l$, and $H=\lfloor D/2\rfloor$ for nearest or $0$ for floor rounding. `rns.RescaleOp` computes
 
 $$
 c'=\left\lfloor\frac{cR+H}{D}\right\rfloor\pmod{Q_{l+1}}.
@@ -181,11 +181,11 @@ flowchart LR
 
 After the multiplication by $R$, the rows of $R_l$ hold $cR\equiv0$, so placing the retained rows of $B_l\cap B_{l+1}$ into the target order and leaving zero in the rows of $R_l$ gives the residues of $cR+H$ over $B_{l+1}$. The quotient uses the successive trailing-row division of ModDown over the ordered basis $(B_{l+1}, D_l)$; it divides by the complete dropped product with one rounding step. When $R_l$ is empty, the multiplication and placement are omitted and the retained rows are the target rows.
 
-The implementation selects constants and tables by configured prime identities, not by compact row positions. Output metadata records depth $l+1$, the prime IDs of $B_{l+1}$, and actual scale $\Delta/\rho_l$ with $\rho_l=D/R$.
+The implementation selects constants and tables by configured prime identities, not by compact row positions. Output metadata records the prime IDs of $B_{l+1}$ and actual scale $\Delta/\rho_l$ with $\rho_l=D/R$.
 
 NTT/Montgomery input can remain in that representation. The implementation inverts only the rows of $D_l$ to obtain the quotient correction, converts that correction to the target rows, transforms it, and adds it to the target evaluations multiplied by $D^{-1}$. This is congruent to coefficient rescale followed by a forward NTT without inverting the surviving input rows.
 
-`mod_switch_to_depth` to a target basis $B_t\not\subseteq B_l$ uses the same operation from $B_l$ to $B_t$ after multiplying by the integer $k=\operatorname{round}(\Delta_t\rho/\Delta)$, so the result records the target depth's default scale $\Delta_t$.
+`mod_switch` to a target basis $B_t\not\subseteq B_l$ uses the same operation from $B_l$ to $B_t$ after multiplying by the integer $k=\operatorname{round}(\Delta_t\rho/\Delta)$, so the result records the default scale $\Delta_t$ of $B_t$.
 
 ## Correctness hazards
 
@@ -206,8 +206,8 @@ For a change in these paths, cover:
 
 ```text
 fresh single operation
-chained operation across several depths
-depth 0 / middle / maximum depth
+chained operation across several chain bases
+first / middle / last chain basis
 single-row digit and shortened digit
 Q / QP
 2 / 3 components

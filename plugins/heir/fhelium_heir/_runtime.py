@@ -31,13 +31,13 @@ def _same_domain(engine, lhs, rhs):
 
 
 def add(engine, lhs, rhs):
-    """``ckks.add``: $c_l+c_r$ at equal depth and actual scale."""
+    """``ckks.add``: $c_l+c_r$ at equal level and actual scale."""
     lhs, rhs = _same_domain(engine, lhs, rhs)
     return engine.add(lhs, rhs)
 
 
 def subtract(engine, lhs, rhs):
-    """``ckks.sub``: $c_l-c_r$ at equal depth and actual scale."""
+    """``ckks.sub``: $c_l-c_r$ at equal level and actual scale."""
     lhs, rhs = _same_domain(engine, lhs, rhs)
     return engine.subtract(lhs, rhs)
 
@@ -47,31 +47,37 @@ def multiply(engine, lhs, rhs):
     return engine.multiply(_ntt(engine, lhs), _ntt(engine, rhs))
 
 
-def multiply_plaintext(engine, ciphertext, message, depth, scale):
-    """``ckks.mul_plain``: encode ``message`` at ``depth`` and ``scale`` and multiply."""
+def multiply_plaintext(engine, ciphertext, message, level, scale):
+    """``ckks.mul_plain``: encode ``message`` on chain basis ``level`` at ``scale`` and multiply."""
     plaintext = engine.prepare_plaintext_for_multiplication(
         engine.encode(
-            message, depth=depth, scale=scale, device=ciphertext.device
+            message,
+            basis=engine.parameters.chain[level],
+            scale=scale,
+            device=ciphertext.device,
         )
     )
     return engine.multiply_plaintext(_ntt(engine, ciphertext), plaintext)
 
 
-def add_plaintext(engine, ciphertext, message, depth, scale):
+def add_plaintext(engine, ciphertext, message, level, scale):
     """``ckks.add_plain``: encode ``message`` at the ciphertext's actual scale and add it."""
     plaintext = engine.prepare_plaintext_for_addition(
         engine.encode(
-            message, depth=depth, scale=scale, device=ciphertext.device
+            message,
+            basis=engine.parameters.chain[level],
+            scale=scale,
+            device=ciphertext.device,
         ),
         polynomial_domain=ciphertext.polynomial_domain,
     )
     return engine.add_plaintext(ciphertext, plaintext)
 
 
-def subtract_plaintext(engine, ciphertext, message, depth, scale):
+def subtract_plaintext(engine, ciphertext, message, level, scale):
     """``ckks.sub_plain``: $c-p=-((-c)+p)$."""
     negated = engine.negate(ciphertext)
-    return engine.negate(add_plaintext(engine, negated, message, depth, scale))
+    return engine.negate(add_plaintext(engine, negated, message, level, scale))
 
 
 def bootstrap(engine, ciphertext, prepared):

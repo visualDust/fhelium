@@ -1728,3 +1728,13 @@ body {
     border: 1px solid CanvasText;
   }
 }
+
+.VPHome .home-gallery-more {
+  margin: 20px 0 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.VPHome .home-gallery-more a::after {
+  content: ' →';
+}

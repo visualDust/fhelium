@@ -3,11 +3,12 @@ from __future__ import annotations
 from dataclasses import FrozenInstanceError
 
 import pytest
-from fhelium import CkksConfig, Preset, config
+from fhelium import Ring, assemble_chain
+from fhelium import CkksParameters, Preset, config
 from fhelium.eager import Engine
 from fhelium.config import (
     SecurityAssessment,
-    assess_config_security,
+    assess_parameter_security,
     assess_security,
 )
 from fhelium.errors import (
@@ -16,17 +17,13 @@ from fhelium.errors import (
 )
 
 
-def _config(**overrides: object) -> CkksConfig:
-    base = CkksConfig.parse(Preset.slots8192_scale40_depth7)
-    parameters: dict[str, object] = {
-        "q_moduli": base.q_moduli,
-        "q_bases": base.q_bases,
-        "scales": base.scales,
-        "p_moduli": base.p_moduli,
-        "logN": base.logN,
-    }
-    parameters.update(overrides)
-    return CkksConfig(**parameters)  # type: ignore[arg-type]
+def _parameters(**ring: object) -> CkksParameters:
+    base = CkksParameters.parse(Preset.slots8192_scale40_levels7)
+    return CkksParameters(
+        ring=Ring(logN=base.ring.logN, **ring),  # type: ignore[arg-type]
+        primes=base.primes,
+        chain=base.chain,
+    )
 
 
 _TABLE_ROWS = {
@@ -197,33 +194,37 @@ def test_invalid_raw_modulus_inputs_raise_clear_errors(
 
 
 @pytest.mark.parametrize("sigma", [0.0, -1.0, float("inf"), float("nan")])
-def test_config_rejects_nonpositive_or_nonfinite_sigma(sigma: float) -> None:
+def test_parameters_rejects_nonpositive_or_nonfinite_sigma(
+    sigma: float,
+) -> None:
     with pytest.raises(ValueError, match="positive and finite"):
-        _config(sigma=sigma)
+        _parameters(sigma=sigma)
 
 
-def test_disabled_enforcement_keeps_unsupported_config_printable() -> None:
-    config = _config(
+def test_disabled_enforcement_keeps_unsupported_parameters_printable() -> None:
+    parameters = _parameters(
         sigma=3.2,
         security_bits=129,
         enforce_security_budget=False,
     )
 
-    assert "maximum_modulus_bits=unsupported" in str(config)
-    assert config.security_assessment.status == "unsupported"
+    assert "maximum_modulus_bits=unsupported" in str(parameters)
+    assert parameters.security_assessment.status == "unsupported"
 
 
-def test_config_security_state_and_modulus_sequences_are_immutable() -> None:
-    config = _config()
-    assessment = config.security_assessment
+def test_parameters_security_state_and_modulus_sequences_are_immutable() -> (
+    None
+):
+    parameters = _parameters()
+    assessment = parameters.security_assessment
 
-    with pytest.raises(AttributeError, match="CkksConfig is immutable"):
-        config.sigma = 3.2
+    with pytest.raises(AttributeError, match="CkksParameters is immutable"):
+        parameters.ring = Ring(logN=13)
     with pytest.raises(AttributeError):
-        config.moduli.append((1 << 61) - 1)  # type: ignore[attr-defined]
+        parameters.primes.append((1 << 61) - 1)  # type: ignore[attr-defined]
 
-    assert config.security_assessment is assessment
-    assert assessment.modulus_bits == config.total_modulus_bits
+    assert parameters.security_assessment is assessment
+    assert assessment.modulus_bits == parameters.total_modulus_bits
 
 
 @pytest.mark.parametrize(
@@ -234,7 +235,7 @@ def test_removed_false_security_choices_are_rejected(
     removed_field: str,
 ) -> None:
     with pytest.raises(TypeError, match="unexpected keyword"):
-        _config(**{removed_field: True})
+        _parameters(**{removed_field: True})
 
 
 def test_assessment_is_immutable() -> None:
@@ -246,40 +247,47 @@ def test_assessment_is_immutable() -> None:
         assessment.status = "exceeds"  # type: ignore[misc]
 
 
-def test_config_convenience_assesses_the_exact_complete_qp_product() -> None:
-    config = CkksConfig.parse(Preset.slots8192_scale40_depth7)
+def test_parameters_convenience_assesses_the_exact_complete_qp_product() -> (
+    None
+):
+    parameters = CkksParameters.parse(Preset.slots8192_scale40_levels7)
 
-    assessment = assess_config_security(config)
+    assessment = assess_parameter_security(parameters)
 
-    assert assessment == config.security_assessment
-    assert assessment.modulus_bits == config.total_modulus_bits
-    assert assessment.maximum_modulus_bits == config.maximum_modulus_bits
+    assert assessment == parameters.security_assessment
+    assert assessment.modulus_bits == parameters.total_modulus_bits
+    assert assessment.maximum_modulus_bits == parameters.maximum_modulus_bits
     assert assessment.status == "meets"
 
 
 def test_engine_enforces_security_budget_at_construction() -> None:
-    config = CkksConfig.catalog_suffix_chain(
-        logN=14, scale_bits=30, depth=12, p_count=1, catalog_logN=16
+    parameters = assemble_chain(
+        ring=Ring(logN=14),
+        rescales=(30,) * 12,
+        terminal=30,
+        auxiliary=(1, 60),
+        scale=2.0**30,
+        prime_logN=16,
     )
-    assert config.security_assessment.status == "exceeds"
+    assert parameters.security_assessment.status == "exceeds"
 
     with pytest.raises(SecurityBudgetExceededError):
-        Engine(config)
+        Engine(parameters)
 
 
 def test_engine_rejects_unsupported_sigma_at_construction() -> None:
-    config = _config(sigma=3.2)
+    parameters = _parameters(sigma=3.2)
 
     with pytest.raises(SecurityParametersUnsupportedError):
-        Engine(config)
+        Engine(parameters)
 
 
 def test_public_exports() -> None:
     assert config.SecurityAssessment is SecurityAssessment
     assert config.assess_security is assess_security
-    assert config.assess_config_security is assess_config_security
+    assert config.assess_parameter_security is assess_parameter_security
     assert {
         "SecurityAssessment",
         "assess_security",
-        "assess_config_security",
+        "assess_parameter_security",
     } <= set(config.__all__)

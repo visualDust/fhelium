@@ -29,19 +29,19 @@ class BalancedPowerPlan:
     To construct $x^n$, the evaluator recursively multiplies
     $x^{\lfloor n/2\rfloor}$ by $x^{\lceil n/2\rceil}$. Every exponent is
     cached for one call, so terms share intermediate ciphertexts. Terms are
-    depth-aligned using a basis scale recurrence anchored at the input.
+    level-aligned using a basis scale recurrence anchored at the input.
     Each active coefficient multiplication
-    consumes one final depth.
+    consumes one final level.
 
     `evaluate` consumes a two-component coefficient-domain, standard-RNS Q
     ciphertext representing the basis coordinate $x$. Its dense payload axes
-    are `[component, *batch, limb, coefficient]`; all batch members share depth,
+    are `[component, *batch, limb, coefficient]`; all batch members share level,
     scale, and `prime_ids`. The method is functional. Each ciphertext
     product converts operands to NTT/Montgomery form, multiplies to three
     components, relinearizes back to two coefficient-domain standard
     components, and rescales by the complete Q group product while retaining
     actual scale. The final result is coefficient-domain
-    standard RNS over Q at `ciphertext.depth + required_depths(polynomial)`,
+    standard RNS over Q at `arithmetic.level(ciphertext) - consumed_levels(polynomial)`,
     with the corresponding `prime_ids`, unchanged batch shape, two components,
     and the coefficient-product target scale.
     """
@@ -54,7 +54,7 @@ class BalancedPowerPlan:
         """Return multiplying operations executed by :meth:`evaluate`.
 
         Coefficient multiplication counts only active nonconstant terms.
-        Alignment multiplication counts every multiply-by-one depth advance,
+        Alignment multiplication counts every multiply-by-one consumed_levels advance,
         including advances used inside the shared power tree and before term
         addition. Additions and plaintext encoding are not multiplications.
         """
@@ -75,30 +75,34 @@ class BalancedPowerPlan:
 
         ciphertext_multiplications = 0
         alignment_multiplications = 0
-        power_depths: dict[int, int] = {1: 0}
+        power_consumed_levels: dict[int, int] = {1: 0}
 
-        def power_depth(exponent: int) -> int:
+        def power_cost(exponent: int) -> int:
             nonlocal ciphertext_multiplications, alignment_multiplications
-            cached = power_depths.get(exponent)
+            cached = power_consumed_levels.get(exponent)
             if cached is not None:
                 return cached
-            left = power_depth(exponent // 2)
-            right = power_depth(exponent - exponent // 2)
+            left = power_cost(exponent // 2)
+            right = power_cost(exponent - exponent // 2)
             alignment_multiplications += abs(left - right)
-            depth = max(left, right) + 1
+            consumed_levels = max(left, right) + 1
             ciphertext_multiplications += 1
-            power_depths[exponent] = depth
-            return depth
+            power_consumed_levels[exponent] = consumed_levels
+            return consumed_levels
 
-        result_depth: int | None = None
+        result_consumed_levels: int | None = None
         for degree in degrees:
-            term_depth = power_depth(degree) + 1
-            if result_depth is None:
-                result_depth = term_depth
+            term_consumed_levels = power_cost(degree) + 1
+            if result_consumed_levels is None:
+                result_consumed_levels = term_consumed_levels
             else:
-                alignment_multiplications += abs(result_depth - term_depth)
-                result_depth = max(result_depth, term_depth)
-        return power_depths, _inventory(
+                alignment_multiplications += abs(
+                    result_consumed_levels - term_consumed_levels
+                )
+                result_consumed_levels = max(
+                    result_consumed_levels, term_consumed_levels
+                )
+        return power_consumed_levels, _inventory(
             ciphertext_multiplications=ciphertext_multiplications,
             coefficient_multiplications=len(degrees),
             alignment_multiplications=alignment_multiplications,
@@ -108,21 +112,22 @@ class BalancedPowerPlan:
         """Return multiplying operations in the shared power schedule."""
         return self._schedule(polynomial)[1]
 
-    def required_depths(self, polynomial: Polynomial) -> int:
+    def consumed_levels(self, polynomial: Polynomial) -> int:
         """Count the deepest shared power node plus its coefficient rescale."""
         return max(self._schedule(polynomial)[0].values()) + 1
 
-    def relinearization_depths(
-        self, polynomial: Polynomial, *, input_depth: int = 0
+    def relinearization_levels(
+        self, polynomial: Polynomial, *, input_level: int
     ) -> tuple[int, ...]:
-        """Return product-input depths of the required shared power nodes."""
+        """Return product-input levels of the required shared power nodes."""
         return tuple(
             sorted(
                 {
-                    input_depth + depth - 1
-                    for degree, depth in self._schedule(polynomial)[0].items()
+                    input_level - level + 1
+                    for degree, level in self._schedule(polynomial)[0].items()
                     if degree > 1
-                }
+                },
+                reverse=True,
             )
         )
 
@@ -137,12 +142,12 @@ class BalancedPowerPlan:
         | Mapping[int, RelinearizationKey]
         | None = None,
     ) -> Ciphertext:
-        r"""Evaluate $p(x)=\sum_n a_nx^n$ at a common CKKS depth.
+        r"""Evaluate $p(x)=\sum_n a_nx^n$ at a common CKKS level.
 
         Coefficients with magnitude at or below `skip_near_zero` are omitted.
-        A constant-only polynomial still consumes one depth by multiplying the
+        A constant-only polynomial still consumes one level by multiplying the
         input by zero; this keeps the execution behavior equal to the declared
-        one-depth cost. Inputs are not mutated and output storage does not alias
+        one-level cost. Inputs are not mutated and output storage does not alias
         an input.
         """
 
@@ -151,7 +156,7 @@ class BalancedPowerPlan:
         engine = arithmetic.engine
         ops = arithmetic
         basis_ops = arithmetic.for_input(
-            ciphertext, self.required_depths(polynomial) - 1
+            ciphertext, self.consumed_levels(polynomial) - 1
         )
 
         coefficients = polynomial.coefficients
@@ -198,7 +203,7 @@ class BalancedPowerPlan:
             if result is None:
                 result = term
             else:
-                result, term = ops.align_depths(result, term)
+                result, term = ops.align_levels(result, term)
                 if not math.isclose(result.scale, term.scale, rel_tol=1e-9):
                     raise ValueError(
                         'polynomial terms have incompatible scales'
@@ -213,7 +218,7 @@ class BalancedPowerPlan:
 
 @dataclass(frozen=True)
 class HornerPlan:
-    r"""Evaluate a power polynomial by a corrected depth-aware Horner chain.
+    r"""Evaluate a power polynomial by a corrected level-aware Horner chain.
 
     For degree $d\geq 1$, evaluation starts with
 
@@ -222,37 +227,39 @@ class HornerPlan:
     $$
 
     and then applies $r\leftarrow rx+c_i$ for $i=d-2,\ldots,0$.
-    Thus the leading term remains $c_dx^d$. A depth-specific copy of $x$ is
+    Thus the leading term remains $c_dx^d$. A level-specific copy of $x$ is
     advanced once per ciphertext product and retained for that iteration,
-    avoiding repeated advancement from the entry depth. The evaluator does
+    avoiding repeated advancement from the entry level. The evaluator does
     not omit zero coefficients: the declared algebraic degree and execution
     schedule are stable properties of the coefficient tuple.
 
-    A constant polynomial consumes one depth by multiplying the
+    A constant polynomial consumes one level by multiplying the
     input by zero. A linear polynomial consumes one coefficient-multiplication
-    depth and requires no relinearization key. Degree $d\geq2$ consumes exactly
-    $d$ depths and requires one compatible QP relinearization key.
+    level and requires no relinearization key. Degree $d\geq2$ consumes exactly
+    $d$ levels and requires one compatible QP relinearization key.
     """
 
-    def required_depths(self, polynomial: Polynomial) -> int:
-        """Return one depth for constants or the declared power degree."""
+    def consumed_levels(self, polynomial: Polynomial) -> int:
+        """Return one level for constants or the declared power degree."""
 
         if polynomial.basis != 'power':
             raise ValueError('HornerPlan requires power basis')
         return max(1, polynomial.degree)
 
-    def relinearization_depths(
-        self, polynomial: Polynomial, *, input_depth: int = 0
+    def relinearization_levels(
+        self, polynomial: Polynomial, *, input_level: int
     ) -> tuple[int, ...]:
-        """Return Horner product depths after the leading coefficient rescale."""
-        self.required_depths(polynomial)
-        return tuple(range(input_depth + 1, input_depth + polynomial.degree))
+        """Return Horner product levels after the leading coefficient rescale."""
+        self.consumed_levels(polynomial)
+        return tuple(
+            range(input_level - 1, input_level - polynomial.degree, -1)
+        )
 
     def operation_inventory(self, polynomial: Polynomial) -> dict[str, int]:
         """Return the corrected-Horner multiplication inventory."""
 
-        required_depths = self.required_depths(polynomial)
-        del required_depths
+        consumed_levels = self.consumed_levels(polynomial)
+        del consumed_levels
         degree = polynomial.degree
         if degree == 0:
             return _inventory(
@@ -281,21 +288,21 @@ class HornerPlan:
 
         The input must be a complete two-component coefficient-domain,
         standard-RNS Q ciphertext at its recorded actual scale. The method
-        validates all context, key, scale, and available-depth requirements
+        validates all context, key, scale, and available-level requirements
         before allocating encrypted temporaries. The functional output is in
         the same arithmetic state at
-        ``ciphertext.depth + required_depths(polynomial)`` and the arithmetic owner's target scale.
+        ``arithmetic.level(ciphertext) - consumed_levels(polynomial)`` and the arithmetic owner's target scale.
         """
 
         engine = arithmetic.engine
         ops = arithmetic
-        required_depths = self.required_depths(polynomial)
+        consumed_levels = self.consumed_levels(polynomial)
         degree = polynomial.degree
         _validate_encrypted_evaluation(
             engine,
             ciphertext,
             polynomial,
-            required_depths=required_depths,
+            consumed_levels=consumed_levels,
             relinearization_key=relinearization_key,
             requires_relinearization=degree >= 2,
             evaluator_name=type(self).__name__,
@@ -307,21 +314,21 @@ class HornerPlan:
 
         result = ops.multiply_scalar(ciphertext, coefficients[degree])
         result = ops.add_scalar(result, coefficients[degree - 1])
-        depth_x = ciphertext
+        level_x = ciphertext
         for coefficient_index in range(degree - 2, -1, -1):
             assert relinearization_key is not None
-            depth_x = ops.advance_depth(depth_x)
+            level_x = ops.consume_level(level_x)
             result = ops.multiply_relinearize_rescale(
                 result,
-                depth_x,
+                level_x,
                 relinearization_key=relinearization_key,
             )
             result = ops.add_scalar(result, coefficients[coefficient_index])
-        expected_depth = ciphertext.depth + required_depths
-        if result.depth != expected_depth:
+        expected_level = arithmetic.level(ciphertext) - consumed_levels
+        if arithmetic.level(result) != expected_level:
             raise RuntimeError(
-                'HornerPlan produced an unexpected output depth: '
-                f'{result.depth} != {expected_depth}'
+                'HornerPlan produced an unexpected output level: '
+                f'{arithmetic.level(result)} != {expected_level}'
             )
         return result
 
@@ -339,8 +346,8 @@ class PatersonStockmeyerPlan:
     $$
 
     Balanced shared powers $x,\ldots,x^k$ are constructed once. Baby powers
-    are advanced to one common depth before coefficient multiplication, then
-    the $q_g$ values are combined by Horner evaluation in $x^k$. Depth-specific
+    are advanced to one common level before coefficient multiplication, then
+    the $q_g$ values are combined by Horner evaluation in $x^k$. Level-specific
     copies of shared powers are cached for the invocation. If the highest
     group is a constant, its first giant step is the plaintext product
     $c_dx^k$, not an encrypted-zero seed followed by a ciphertext product.
@@ -351,7 +358,7 @@ class PatersonStockmeyerPlan:
     without changing the polynomial's coefficients or its input coordinate.
 
     The declared coefficient tuple, including zero entries, fixes the schedule.
-    ``baby_step`` determines the product DAG and its required depths.
+    ``baby_step`` determines the product DAG and its required levels.
     """
 
     baby_step: int
@@ -365,7 +372,7 @@ class PatersonStockmeyerPlan:
     def _schedule(
         self, polynomial: Polynomial
     ) -> tuple[int, dict[str, int], tuple[int, ...]]:
-        """Return output depth, operation counts and relinearization consumers."""
+        """Return output consumed_levels, operation counts and relinearization consumers."""
 
         if polynomial.basis != 'power':
             raise ValueError('PatersonStockmeyerPlan requires power basis')
@@ -381,27 +388,31 @@ class PatersonStockmeyerPlan:
                 (),
             )
 
-        relinearization_depths: set[int] = set()
+        relinearization_consumed_levels: set[int] = set()
         ciphertext_multiplications = 0
         coefficient_multiplications = 0
         alignment_multiplications = 0
-        base_depths: dict[int, int] = {1: 0}
-        cached_depths: dict[int, set[int]] = {1: {0}}
+        base_consumed_levels: dict[int, int] = {1: 0}
+        cached_consumed_levels: dict[int, set[int]] = {1: {0}}
 
-        def at_depth(exponent: int, target: int) -> int:
+        def at_consumed_levels(exponent: int, target: int) -> int:
             nonlocal alignment_multiplications
-            depths = cached_depths[exponent]
-            candidates = [depth for depth in depths if depth <= target]
+            cached = cached_consumed_levels[exponent]
+            candidates = [
+                consumed_levels
+                for consumed_levels in cached
+                if consumed_levels <= target
+            ]
             if not candidates:
                 raise RuntimeError('power cache cannot move backwards')
             source = max(candidates)
             alignment_multiplications += target - source
-            depths.update(range(source + 1, target + 1))
+            cached.update(range(source + 1, target + 1))
             return target
 
         def power(exponent: int) -> int:
             nonlocal ciphertext_multiplications
-            cached = base_depths.get(exponent)
+            cached = base_consumed_levels.get(exponent)
             if cached is not None:
                 return cached
             left_exponent = exponent // 2
@@ -409,13 +420,13 @@ class PatersonStockmeyerPlan:
             left = power(left_exponent)
             right = power(right_exponent)
             target = max(left, right)
-            at_depth(left_exponent, target)
-            at_depth(right_exponent, target)
+            at_consumed_levels(left_exponent, target)
+            at_consumed_levels(right_exponent, target)
             result = target + 1
-            relinearization_depths.add(target)
+            relinearization_consumed_levels.add(target)
             ciphertext_multiplications += 1
-            base_depths[exponent] = result
-            cached_depths[exponent] = {result}
+            base_consumed_levels[exponent] = result
+            cached_consumed_levels[exponent] = {result}
             return result
 
         maximum_power = min(self.baby_step, degree)
@@ -427,8 +438,8 @@ class PatersonStockmeyerPlan:
             power(exponent) for exponent in range(1, baby_maximum + 1)
         )
         for exponent in range(1, baby_maximum + 1):
-            at_depth(exponent, baby_target)
-        group_depth = baby_target + 1
+            at_consumed_levels(exponent, baby_target)
+        group_consumed_levels = baby_target + 1
         group_count = degree // self.baby_step + 1
 
         def count_group(group: int) -> int:
@@ -438,53 +449,65 @@ class PatersonStockmeyerPlan:
             if upper <= 0:
                 raise RuntimeError('constant group must use the top shortcut')
             coefficient_multiplications += upper
-            return group_depth
+            return group_consumed_levels
 
         if group_count == 1:
-            result_depth = count_group(0)
+            result_consumed_levels = count_group(0)
         else:
-            xk_depth = power(self.baby_step)
+            xk_consumed_levels = power(self.baby_step)
             highest_group = group_count - 1
             highest_remainder = degree - highest_group * self.baby_step
             if highest_remainder == 0:
                 coefficient_multiplications += 1
-                result_depth = xk_depth + 1
+                result_consumed_levels = xk_consumed_levels + 1
                 group = highest_group - 1
-                term_depth = count_group(group)
-                alignment_multiplications += abs(result_depth - term_depth)
-                result_depth = max(result_depth, term_depth)
+                term_consumed_levels = count_group(group)
+                alignment_multiplications += abs(
+                    result_consumed_levels - term_consumed_levels
+                )
+                result_consumed_levels = max(
+                    result_consumed_levels, term_consumed_levels
+                )
                 group -= 1
             else:
-                result_depth = count_group(highest_group)
+                result_consumed_levels = count_group(highest_group)
                 group = highest_group - 1
 
             while group >= 0:
-                if xk_depth < result_depth:
-                    at_depth(self.baby_step, result_depth)
-                    product_input_depth = result_depth
+                if xk_consumed_levels < result_consumed_levels:
+                    at_consumed_levels(self.baby_step, result_consumed_levels)
+                    product_input_consumed_levels = result_consumed_levels
                 else:
-                    alignment_multiplications += xk_depth - result_depth
-                    product_input_depth = xk_depth
+                    alignment_multiplications += (
+                        xk_consumed_levels - result_consumed_levels
+                    )
+                    product_input_consumed_levels = xk_consumed_levels
                 ciphertext_multiplications += 1
-                relinearization_depths.add(product_input_depth)
-                result_depth = product_input_depth + 1
-                term_depth = count_group(group)
-                alignment_multiplications += abs(result_depth - term_depth)
-                result_depth = max(result_depth, term_depth)
+                relinearization_consumed_levels.add(
+                    product_input_consumed_levels
+                )
+                result_consumed_levels = product_input_consumed_levels + 1
+                term_consumed_levels = count_group(group)
+                alignment_multiplications += abs(
+                    result_consumed_levels - term_consumed_levels
+                )
+                result_consumed_levels = max(
+                    result_consumed_levels, term_consumed_levels
+                )
                 group -= 1
 
         return (
-            result_depth,
+            result_consumed_levels,
             _inventory(
                 ciphertext_multiplications=ciphertext_multiplications,
                 coefficient_multiplications=coefficient_multiplications,
                 alignment_multiplications=alignment_multiplications,
             ),
-            tuple(sorted(relinearization_depths)),
+            tuple(sorted(relinearization_consumed_levels)),
         )
 
-    def required_depths(self, polynomial: Polynomial) -> int:
-        """Return the critical-path depth cost for this fixed ``k``."""
+    def consumed_levels(self, polynomial: Polynomial) -> int:
+        """Return the critical-path level cost for this fixed ``k``."""
 
         return self._schedule(polynomial)[0]
 
@@ -493,12 +516,12 @@ class PatersonStockmeyerPlan:
 
         return self._schedule(polynomial)[1]
 
-    def relinearization_depths(
-        self, polynomial: Polynomial, *, input_depth: int = 0
+    def relinearization_levels(
+        self, polynomial: Polynomial, *, input_level: int
     ) -> tuple[int, ...]:
-        """Return basis and aligned giant-product depths from the fixed schedule."""
+        """Return basis and aligned giant-product levels from the fixed schedule."""
         return tuple(
-            input_depth + depth for depth in self._schedule(polynomial)[2]
+            input_level - level for level in self._schedule(polynomial)[2]
         )
 
     def evaluate(
@@ -512,26 +535,26 @@ class PatersonStockmeyerPlan:
         | Mapping[int, RelinearizationKey]
         | None = None,
     ) -> Ciphertext:
-        r"""Evaluate with the fixed baby/giant schedule and depth caches."""
+        r"""Evaluate with the fixed baby/giant schedule and level caches."""
 
         engine = arithmetic.engine
         ops = arithmetic
-        required_depths = self.required_depths(polynomial)
+        consumed_levels = self.consumed_levels(polynomial)
         degree = polynomial.degree
         _validate_encrypted_evaluation(
             engine,
             ciphertext,
             polynomial,
-            required_depths=required_depths,
+            consumed_levels=consumed_levels,
             relinearization_key=relinearization_key,
             requires_relinearization=degree >= 2,
             evaluator_name=type(self).__name__,
         )
-        power_ops = arithmetic.for_input(ciphertext, required_depths)
-        output_depth = ciphertext.depth + required_depths
+        power_ops = arithmetic.for_input(ciphertext, consumed_levels)
+        output_level = arithmetic.level(ciphertext) - consumed_levels
         ops = power_ops.scaled_targets(
-            arithmetic.target_scales[output_depth]
-            / power_ops.target_scales[output_depth]
+            arithmetic.target_scales[output_level]
+            / power_ops.target_scales[output_level]
         )
         coefficients = polynomial.coefficients
         if degree == 0:
@@ -539,20 +562,20 @@ class PatersonStockmeyerPlan:
             return ops.add_scalar(result, coefficients[0])
 
         base_powers: dict[int, Ciphertext] = {1: ciphertext}
-        depth_powers: dict[int, dict[int, Ciphertext]] = {
-            1: {ciphertext.depth: ciphertext}
+        level_powers: dict[int, dict[int, Ciphertext]] = {
+            1: {arithmetic.level(ciphertext): ciphertext}
         }
 
-        def at_depth(exponent: int, target: int) -> Ciphertext:
-            depths = depth_powers[exponent]
-            candidates = [depth for depth in depths if depth <= target]
+        def at_level(exponent: int, target: int) -> Ciphertext:
+            levels = level_powers[exponent]
+            candidates = [level for level in levels if level >= target]
             if not candidates:
                 raise RuntimeError('power cache cannot move backwards')
-            source_depth = max(candidates)
-            value = depths[source_depth]
-            while value.depth < target:
-                value = power_ops.advance_depth(value)
-                depths[value.depth] = value
+            source_level = min(candidates)
+            value = levels[source_level]
+            while arithmetic.level(value) > target:
+                value = power_ops.consume_level(value)
+                levels[arithmetic.level(value)] = value
             return value
 
         maximum_power = min(self.baby_step, degree)
@@ -560,25 +583,25 @@ class PatersonStockmeyerPlan:
             assert relinearization_key is not None
             left_exponent = exponent // 2
             right_exponent = exponent - left_exponent
-            target = max(
-                base_powers[left_exponent].depth,
-                base_powers[right_exponent].depth,
+            target = min(
+                arithmetic.level(base_powers[left_exponent]),
+                arithmetic.level(base_powers[right_exponent]),
             )
             value = power_ops.multiply_relinearize_rescale(
-                at_depth(left_exponent, target),
-                at_depth(right_exponent, target),
+                at_level(left_exponent, target),
+                at_level(right_exponent, target),
                 relinearization_key=relinearization_key,
             )
             base_powers[exponent] = value
-            depth_powers[exponent] = {value.depth: value}
+            level_powers[exponent] = {arithmetic.level(value): value}
 
         baby_maximum = min(self.baby_step - 1, degree)
-        baby_target = max(
-            base_powers[exponent].depth
+        baby_target = min(
+            arithmetic.level(base_powers[exponent])
             for exponent in range(1, baby_maximum + 1)
         )
         for exponent in range(1, baby_maximum + 1):
-            at_depth(exponent, baby_target)
+            at_level(exponent, baby_target)
         group_count = degree // self.baby_step + 1
 
         def build_group(group: int) -> Ciphertext:
@@ -588,7 +611,7 @@ class PatersonStockmeyerPlan:
                 raise RuntimeError('constant group must use the top shortcut')
             terms = [
                 ops.multiply_scalar(
-                    at_depth(exponent, baby_target),
+                    at_level(exponent, baby_target),
                     coefficients[start + exponent],
                 )
                 for exponent in range(1, upper + 1)
@@ -611,7 +634,7 @@ class PatersonStockmeyerPlan:
                 )
                 group = highest_group - 1
                 term = build_group(group)
-                result, term = ops.align_depths(result, term)
+                result, term = ops.align_levels(result, term)
                 result = engine.add(result, term)
                 group -= 1
             else:
@@ -620,24 +643,24 @@ class PatersonStockmeyerPlan:
 
             while group >= 0:
                 assert relinearization_key is not None
-                if xk.depth < result.depth:
-                    xk = at_depth(self.baby_step, result.depth)
-                elif result.depth < xk.depth:
-                    result, xk = ops.align_depths(result, xk)
+                if arithmetic.level(xk) > arithmetic.level(result):
+                    xk = at_level(self.baby_step, arithmetic.level(result))
+                elif arithmetic.level(result) > arithmetic.level(xk):
+                    result, xk = ops.align_levels(result, xk)
                 result = ops.multiply_relinearize_rescale(
                     result,
                     xk,
                     relinearization_key=relinearization_key,
                 )
                 term = build_group(group)
-                result, term = ops.align_depths(result, term)
+                result, term = ops.align_levels(result, term)
                 result = engine.add(result, term)
                 group -= 1
 
-        expected_depth = ciphertext.depth + required_depths
-        if result.depth != expected_depth:
+        expected_level = arithmetic.level(ciphertext) - consumed_levels
+        if arithmetic.level(result) != expected_level:
             raise RuntimeError(
                 'PatersonStockmeyerPlan produced an unexpected '
-                f'output depth: {result.depth} != {expected_depth}'
+                f'output level: {arithmetic.level(result)} != {expected_level}'
             )
         return result

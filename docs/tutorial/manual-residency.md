@@ -9,7 +9,7 @@ This example places live FHElium plaintext, key, and ciphertext values under a `
 ```bash
 python examples/18_residency_manual.py \
   --device cuda:0 \
-  --preset slots8192-scale40-depth7
+  --preset slots8192-scale40-levels7
 ```
 
 CUDA is required. The workload rotates one encrypted message by one slot, multiplies it by a prepared `0.5` plaintext, rescales, decrypts, and compares with the cleartext result.
@@ -26,7 +26,7 @@ The stable `ResidencyManager` owns process-local managed values through opaque h
 
 ```python
 weight = engine.prepare_plaintext_for_multiplication(
-    engine.encode(weight_message, depth=0),
+    engine.encode(weight_message, basis=engine.parameters.chain[-1]),
     modulus_basis="Q",
 ).cpu()
 rotation_key = engine.create_rotation_key(1, engine.secret_key).cpu()
@@ -139,7 +139,7 @@ The string `inference/rotate-scale/tile-0` is a diagnostic plan name. Stages and
 def stage(value, key, plain):
     rotated = engine.rotate_with_key(value, key)
     output = engine.multiply_plaintext(engine.coefficient_domain_to_ntt_domain(rotated), plain)
-    return engine.rescale_to_next_depth(engine.ntt_domain_to_coefficient_domain(output))
+    return engine.rescale(engine.ntt_domain_to_coefficient_domain(output))
 
 compute_stream = torch.cuda.Stream(device=torch.get_default_device())
 scope = residency.scope(plan)

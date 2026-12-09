@@ -32,9 +32,9 @@ from fhelium.benchmarks.synthetic import ckks_engine, ckks_message
 from fhelium.eager import Engine
 from fhelium.values import EvaluationKeyRequirements
 from fhelium.benchmarks.timing import measure
-from fhelium.config import CkksConfig
+from fhelium.config import CkksParameters
 from fhelium.config.ntt import compatible_ntt_backends
-from fhelium.runtime import CpuTopology, CudaTopology
+from fhelium.native.runtime import query_machine
 
 NttRecommendationSuite = Literal["kernel", "ckks-primitive"]
 _SUPPORTED_SUITES: tuple[NttRecommendationSuite, ...] = (
@@ -119,7 +119,7 @@ def _kernel_measurements(
                 f"{backend}"
             )
             engine = NttContext(
-                RnsContext(CkksConfig.parse(preset), device=device),
+                RnsContext(CkksParameters.parse(preset), device=device),
                 ntt_backend=backend,
             )
             standard_rows = make_residue_rows(engine, seed=seed + repetition)
@@ -168,8 +168,11 @@ def _primitive_setup(
     rotation_steps = (1, 2, 4, 8)
     keys = engine.create_keys(
         EvaluationKeyRequirements(
-            rotations={step: frozenset({0}) for step in rotation_steps},
-            relinearization=frozenset({0}),
+            rotations={
+                step: frozenset({engine.parameters.chain[-1]})
+                for step in rotation_steps
+            },
+            relinearization=frozenset({engine.parameters.chain[-1]}),
         ),
         device=device,
     )
@@ -500,9 +503,9 @@ def recommend_ntt_backend(
         raise RuntimeError("CUDA is required for NTT backend recommendation")
 
     preset = _preset(preset_name)
-    config = CkksConfig.parse(preset)
+    parameters = CkksParameters.parse(preset)
     backends = _resolve_candidates(
-        log_ring_dimension=config.logN,
+        log_ring_dimension=parameters.ring.logN,
         requested=requested_backends,
     )
     if len(backends) < 2:
@@ -543,13 +546,12 @@ def recommend_ntt_backend(
     selected_device = torch.device(device)
     if selected_device.type == "cuda" and selected_device.index is None:
         selected_device = torch.device("cuda", torch.cuda.current_device())
-    cpu_topology = CpuTopology.probe()
-    cuda_device_info = None
-    if selected_device.type == "cuda":
-        topology = CudaTopology.probe()
-        if selected_device.index is None:
-            raise RuntimeError("CUDA topology is unavailable")
-        cuda_device_info = topology.devices[selected_device.index]
+    machine = query_machine()
+    cuda_device_info = (
+        machine["devices"][selected_device.index]
+        if selected_device.type == "cuda"
+        else None
+    )
     recommended = str(summary["recommended_backend"])
     effective_parameters = {
         "suite": suite,
@@ -643,18 +645,21 @@ def recommend_ntt_backend(
         metadata={
             "suite": suite,
             "preset": preset.value,
-            "logN": config.logN,
+            "logN": parameters.ring.logN,
             "device": device,
             "device_name": (
-                cpu_topology.model
+                machine["host"]["model"]
                 if cuda_device_info is None
-                else cuda_device_info.name
+                else cuda_device_info["name"]
             ),
             "compute_capability": (
                 None
                 if cuda_device_info is None
-                else cuda_device_info.compute_capability
+                else cuda_device_info["compute_capability"]
             ),
+            "hardware": cuda_device_info
+            if cuda_device_info is not None
+            else machine["host"],
             "fhelium_version": fhelium.__version__,
             "torch_version": str(torch.__version__),
             "torch_cuda_version": torch.version.cuda,

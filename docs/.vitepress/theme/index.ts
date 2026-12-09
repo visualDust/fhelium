@@ -2,11 +2,12 @@ import { inject as injectAnalytics } from '@vercel/analytics'
 import { injectSpeedInsights } from '@vercel/speed-insights'
 import DefaultTheme from 'vitepress/theme'
 import { inBrowser, type Router, type Theme } from 'vitepress'
-import { defineAsyncComponent } from 'vue'
+import { defineAsyncComponent, h } from 'vue'
 
 import BlogIndex from './components/BlogIndex.vue'
 import DocCard from './components/DocCard.vue'
 import DocGrid from './components/DocGrid.vue'
+import GalleryAppActions from './components/GalleryAppActions.vue'
 import HomeControlExplorer from './components/HomeControlExplorer.vue'
 import HomeCompileTimeline from './components/HomeCompileTimeline.vue'
 import HomeHero from './components/HomeHero.vue'
@@ -35,6 +36,11 @@ function installVercelObservability(router: Router): void {
 
 export default {
   extends: DefaultTheme,
+  Layout: () =>
+    h(DefaultTheme.Layout, null, {
+      'doc-before': () => h(GalleryAppActions, { part: 'back' }),
+      'aside-outline-before': () => h(GalleryAppActions, { part: 'source' }),
+    }),
   enhanceApp({ app, router }) {
     installVercelObservability(router)
     app.component('BlogIndex', BlogIndex)

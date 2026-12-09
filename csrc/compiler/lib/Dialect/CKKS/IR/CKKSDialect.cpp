@@ -1,5 +1,5 @@
-// FHElium CKKS dialect: registration, chain queries, result-state inference
-// and verifiers.
+// FHElium CKKS dialect: registration, prime-pool and chain queries,
+// result-state inference and verifiers.
 
 #include "fhelium-compiler/Dialect/CKKS/IR/CKKSDialect.h"
 #include "fhelium-compiler/Dialect/CKKS/Utils/Utils.h"
@@ -50,6 +50,10 @@ struct CKKSAsmInterface : public OpAsmDialectInterface {
       os << "chain";
       return AliasResult::FinalAlias;
     }
+    if (isa<PrimesAttr>(attr)) {
+      os << "primes";
+      return AliasResult::FinalAlias;
+    }
     return AliasResult::NoAlias;
   }
 };
@@ -80,35 +84,64 @@ void CKKSDialect::registerTypes() {
 }
 
 //===----------------------------------------------------------------------===//
-// Chain
+// Prime pool and chain
 //===----------------------------------------------------------------------===//
 
-llvm::ArrayRef<int64_t> ChainAttr::primeIds(int64_t depth) const {
+llvm::ArrayRef<int64_t> ChainAttr::basis(int64_t index) const {
   auto offsets = getBasisOffsets().asArrayRef();
   auto ids = getBasisIds().asArrayRef();
-  return ids.slice(offsets[depth], offsets[depth + 1] - offsets[depth]);
+  return ids.slice(offsets[index], offsets[index + 1] - offsets[index]);
 }
 
-bool ChainAttr::isSubbasis(int64_t source, int64_t target) const {
-  auto from = primeIds(source);
-  for (int64_t id : primeIds(target))
-    if (!llvm::is_contained(from, id)) return false;
-  return true;
+std::optional<int64_t> ChainAttr::level(ArrayRef<int64_t> ids) const {
+  for (int64_t index = 0; index < size(); ++index)
+    if (basis(index) == ids) return index;
+  return std::nullopt;
 }
 
-int64_t ChainAttr::modulus(int64_t id) const {
-  auto q = getQModuli().asArrayRef();
-  return id < int64_t(q.size()) ? q[id] : getPModuli()[id - q.size()];
+SmallVector<int64_t> Parameters::rowIds(ArrayRef<int64_t> ids,
+                                        ModulusBasis basis) const {
+  SmallVector<int64_t> rows(ids);
+  if (basis == ModulusBasis::QP) llvm::append_range(rows, spare);
+  return rows;
+}
+
+Parameters fhelium::ckks::parametersOf(Operation* op) {
+  for (; op; op = op->getParentOp()) {
+    auto primes = op->getAttrOfType<PrimesAttr>("fhelium_ckks.primes");
+    if (!primes) continue;
+    Parameters parameters{
+        primes, op->getAttrOfType<ChainAttr>("fhelium_ckks.chain"), {}};
+    if (!parameters.chain) return parameters;
+    llvm::SmallDenseSet<int64_t> used(
+        parameters.chain.getBasisIds().asArrayRef().begin(),
+        parameters.chain.getBasisIds().asArrayRef().end());
+    for (int64_t id = 0; id < int64_t(primes.getModuli().size()); ++id)
+      if (!used.contains(id)) parameters.spare.push_back(id);
+    return parameters;
+  }
+  return {};
+}
+
+Parameters fhelium::ckks::parametersOf(Value value) {
+  if (auto result = dyn_cast<OpResult>(value))
+    return parametersOf(result.getOwner());
+  return parametersOf(cast<BlockArgument>(value).getOwner()->getParentOp());
+}
+
+bool fhelium::ckks::isSubbasis(ArrayRef<int64_t> source,
+                               ArrayRef<int64_t> target) {
+  return llvm::all_of(
+      target, [&](int64_t id) { return llvm::is_contained(source, id); });
 }
 
 // round(Delta_t D / (Delta_s R)), ties to even, in exact integer arithmetic
 // over the binary64 mantissas of both scales.
-llvm::APInt fhelium::ckks::transitionMultiplier(ChainAttr chain,
-                                                int64_t source,
-                                                int64_t target,
+llvm::APInt fhelium::ckks::transitionMultiplier(const Parameters& parameters,
+                                                ArrayRef<int64_t> from,
+                                                ArrayRef<int64_t> to,
                                                 double sourceScale,
                                                 double targetScale) {
-  auto from = chain.primeIds(source), to = chain.primeIds(target);
   auto decompose = [](double value, int& exponent) {
     double fraction = std::frexp(value, &exponent);
     exponent -= 53;
@@ -124,10 +157,10 @@ llvm::APInt fhelium::ckks::transitionMultiplier(ChainAttr chain,
       denominator(width, sourceMantissa);
   for (int64_t id : from)
     if (!llvm::is_contained(to, id))
-      numerator *= llvm::APInt(width, chain.modulus(id));
+      numerator *= llvm::APInt(width, parameters.modulus(id));
   for (int64_t id : to)
     if (!llvm::is_contained(from, id))
-      denominator *= llvm::APInt(width, chain.modulus(id));
+      denominator *= llvm::APInt(width, parameters.modulus(id));
   if (shift > 0)
     numerator <<= shift;
   else
@@ -149,9 +182,9 @@ static Residues residuesFor(Domain domain) {
   return domain == Domain::ntt ? Residues::montgomery : Residues::standard;
 }
 
-CiphertextType CiphertextType::withDepth(int64_t depth, FloatAttr scale) const {
-  return get(getChain(),
-             depth,
+CiphertextType CiphertextType::withBasis(ArrayRef<int64_t> primeIds,
+                                         FloatAttr scale) const {
+  return get(primeIds,
              scale,
              getDomain(),
              getResidues(),
@@ -161,12 +194,11 @@ CiphertextType CiphertextType::withDepth(int64_t depth, FloatAttr scale) const {
 }
 
 CiphertextType CiphertextType::withScale(FloatAttr scale) const {
-  return withDepth(getDepth(), scale);
+  return withBasis(getPrimeIds(), scale);
 }
 
 CiphertextType CiphertextType::withDomain(Domain domain) const {
-  return get(getChain(),
-             getDepth(),
+  return get(getPrimeIds(),
              getScale(),
              domain,
              residuesFor(domain),
@@ -176,8 +208,7 @@ CiphertextType CiphertextType::withDomain(Domain domain) const {
 }
 
 CiphertextType CiphertextType::withComponents(int64_t components) const {
-  return get(getChain(),
-             getDepth(),
+  return get(getPrimeIds(),
              getScale(),
              getDomain(),
              getResidues(),
@@ -186,9 +217,9 @@ CiphertextType CiphertextType::withComponents(int64_t components) const {
              getBatchShape());
 }
 
-PlaintextType PlaintextType::withDepth(int64_t depth, FloatAttr scale) const {
-  return get(getChain(),
-             depth,
+PlaintextType PlaintextType::withBasis(ArrayRef<int64_t> primeIds,
+                                       FloatAttr scale) const {
+  return get(primeIds,
              scale,
              getEncoding(),
              getDomain(),
@@ -198,7 +229,29 @@ PlaintextType PlaintextType::withDepth(int64_t depth, FloatAttr scale) const {
 }
 
 PlaintextType PlaintextType::withScale(FloatAttr scale) const {
-  return withDepth(getDepth(), scale);
+  return withBasis(getPrimeIds(), scale);
+}
+
+CiphertextType fhelium::ckks::rescaledType(CiphertextType source,
+                                           ChainAttr chain,
+                                           int64_t targetIndex) {
+  return source.withBasis(
+      chain.basis(targetIndex),
+      FloatAttr::get(Float64Type::get(source.getContext()),
+                     source.getScaleValue() /
+                         chain.getRescaleDivisors()[targetIndex + 1]));
+}
+
+CiphertextType fhelium::ckks::switchedType(CiphertextType source,
+                                           ChainAttr chain,
+                                           int64_t targetIndex) {
+  ArrayRef<int64_t> target = chain.basis(targetIndex);
+  FloatAttr scale =
+      !source.getPrimeIds().empty() && isSubbasis(source.getPrimeIds(), target)
+          ? source.getScale()
+          : FloatAttr::get(Float64Type::get(source.getContext()),
+                           chain.getScales()[targetIndex]);
+  return source.withBasis(target, scale);
 }
 
 //===----------------------------------------------------------------------===//
@@ -216,13 +269,11 @@ static Domain domainNamed(StringAttr name) {
 }
 
 static CiphertextType withState(CiphertextType type,
-                                int64_t depth,
                                 FloatAttr scale,
                                 Domain domain,
                                 Residues residues,
                                 int64_t components) {
-  return CiphertextType::get(type.getChain(),
-                             depth,
+  return CiphertextType::get(type.getPrimeIds(),
                              scale,
                              domain,
                              residues,
@@ -244,14 +295,16 @@ LogicalResult EncodeOp::inferReturnTypes(MLIRContext* context,
                                          SmallVectorImpl<Type>& types) {
   Adaptor adaptor(operands, attributes, properties, regions);
   auto message = cast<RankedTensorType>(operands[0].getType());
-  types.push_back(PlaintextType::get(adaptor.getChainAttr(),
-                                     adaptor.getDepthAttr().getInt(),
+  // A scalar message fills every slot and has no batch axes.
+  ArrayRef<int64_t> batch =
+      message.getRank() ? message.getShape().drop_back() : ArrayRef<int64_t>();
+  types.push_back(PlaintextType::get(adaptor.getPrimeIds(),
                                      adaptor.getScaleAttr(),
                                      Encoding::integer_coefficients,
                                      Domain::coefficient,
                                      Residues::standard,
                                      ModulusBasis::Q,
-                                     message.getShape().drop_back()));
+                                     batch));
   return success();
 }
 
@@ -268,9 +321,7 @@ LogicalResult ToRnsOp::inferReturnTypes(MLIRContext* context,
                                         SmallVectorImpl<Type>& types) {
   Adaptor adaptor(operands, attributes, properties, regions);
   auto source = cast<PlaintextType>(operands[0].getType());
-  types.push_back(PlaintextType::get(context,
-                                     source.getChain(),
-                                     source.getDepth(),
+  types.push_back(PlaintextType::get(source.getPrimeIds(),
                                      source.getScale(),
                                      Encoding::rns,
                                      Domain::coefficient,
@@ -300,8 +351,7 @@ LogicalResult PrepareCompressedOp::inferReturnTypes(
       message.getRank() ? message.getShape().drop_back() : ArrayRef<int64_t>();
   types.push_back(CompressedPlaintextType::get(
       context,
-      adaptor.getChainAttr(),
-      adaptor.getDepthAttr().getInt(),
+      adaptor.getPrimeIds(),
       adaptor.getScaleAttr(),
       domain,
       Residues::montgomery,
@@ -321,9 +371,7 @@ LogicalResult ToMontgomeryOp::inferReturnTypes(MLIRContext* context,
                                                RegionRange,
                                                SmallVectorImpl<Type>& types) {
   auto source = cast<PlaintextType>(operands[0].getType());
-  types.push_back(PlaintextType::get(context,
-                                     source.getChain(),
-                                     source.getDepth(),
+  types.push_back(PlaintextType::get(source.getPrimeIds(),
                                      source.getScale(),
                                      source.getEncoding(),
                                      source.getDomain(),
@@ -336,15 +384,13 @@ LogicalResult ToMontgomeryOp::inferReturnTypes(MLIRContext* context,
 static Type transformed(Type type, Domain domain) {
   if (auto value = dyn_cast<CiphertextType>(type))
     return withState(value,
-                     value.getDepth(),
                      value.getScale(),
                      domain,
                      residuesFor(domain),
                      value.getComponents());
   auto value = cast<PlaintextType>(type);
   // Plaintexts stay in Montgomery residues after the inverse transform.
-  return PlaintextType::get(value.getChain(),
-                            value.getDepth(),
+  return PlaintextType::get(value.getPrimeIds(),
                             value.getScale(),
                             value.getEncoding(),
                             domain,
@@ -412,7 +458,6 @@ static LogicalResult inferAdditive(std::optional<Location> location,
   return push(
       broadcastTo(location,
                   withState(lhs,
-                            lhs.getDepth(),
                             lhs.getScale(),
                             lhs.getDomain(),
                             lhs.getResidues(),
@@ -464,7 +509,6 @@ LogicalResult MultiplyOp::inferReturnTypes(MLIRContext* context,
   return push(
       broadcastTo(location,
                   withState(lhs,
-                            lhs.getDepth(),
                             f64(context,
                                 lhs.getScale().getValueAsDouble() *
                                     rhs.getScale().getValueAsDouble()),
@@ -515,7 +559,6 @@ LogicalResult MultiplyScalarOp::inferReturnTypes(MLIRContext* context,
   auto source = ciphertext(operands[0]);
   types.push_back(withState(
       source,
-      source.getDepth(),
       f64(context,
           source.getScaleValue() * adaptor.getScalarScale().convertToDouble()),
       source.getDomain(),
@@ -536,8 +579,7 @@ LogicalResult SumBatchOp::inferReturnTypes(MLIRContext*,
   SmallVector<int64_t> batch(source.getBatchShape());
   int64_t dim = adaptor.getDim();
   batch.erase(batch.begin() + (dim < 0 ? dim + int64_t(batch.size()) : dim));
-  types.push_back(CiphertextType::get(source.getChain(),
-                                      source.getDepth(),
+  types.push_back(CiphertextType::get(source.getPrimeIds(),
                                       source.getScale(),
                                       source.getDomain(),
                                       source.getResidues(),
@@ -555,9 +597,7 @@ LogicalResult ToStandardOp::inferReturnTypes(MLIRContext* context,
                                              RegionRange,
                                              SmallVectorImpl<Type>& types) {
   auto source = cast<PlaintextType>(operands[0].getType());
-  types.push_back(PlaintextType::get(context,
-                                     source.getChain(),
-                                     source.getDepth(),
+  types.push_back(PlaintextType::get(source.getPrimeIds(),
                                      source.getScale(),
                                      source.getEncoding(),
                                      source.getDomain(),
@@ -581,8 +621,7 @@ LogicalResult MultiplyMonomialOp::inferReturnTypes(
 
 Type fhelium::ckks::withBatch(Type source, ArrayRef<int64_t> batch) {
   if (auto value = dyn_cast<CiphertextType>(source))
-    return CiphertextType::get(value.getChain(),
-                               value.getDepth(),
+    return CiphertextType::get(value.getPrimeIds(),
                                value.getScale(),
                                value.getDomain(),
                                value.getResidues(),
@@ -590,8 +629,7 @@ Type fhelium::ckks::withBatch(Type source, ArrayRef<int64_t> batch) {
                                value.getModulusBasis(),
                                batch);
   if (auto value = dyn_cast<PlaintextType>(source))
-    return PlaintextType::get(value.getChain(),
-                              value.getDepth(),
+    return PlaintextType::get(value.getPrimeIds(),
                               value.getScale(),
                               value.getEncoding(),
                               value.getDomain(),
@@ -600,8 +638,7 @@ Type fhelium::ckks::withBatch(Type source, ArrayRef<int64_t> batch) {
                               batch);
   auto value = cast<CompressedPlaintextType>(source);
   return CompressedPlaintextType::get(value.getContext(),
-                                      value.getChain(),
-                                      value.getDepth(),
+                                      value.getPrimeIds(),
                                       value.getScale(),
                                       value.getDomain(),
                                       value.getResidues(),
@@ -651,28 +688,6 @@ LogicalResult StackBatchOp::inferReturnTypes(MLIRContext*,
   return success();
 }
 
-LogicalResult RotationSumOp::inferReturnTypes(MLIRContext* context,
-                                              std::optional<Location>,
-                                              ValueRange operands,
-                                              DictionaryAttr attributes,
-                                              PropertyRef properties,
-                                              RegionRange regions,
-                                              SmallVectorImpl<Type>& types) {
-  Adaptor adaptor(operands, attributes, properties, regions);
-  auto source = ciphertext(adaptor.getSources()[0]);
-  int64_t depth = source.getDepth();
-  FloatAttr scale = source.getScale();
-  if (adaptor.getRescaleAttr() && adaptor.getRescaleAttr().getValue()) {
-    scale = f64(
-        context,
-        source.getScaleValue() / source.getChain().getRescaleDivisors()[depth]);
-    ++depth;
-  }
-  types.push_back(withState(
-      source, depth, scale, Domain::coefficient, Residues::standard, 2));
-  return success();
-}
-
 LogicalResult ReinterpretScaleOp::inferReturnTypes(
     MLIRContext*,
     std::optional<Location>,
@@ -703,8 +718,7 @@ LogicalResult SelectBatchOp::inferReturnTypes(MLIRContext*,
   };
   Type source = operands[0].getType();
   if (auto value = dyn_cast<CiphertextType>(source))
-    types.push_back(CiphertextType::get(value.getChain(),
-                                        value.getDepth(),
+    types.push_back(CiphertextType::get(value.getPrimeIds(),
                                         value.getScale(),
                                         value.getDomain(),
                                         value.getResidues(),
@@ -712,8 +726,7 @@ LogicalResult SelectBatchOp::inferReturnTypes(MLIRContext*,
                                         value.getModulusBasis(),
                                         drop(value.getBatchShape())));
   else if (auto value = dyn_cast<PlaintextType>(source))
-    types.push_back(PlaintextType::get(value.getChain(),
-                                       value.getDepth(),
+    types.push_back(PlaintextType::get(value.getPrimeIds(),
                                        value.getScale(),
                                        value.getEncoding(),
                                        value.getDomain(),
@@ -724,8 +737,7 @@ LogicalResult SelectBatchOp::inferReturnTypes(MLIRContext*,
     auto compressed = cast<CompressedPlaintextType>(source);
     types.push_back(
         CompressedPlaintextType::get(compressed.getContext(),
-                                     compressed.getChain(),
-                                     compressed.getDepth(),
+                                     compressed.getPrimeIds(),
                                      compressed.getScale(),
                                      compressed.getDomain(),
                                      compressed.getResidues(),
@@ -753,8 +765,7 @@ LogicalResult SumPlaintextProductsOp::inferReturnTypes(
     shape.push_back(groups.getInt());
   llvm::append_range(shape, batch);
   types.push_back(CiphertextType::get(
-      source.getChain(),
-      source.getDepth(),
+      source.getPrimeIds(),
       f64(context,
           source.getScaleValue() * plaintextScale(adaptor.getPlaintexts()[0])),
       source.getDomain(),
@@ -785,8 +796,7 @@ LogicalResult SumIntegerScalarProductsOp::inferReturnTypes(
   llvm::append_range(shape, batch);
   double factor = adaptor.getWeightScale().convertToDouble();
   types.push_back(
-      CiphertextType::get(source.getChain(),
-                          source.getDepth(),
+      CiphertextType::get(source.getPrimeIds(),
                           f64(context, source.getScaleValue() * factor),
                           source.getDomain(),
                           source.getResidues(),
@@ -826,35 +836,10 @@ LogicalResult AddPlaintextOp::inferReturnTypes(MLIRContext*,
       types);
 }
 
-LogicalResult RelinearizeOp::inferReturnTypes(MLIRContext* context,
-                                              std::optional<Location>,
-                                              ValueRange operands,
-                                              DictionaryAttr attributes,
-                                              PropertyRef properties,
-                                              RegionRange regions,
-                                              SmallVectorImpl<Type>& types) {
-  Adaptor adaptor(operands, attributes, properties, regions);
-  auto source = ciphertext(operands[0]);
-  Domain domain = domainNamed(adaptor.getOutputDomainAttr());
-  int64_t depth = source.getDepth();
-  FloatAttr scale = source.getScale();
-  if (adaptor.getRescaleAttr() && adaptor.getRescaleAttr().getValue() &&
-      depth >= 0) {
-    scale = f64(
-        context,
-        source.getScaleValue() / source.getChain().getRescaleDivisors()[depth]);
-    ++depth;
-  }
-  types.push_back(
-      withState(source, depth, scale, domain, residuesFor(domain), 2));
-  return success();
-}
-
 static CiphertextType keySwitched(CiphertextType source,
                                   StringAttr domainName) {
   Domain domain = domainNamed(domainName);
   return withState(source,
-                   source.getDepth(),
                    source.getScale(),
                    domain,
                    residuesFor(domain),
@@ -912,7 +897,6 @@ LogicalResult RotateOp::inferReturnTypes(MLIRContext*,
   auto source = ciphertext(operands[0]);
   Domain domain = domainNamed(adaptor.getOutputDomainAttr());
   types.push_back(withState(source,
-                            source.getDepth(),
                             source.getScale(),
                             domain,
                             residuesFor(domain),
@@ -920,128 +904,19 @@ LogicalResult RotateOp::inferReturnTypes(MLIRContext*,
   return success();
 }
 
-LogicalResult RescaleOp::inferReturnTypes(MLIRContext* context,
-                                          std::optional<Location>,
-                                          ValueRange operands,
-                                          DictionaryAttr,
-                                          PropertyRef,
-                                          RegionRange,
-                                          SmallVectorImpl<Type>& types) {
-  auto source = ciphertext(operands[0]);
-  int64_t depth = source.getDepth();
-  if (depth < 0) {
-    types.push_back(source);
-    return success();
-  }
-  double divisor = source.getChain().getRescaleDivisors()[depth];
-  types.push_back(
-      withState(source,
-                depth + 1,
-                f64(context, source.getScale().getValueAsDouble() / divisor),
-                source.getDomain(),
-                source.getResidues(),
-                source.getComponents()));
-  return success();
-}
-
-LogicalResult ModSwitchOp::inferReturnTypes(MLIRContext* context,
-                                            std::optional<Location>,
-                                            ValueRange operands,
-                                            DictionaryAttr attributes,
-                                            PropertyRef properties,
-                                            RegionRange regions,
-                                            SmallVectorImpl<Type>& types) {
-  Adaptor adaptor(operands, attributes, properties, regions);
-  auto source = ciphertext(operands[0]);
-  int64_t target = adaptor.getTargetDepthAttr().getInt();
-  ChainAttr chain = source.getChain();
-  FloatAttr scale =
-      source.getDepth() >= 0 && chain.isSubbasis(source.getDepth(), target)
-          ? source.getScale()
-          : f64(context, chain.getScales()[target]);
-  types.push_back(withState(source,
-                            target,
-                            scale,
-                            source.getDomain(),
-                            source.getResidues(),
-                            source.getComponents()));
-  return success();
-}
-
-static LogicalResult inferRaised(MLIRContext* context,
-                                 Value operand,
-                                 int64_t target,
-                                 SmallVectorImpl<Type>& types) {
-  auto source = ciphertext(operand);
-  types.push_back(withState(source,
-                            target,
-                            source.getScale(),
-                            Domain::coefficient,
-                            Residues::standard,
-                            2));
-  return success();
-}
-
-LogicalResult ModulusRaiseOp::inferReturnTypes(MLIRContext* context,
-                                               std::optional<Location>,
-                                               ValueRange operands,
-                                               DictionaryAttr attributes,
-                                               PropertyRef properties,
-                                               RegionRange regions,
-                                               SmallVectorImpl<Type>& types) {
-  Adaptor adaptor(operands, attributes, properties, regions);
-  return inferRaised(
-      context, operands[0], adaptor.getTargetDepthAttr().getInt(), types);
-}
-
-LogicalResult EncapsulatedModulusRaiseOp::inferReturnTypes(
-    MLIRContext* context,
-    std::optional<Location>,
-    ValueRange operands,
-    DictionaryAttr attributes,
-    PropertyRef properties,
-    RegionRange regions,
-    SmallVectorImpl<Type>& types) {
-  Adaptor adaptor(operands, attributes, properties, regions);
-  return inferRaised(
-      context, operands[0], adaptor.getTargetDepthAttr().getInt(), types);
-}
-
 //===----------------------------------------------------------------------===//
 // Verifiers
 //===----------------------------------------------------------------------===//
 
-// Operands of one operation share a chain; values cross chains only through
-// convert_chain.
-static LogicalResult verifySameChain(Operation* op) {
-  ChainAttr chain;
-  for (Type type : op->getOperandTypes()) {
-    ChainAttr found;
-    if (auto value = dyn_cast<CiphertextType>(type))
-      found = value.getChain();
-    else if (auto value = dyn_cast<PlaintextType>(type))
-      found = value.getChain();
-    else if (auto value = dyn_cast<CompressedPlaintextType>(type))
-      found = value.getChain();
-    if (!found) continue;
-    if (chain && found != chain)
-      return op->emitOpError("operands belong to different modulus chains");
-    chain = found;
-  }
-  return success();
-}
-
 static LogicalResult verifyJoin(Operation* op, Value lhs, Value rhs) {
   auto left = ciphertext(lhs);
   auto right = ciphertext(rhs);
-  if (failed(verifySameChain(op))) return failure();
   if (left.getModulusBasis() != right.getModulusBasis())
     return op->emitOpError("operands differ in modulus basis");
   if (failed(broadcastBatch(left.getBatchShape(), right.getBatchShape())))
     return op->emitOpError("operand batch shapes do not broadcast");
-  if (left.getDepth() != right.getDepth())
-    return op->emitOpError("operands have depths ")
-           << left.getDepth() << " and " << right.getDepth();
+  if (left.getPrimeIds() != right.getPrimeIds())
+    return op->emitOpError("operands have different prime bases");
   return success();
 }
 
@@ -1049,9 +924,6 @@ LogicalResult AddOp::verify() { return verifyJoin(*this, getLhs(), getRhs()); }
 LogicalResult SubtractOp::verify() {
   return verifyJoin(*this, getLhs(), getRhs());
 }
-
-LogicalResult MultiplyPlaintextOp::verify() { return verifySameChain(*this); }
-LogicalResult AddPlaintextOp::verify() { return verifySameChain(*this); }
 
 LogicalResult BootstrapOp::verifySymbolUses(SymbolTableCollection& symbols) {
   auto callee =
@@ -1064,30 +936,6 @@ LogicalResult BootstrapOp::verifySymbolUses(SymbolTableCollection& symbols) {
       type.getResult(0) != getResult().getType())
     return emitOpError("operand and result types differ from callee type ")
            << type;
-  return success();
-}
-
-LogicalResult ConvertChainOp::verify() {
-  auto source = ciphertext(getSource());
-  auto result = ciphertext(getResult());
-  auto moduli = [](CiphertextType type) {
-    SmallVector<int64_t> values;
-    for (int64_t id : type.getChain().primeIds(type.getDepth()))
-      values.push_back(type.getChain().modulus(id));
-    return values;
-  };
-  if (source.getDepth() < 0 || result.getDepth() < 0 ||
-      moduli(source) != moduli(result))
-    return emitOpError("requires equal active Q moduli");
-  if (result != CiphertextType::get(result.getChain(),
-                                    result.getDepth(),
-                                    source.getScale(),
-                                    source.getDomain(),
-                                    source.getResidues(),
-                                    source.getComponents(),
-                                    source.getModulusBasis(),
-                                    source.getBatchShape()))
-    return emitOpError("changes value state other than the chain and depth");
   return success();
 }
 

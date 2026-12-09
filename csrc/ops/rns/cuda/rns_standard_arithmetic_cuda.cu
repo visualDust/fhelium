@@ -9,11 +9,13 @@ namespace {
 
 enum class StandardBinaryOperation : int { kAdd, kSubtract, kNegate };
 
-template <typename scalar_t, StandardBinaryOperation operation>
+template <typename scalar_t,
+          StandardBinaryOperation operation,
+          typename offsets_t>
 __global__ void rns_standard_binary_kernel(
-    RnsRowsAccessor32<scalar_t> out,
-    const RnsRowsAccessor32<scalar_t> lhs,
-    const RnsRowsAccessor32<scalar_t> rhs,
+    RnsRowsAccessor32<scalar_t, offsets_t> out,
+    const RnsRowsAccessor32<scalar_t, offsets_t> lhs,
+    const RnsRowsAccessor32<scalar_t, offsets_t> rhs,
     const CudaTensorAccessor32<scalar_t, 2> params) {
   const int row = blockIdx.z;
   const int coefficient = blockIdx.y * blockDim.x + threadIdx.x;
@@ -43,17 +45,57 @@ void launch_standard_binary(const RnsRows& out,
                             const RnsRows& rhs,
                             const torch::Tensor params) {
   const int device = lhs.device().index();
-  cudaSetDevice(device);
+  fhelium::gpu::set_device(device);
   auto stream = at::cuda::getCurrentCUDAStream(device);
-  dim3 grid(lhs.size(0),
-            (lhs.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-            lhs.size(1));
-  rns_standard_binary_kernel<scalar_t, operation>
-      <<<grid, kCudaBlockSize, 0, stream>>>(
-          FHELIUM_RNS_ROWS32(out, scalar_t),
-          FHELIUM_RNS_ROWS32(lhs, scalar_t),
-          FHELIUM_RNS_ROWS32(rhs, scalar_t),
-          FHELIUM_CUDA_ACCESSOR32(params, scalar_t, 2));
+  const fhelium::work::Planes planes{lhs.size(0), lhs.size(1), lhs.size(2)};
+  dispatch_rns_rows32<scalar_t>(
+      [&](auto out_view, auto lhs_view, auto rhs_view) {
+        fhelium_launch(
+            rns_standard_binary_kernel<scalar_t,
+                                       operation,
+                                       decltype(out_view.offsets)>,
+            fhelium::work::tiled(planes),
+            stream,
+            [&](fhelium::describe::Work& work) {
+              using fhelium::work::Mode;
+              using fhelium::work::Role;
+              if constexpr (operation == StandardBinaryOperation::kNegate) {
+                const fhelium::describe::Operands operands{
+                    lhs.tensor, params, out.tensor};
+                work.add(fhelium::work::elementwise(
+                             planes,
+                             sizeof(scalar_t),
+                             0,
+                             3,
+                             {{Role::ciphertext, Mode::read},
+                              {Role::table, Mode::read},
+                              {Role::ciphertext, Mode::write}},
+                             operands.bytes()),
+                         operands);
+              } else {
+                const fhelium::describe::Operands operands{
+                    lhs.tensor, rhs.tensor, params, out.tensor};
+                work.add(fhelium::work::elementwise(
+                             planes,
+                             sizeof(scalar_t),
+                             0,
+                             3,
+                             {{Role::ciphertext, Mode::read},
+                              {Role::ciphertext, Mode::read},
+                              {Role::table, Mode::read},
+                              {Role::ciphertext, Mode::write}},
+                             operands.bytes()),
+                         operands);
+              }
+            },
+            out_view,
+            lhs_view,
+            rhs_view,
+            FHELIUM_CUDA_ACCESSOR32(params, scalar_t, 2));
+      },
+      out,
+      lhs,
+      rhs);
 }
 
 template <StandardBinaryOperation operation>
@@ -156,17 +198,35 @@ void rns_montgomery_mul_row_scalars_standard_out_cuda(
   AT_DISPATCH_INTEGRAL_TYPES(
       residues.scalar_type(), "rns_montgomery_mul_row_scalars_standard", [&] {
         const int device = residue_rows.device().index();
-        cudaSetDevice(device);
+        fhelium::gpu::set_device(device);
         auto stream = at::cuda::getCurrentCUDAStream(device);
-        dim3 grid(residue_rows.size(0),
-                  (residue_rows.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-                  residue_rows.size(1));
-        rns_montgomery_mul_row_scalars_standard_kernel<scalar_t>
-            <<<grid, kCudaBlockSize, 0, stream>>>(
-                FHELIUM_CUDA_ACCESSOR32(out_rows, scalar_t, 3),
-                FHELIUM_CUDA_ACCESSOR32(residue_rows, scalar_t, 3),
-                FHELIUM_CUDA_ACCESSOR32(row_scalars, scalar_t, 1),
-                FHELIUM_CUDA_ACCESSOR32(rns_params, scalar_t, 2));
+        const fhelium::work::Planes planes{
+            residue_rows.size(0), residue_rows.size(1), residue_rows.size(2)};
+        fhelium_launch(
+            rns_montgomery_mul_row_scalars_standard_kernel<scalar_t>,
+            fhelium::work::tiled(planes),
+            stream,
+            [&](fhelium::describe::Work& work) {
+              using fhelium::work::Mode;
+              using fhelium::work::Role;
+              const fhelium::describe::Operands operands{
+                  residue_rows, row_scalars, rns_params, out_rows};
+              work.add(
+                  fhelium::work::elementwise(planes,
+                                             sizeof(scalar_t),
+                                             1,
+                                             0,
+                                             {{Role::ciphertext, Mode::read},
+                                              {Role::table, Mode::read},
+                                              {Role::table, Mode::read},
+                                              {Role::ciphertext, Mode::write}},
+                                             operands.bytes()),
+                  operands);
+            },
+            FHELIUM_CUDA_ACCESSOR32(out_rows, scalar_t, 3),
+            FHELIUM_CUDA_ACCESSOR32(residue_rows, scalar_t, 3),
+            FHELIUM_CUDA_ACCESSOR32(row_scalars, scalar_t, 1),
+            FHELIUM_CUDA_ACCESSOR32(rns_params, scalar_t, 2));
       });
 }
 
@@ -220,18 +280,24 @@ void rns_sum_standard_batch_out_cuda(const torch::Tensor source,
               " supports at most 65535 reduced planes");
   AT_DISPATCH_INTEGRAL_TYPES(source.scalar_type(), operation, [&] {
     const int device = source_rows.device().index();
-    cudaSetDevice(device);
+    fhelium::gpu::set_device(device);
     auto stream = at::cuda::getCurrentCUDAStream(device);
-    dim3 grid(plane_count,
-              (source_rows.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-              source_rows.size(1));
-    rns_sum_standard_batch_kernel<scalar_t>
-        <<<grid, kCudaBlockSize, 0, stream>>>(
-            FHELIUM_CUDA_ACCESSOR32(out_rows, scalar_t, 3),
-            FHELIUM_CUDA_ACCESSOR32(source_rows, scalar_t, 3),
-            FHELIUM_CUDA_ACCESSOR32(rns_params, scalar_t, 2),
-            count,
-            inner);
+    const fhelium::work::Planes planes{
+        plane_count, source_rows.size(1), source_rows.size(2)};
+    fhelium_launch(
+        rns_sum_standard_batch_kernel<scalar_t>,
+        fhelium::work::tiled(planes),
+        stream,
+        [&](fhelium::describe::Work& work) {
+          const fhelium::describe::Operands operands{source_rows, out_rows};
+          work.add(fhelium::work::sum_batch(planes, count, operands.bytes()),
+                   operands);
+        },
+        FHELIUM_CUDA_ACCESSOR32(out_rows, scalar_t, 3),
+        FHELIUM_CUDA_ACCESSOR32(source_rows, scalar_t, 3),
+        FHELIUM_CUDA_ACCESSOR32(rns_params, scalar_t, 2),
+        count,
+        inner);
   });
 }
 
@@ -302,19 +368,32 @@ void rns_moddown_rescale_numerator_out_cuda(const torch::Tensor base,
               " batch extents differ");
   AT_DISPATCH_INTEGRAL_TYPES(base.scalar_type(), operation, [&] {
     const int device = base_rows.device().index();
-    cudaSetDevice(device);
+    fhelium::gpu::set_device(device);
     auto stream = at::cuda::getCurrentCUDAStream(device);
-    dim3 grid(product_rows.size(0),
-              (product_rows.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-              product_rows.size(1));
-    rns_moddown_rescale_numerator_kernel<scalar_t>
-        <<<grid, kCudaBlockSize, 0, stream>>>(
-            FHELIUM_CUDA_ACCESSOR32(numerator_rows, scalar_t, 3),
-            FHELIUM_CUDA_ACCESSOR32(dropped_rows, scalar_t, 3),
-            FHELIUM_CUDA_ACCESSOR32(base_rows, scalar_t, 3),
-            FHELIUM_CUDA_ACCESSOR32(product_rows, scalar_t, 3),
-            FHELIUM_CUDA_ACCESSOR32(row_scalars, scalar_t, 1),
-            FHELIUM_CUDA_ACCESSOR32(rns_params, scalar_t, 2),
-            static_cast<int>(drop_count));
+    const fhelium::work::Planes planes{
+        product_rows.size(0), product_rows.size(1), product_rows.size(2)};
+    fhelium_launch(
+        rns_moddown_rescale_numerator_kernel<scalar_t>,
+        fhelium::work::tiled(planes),
+        stream,
+        [&](fhelium::describe::Work& work) {
+          const fhelium::describe::Operands operands{base_rows,
+                                                     product_rows,
+                                                     row_scalars,
+                                                     numerator_rows,
+                                                     dropped_rows};
+          work.add(fhelium::work::moddown_rescale_numerator(planes,
+                                                            base_rows.size(1),
+                                                            sizeof(scalar_t),
+                                                            operands.bytes()),
+                   operands);
+        },
+        FHELIUM_CUDA_ACCESSOR32(numerator_rows, scalar_t, 3),
+        FHELIUM_CUDA_ACCESSOR32(dropped_rows, scalar_t, 3),
+        FHELIUM_CUDA_ACCESSOR32(base_rows, scalar_t, 3),
+        FHELIUM_CUDA_ACCESSOR32(product_rows, scalar_t, 3),
+        FHELIUM_CUDA_ACCESSOR32(row_scalars, scalar_t, 1),
+        FHELIUM_CUDA_ACCESSOR32(rns_params, scalar_t, 2),
+        static_cast<int>(drop_count));
   });
 }

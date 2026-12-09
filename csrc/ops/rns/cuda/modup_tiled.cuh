@@ -190,13 +190,11 @@ static torch::Tensor mixed_radix_modup_tiled_cuda_impl(
   }
   TORCH_CHECK(at::native::canUse32BitIndexMath(source),
               "Tiled ModUp source strides exceed 32-bit indexing");
-  const int columns = source.scalar_type() == torch::kInt32 ? 128 : 64;
-  const size_t shared_bytes =
-      (static_cast<size_t>(width) * columns + width +
-       static_cast<size_t>(width) * width + 4 * width +
-       static_cast<size_t>(width + RNS_PARAMETER_COUNT) * destinations) *
-      source.element_size();
-  TORCH_CHECK(shared_bytes <= 48 * 1024,
+  const fhelium::work::Planes planes{
+      source.size(0), source.size(1), source.size(2)};
+  const auto config = fhelium::work::modup_tiled_config(
+      planes, destinations, RNS_PARAMETER_COUNT, source.element_size());
+  TORCH_CHECK(config.shared_bytes <= 48 * 1024,
               "Tiled ModUp tile exceeds its 48 KiB shared-memory extent");
   auto shape = source_residues.sizes().vec();
   shape[shape.size() - 2] = destinations;
@@ -213,9 +211,9 @@ static torch::Tensor mixed_radix_modup_tiled_cuda_impl(
                               : view_rns_batch_3d(out, "out");
   TORCH_CHECK(at::native::canUse32BitIndexMath(output),
               "Tiled ModUp output extent exceeds 32-bit indexing");
-  const c10::cuda::CUDAGuard guard(source.device());
+  const c10::cuda::OptionalCUDAGuard guard(
+      fhelium::gpu::cuda_device(source.device()));
   auto stream = at::cuda::getCurrentCUDAStream(source.device().index());
-  dim3 grid(source.size(0), 1, (source.size(2) + columns - 1) / columns);
   AT_DISPATCH_INTEGRAL_TYPES(
       source.scalar_type(), "mixed_radix_modup_tiled", [&] {
         auto pointer = [&](int i) -> const scalar_t* {
@@ -227,26 +225,41 @@ static torch::Tensor mixed_radix_modup_tiled_cuda_impl(
         };
         if constexpr (std::is_same_v<scalar_t, int32_t> ||
                       std::is_same_v<scalar_t, int64_t>) {
-          constexpr int Cols = std::is_same_v<scalar_t, int32_t> ? 128 : 64;
-          modup_tiled_kernel<scalar_t, Cols>
-              <<<grid, 256, shared_bytes, stream>>>(
-                  FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
-                  FHELIUM_CUDA_ACCESSOR32(source, scalar_t, 3),
-                  pointer(0),
-                  stride(0, 0),
-                  pointer(1),
-                  stride(1, 0),
-                  stride(1, 1),
-                  pointer(2),
-                  stride(2, 0),
-                  pointer(3),
-                  stride(3, 0),
-                  pointer(4),
-                  stride(4, 0),
-                  pointer(5),
-                  stride(5, 0),
-                  FHELIUM_CUDA_ACCESSOR32(extension, scalar_t, 2),
-                  FHELIUM_CUDA_ACCESSOR32(parameters, scalar_t, 2));
+          constexpr int Cols =
+              fhelium::work::modup_tiled_columns(sizeof(scalar_t));
+          fhelium_launch(
+              modup_tiled_kernel<scalar_t, Cols>,
+              config,
+              stream,
+              [&](fhelium::describe::Work& work) {
+                fhelium::describe::Operands operands{
+                    source, extension, parameters, output};
+                for (const auto& table : decomposition_tables)
+                  operands.push_back(table);
+                work.add(fhelium::work::modup_tiled(planes,
+                                                    output.size(1),
+                                                    RNS_PARAMETER_COUNT,
+                                                    sizeof(scalar_t),
+                                                    operands.bytes()),
+                         operands);
+              },
+              FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
+              FHELIUM_CUDA_ACCESSOR32(source, scalar_t, 3),
+              pointer(0),
+              stride(0, 0),
+              pointer(1),
+              stride(1, 0),
+              stride(1, 1),
+              pointer(2),
+              stride(2, 0),
+              pointer(3),
+              stride(3, 0),
+              pointer(4),
+              stride(4, 0),
+              pointer(5),
+              stride(5, 0),
+              FHELIUM_CUDA_ACCESSOR32(extension, scalar_t, 2),
+              FHELIUM_CUDA_ACCESSOR32(parameters, scalar_t, 2));
         }
       });
   C10_CUDA_KERNEL_LAUNCH_CHECK();

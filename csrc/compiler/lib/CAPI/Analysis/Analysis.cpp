@@ -10,12 +10,15 @@ using namespace mlir;
 
 void fheliumKeyUses(MlirOperation op,
                     void (*callback)(MlirStringRef symbol,
-                                     int64_t depth,
+                                     const int64_t* primeIds,
+                                     intptr_t count,
                                      void* userData),
                     void* userData) {
-  for (const auto& [symbol, depth] : fhelium::keyUses(unwrap(op)))
-    callback(
-        mlirStringRefCreate(symbol.data(), symbol.size()), depth, userData);
+  for (const auto& [symbol, basis] : fhelium::keyUses(unwrap(op)))
+    callback(mlirStringRefCreate(symbol.data(), symbol.size()),
+             basis.data(),
+             static_cast<intptr_t>(basis.size()),
+             userData);
 }
 
 static fhelium::LinkPlan& plan(FheliumLinkPlan value) {

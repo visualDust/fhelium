@@ -8,8 +8,9 @@
 // Device routing for public libfhelium functions. Selection follows the Torch
 // dispatcher's CPU/CUDA rule: any CUDA Tensor argument (HIP builds expose the
 // CUDA device type) selects the GPU implementation; otherwise all-CPU
-// arguments select the CPU implementation. Undefined Tensors do not
-// participate.
+// arguments select the CPU implementation. Meta Tensors, which a recording
+// launch description (fhelium/describe.h) passes, select the GPU
+// implementation. Undefined Tensors do not participate.
 
 namespace fhelium::detail {
 
@@ -20,11 +21,16 @@ struct BackendSelection {
   bool unsupported = false;
 };
 
+// Whether `tensor` is computed by the GPU implementation.
+inline bool on_gpu(const at::Tensor& tensor) {
+  return tensor.is_cuda() || tensor.is_meta();
+}
+
 inline void collect(BackendSelection& selection, const at::Tensor& tensor) {
   if (!tensor.defined()) {
     return;
   }
-  if (tensor.is_cuda()) {
+  if (on_gpu(tensor)) {
     selection.gpu = true;
   } else if (!tensor.is_cpu()) {
     selection.unsupported = true;

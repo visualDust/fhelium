@@ -100,7 +100,7 @@ host_weights = pin_value_tree(prepared_weights)  # retained across requests
 host_request = ciphertext.pin_memory()          # transient host copy
 ```
 
-Keep value state stable across host and device copies: a tile at a different depth, prime layout, or rotation step needs a different signature or buffer. Pageable memory may require staging and does not provide fully asynchronous transfer.
+Keep value state stable across host and device copies: a tile at a different level, prime layout, or rotation step needs a different signature or buffer. Pageable memory may require staging and does not provide fully asynchronous transfer.
 
 The double-buffer schedule is
 

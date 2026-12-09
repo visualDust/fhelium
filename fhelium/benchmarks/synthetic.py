@@ -4,19 +4,19 @@ from __future__ import annotations
 
 import torch
 
-from fhelium.config import CkksConfig, Preset
+from fhelium.config import CkksParameters, Preset
 from fhelium.eager import Engine
 
 
 def ckks_engine(
-    config: CkksConfig | Preset,
+    parameters: CkksParameters | Preset,
     *,
     device: torch.device | str,
     ntt_backend: str | None = None,
 ) -> Engine:
     """Create an Eager Engine whose secret key resides on ``device``; keys its operations generate reside on the operation device."""
 
-    engine = Engine(config, ntt_backend=ntt_backend)
+    engine = Engine(parameters, ntt_backend=ntt_backend)
     engine.set_secret_key(engine.create_secret_key(device=device))
     return engine
 

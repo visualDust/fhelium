@@ -84,7 +84,7 @@ Semantics define what every route computes. The usage models decide when CKKS st
 
 ## Semantic and program layers
 
-A public `Ciphertext`, `Plaintext`, `CompressedPlaintext`, or key combines Tensor storage with the state needed to interpret it. A sparse compressed plaintext retains both compact and implicit Tensor data. Depending on the value type, this state includes depth, actual scale, active prime identities, polynomial domain, modulus basis, residue representation, component count, batch shape, key role, and device placement.
+A public `Ciphertext`, `Plaintext`, `CompressedPlaintext`, or key combines Tensor storage with the state needed to interpret it. A sparse compressed plaintext retains both compact and implicit Tensor data. Depending on the value type, this state includes level, actual scale, active prime identities, polynomial domain, modulus basis, residue representation, component count, batch shape, key role, and device placement.
 
 Registered operations define their input requirements, result types, and state effects. Selected implementations declare the numerical operands and non-Tensor execution handles they consume. These definitions establish operation meaning across every execution route.
 

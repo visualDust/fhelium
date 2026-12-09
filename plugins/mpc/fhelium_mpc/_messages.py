@@ -11,7 +11,7 @@ from typing import Any, ClassVar
 import numpy as np
 import torch
 
-from fhelium import CkksConfig
+from fhelium import CkksParameters
 from fhelium.eager import Engine
 from fhelium.serialization import dump_tensors, load_tensors
 
@@ -21,14 +21,14 @@ PROTOCOL_VERSION = "fhelium-mpc/1"
 class Descriptor:
     r"""Public parameters of one multiparty CKKS protocol instance.
 
-    A descriptor fixes the CKKS parameter digest (:meth:`fhelium.CkksConfig.parameter_digest`), the ordered party names, the decryption threshold $t$, the common reference string (CRS) seed and the evaluation-key layout. Party $j$ in ``parties`` (counting from zero) has the Shamir evaluation point $\alpha_j=j+1$. Every message records :attr:`digest`, and the aggregation functions accept only messages of the same instance. ``digit_prime_ids`` and ``p_prime_ids`` select the hybrid key layout of :meth:`fhelium.eager.Engine.create_key_switch_key`; ``None`` selects the Engine default.
+    A descriptor fixes the CKKS parameter digest (:meth:`fhelium.CkksParameters.parameter_digest`), the ordered party names, the decryption threshold $t$, the common reference string (CRS) seed and the evaluation-key layout. Party $j$ in ``parties`` (counting from zero) has the Shamir evaluation point $\alpha_j=j+1$. Every message records :attr:`digest`, and the aggregation functions accept only messages of the same instance. ``digit_prime_ids`` and ``p_prime_ids`` select the hybrid key layout of :meth:`fhelium.eager.Engine.create_key_switch_key`; ``None`` selects the Engine default.
 
     The uniform polynomial $a$ of every key and refresh is the ChaCha12 expansion of a seed derived from the CRS seed, the descriptor digest and a label naming the key, so all parties compute the same $a$ without exchanging it.
     """
 
     def __init__(
         self,
-        parameters: Engine | CkksConfig | str,
+        parameters: Engine | CkksParameters | str,
         *,
         parties: Sequence[str],
         threshold: int | None = None,
@@ -177,7 +177,7 @@ class Message:
 
 @dataclass
 class PublicKeyShare(Message):
-    r"""CKG share $p_{0,i}=-a s_i+e_i$ on depth-zero Q, NTT/Montgomery ``[row, N]``."""
+    r"""CKG share $p_{0,i}=-a s_i+e_i$ on first-chain-basis Q, NTT/Montgomery ``[row, N]``."""
 
     kind: ClassVar[str] = "public_key_share"
     k0: torch.Tensor
@@ -220,7 +220,7 @@ class GaloisKeyShare(Message):
 
 @dataclass
 class ThresholdShare(Message):
-    r"""Shamir share $f_i(\alpha_j)$ of dealer $i$'s secret for ``recipient`` $j$, depth-zero QP NTT/Montgomery.
+    r"""Shamir share $f_i(\alpha_j)$ of dealer $i$'s secret for ``recipient`` $j$, first-chain-basis QP NTT/Montgomery.
 
     The data is secret: the application delivers it only to the recipient over a confidential channel.
     """
@@ -234,12 +234,12 @@ class ThresholdShare(Message):
 class DecryptionShare(Message):
     r"""Collective decryption share $h_i=c_1 s'_i+e^{\mathrm{flood}}_i$ for the online set ``active``.
 
-    ``data`` is coefficient-domain standard residues ``[*batch, row, N]`` in the ciphertext rows at ``depth``.
+    ``data`` is coefficient-domain standard residues ``[*batch, row, N]`` in the ciphertext rows ``prime_ids``.
     """
 
     kind: ClassVar[str] = "decryption_share"
     active: tuple[str, ...]
-    depth: int
+    prime_ids: tuple[int, ...]
     data: torch.Tensor
 
 
@@ -249,7 +249,7 @@ class PublicKeySwitchShare(Message):
 
     kind: ClassVar[str] = "public_key_switch_share"
     active: tuple[str, ...]
-    depth: int
+    prime_ids: tuple[int, ...]
     h0: torch.Tensor
     h1: torch.Tensor
 
@@ -258,14 +258,14 @@ class PublicKeySwitchShare(Message):
 class RefreshShare(Message):
     r"""Collective refresh share for refresh number ``nonce``.
 
-    $h_{0,i}=c_1 s'_i-M_i+e^{\mathrm{flood}}_i$ lies in the input rows at ``depth``; $h_{1,i}=-a s'_i+\lfloor r M_i\rceil+e_i$ lies in the rows of ``target_depth``, where $r=\Delta_\mathrm{out}/\Delta_\mathrm{in}$ and ``target_scale`` is $\Delta_\mathrm{out}$. Both are coefficient-domain standard residues. ``mask_bits`` is the bound $b$ of the mask $M_i\in[-2^b,2^b)$.
+    $h_{0,i}=c_1 s'_i-M_i+e^{\mathrm{flood}}_i$ lies in the input rows ``prime_ids``; $h_{1,i}=-a s'_i+\lfloor r M_i\rceil+e_i$ lies in the rows ``target_basis``, where $r=\Delta_\mathrm{out}/\Delta_\mathrm{in}$ and ``target_scale`` is $\Delta_\mathrm{out}$. Both are coefficient-domain standard residues. ``mask_bits`` is the bound $b$ of the mask $M_i\in[-2^b,2^b)$.
     """
 
     kind: ClassVar[str] = "refresh_share"
     active: tuple[str, ...]
     nonce: int
-    depth: int
-    target_depth: int
+    prime_ids: tuple[int, ...]
+    target_basis: tuple[int, ...]
     target_scale: float
     mask_bits: int
     h0: torch.Tensor
@@ -299,8 +299,9 @@ def decode(
     tensors, metadata = load_tensors(data, device=device)
     metadata = dict(metadata)
     cls = _MESSAGE_TYPES[metadata.pop("kind")]
-    if "active" in metadata:
-        metadata["active"] = tuple(metadata["active"])
+    for name in ("active", "prime_ids", "target_basis"):
+        if name in metadata:
+            metadata[name] = tuple(metadata[name])
     fields_: dict[str, Any] = {**metadata, **tensors}
     return cls(**fields_)
 

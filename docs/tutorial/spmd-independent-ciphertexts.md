@@ -50,7 +50,7 @@ else:
     chunks = None
 ```
 
-`slice_batch(start, stop, dim=0)` indexes a **logical batch axis**, excluding the component and RNS axes. It retains the selected axis, including a one-item interval, and accepts negative `dim` values. Intervals are nonempty half-open ranges with nonnegative bounds. The result shares Tensor storage and preserves depth, scale, prime IDs, and representation state.
+`slice_batch(start, stop, dim=0)` indexes a **logical batch axis**, excluding the component and RNS axes. It retains the selected axis, including a one-item interval, and accepts negative `dim` values. Intervals are nonempty half-open ranges with nonnegative bounds. The result shares Tensor storage and preserves level, scale, prime IDs, and representation state.
 
 The same local slice interface is available on `Plaintext` and `CompressedPlaintext` when an application needs corresponding plaintext sub-batches. This example instead uses one shared, unbatched model weight.
 
@@ -84,7 +84,7 @@ $$
 The coefficients do not depend on rank or partition. Engine operations process the entire local batch; there is no Python loop over local samples:
 
 ```python
-local_output = engine.rescale_to_next_depth(
+local_output = engine.rescale(
     engine.ntt_domain_to_coefficient_domain(
         engine.multiply_plaintext(
             engine.coefficient_domain_to_ntt_domain(local_input), weight
@@ -94,7 +94,7 @@ local_output = engine.rescale_to_next_depth(
 local_output = engine.add_plaintext(local_output, bias)
 ```
 
-The shared weight is broadcast. Each rank encodes the same bias using the result's depth and actual scale. Multiplication and rescale remain separate operations.
+The shared weight is broadcast. Each rank encodes the same bias using the result's level and actual scale. Multiplication and rescale remain separate operations.
 
 ## 5. Gather and restore sample order
 

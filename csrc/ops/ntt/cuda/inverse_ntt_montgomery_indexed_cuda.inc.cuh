@@ -12,7 +12,7 @@ void launch_inverse_ntt_montgomery_indexed_cuda(
   const auto params_acc = FHELIUM_CUDA_ACCESSOR32(rns_params, scalar_t, 2);
   // Retrieve the device index, then set the corresponding device and stream.
   auto device_id = a.device().index();
-  cudaSetDevice(device_id);
+  fhelium::gpu::set_device(device_id);
 
   // Use a preallocated pytorch stream.
   auto stream = at::cuda::getCurrentCUDAStream(device_id);
@@ -40,14 +40,39 @@ void launch_inverse_ntt_montgomery_indexed_cuda(
       FHELIUM_CUDA_ACCESSOR32(inverse_twiddles, scalar_t, 3);
 
   for (int i = 0; i < logN; ++i) {
-    inverse_ntt_indexed_stage_kernel<scalar_t>
-        <<<dim_grid_ntt, ntt_block, 0, stream>>>(
-            a_acc, even_acc, odd_acc, inverse_twiddles_acc, params_acc, i);
+    fhelium_launch(
+        inverse_ntt_indexed_stage_kernel<scalar_t>,
+        dim_grid_ntt,
+        ntt_block,
+        0,
+        stream,
+        [&](fhelium::describe::Work& work) {
+          describe_ntt_stages(work,
+                              a_acc,
+                              1,
+                              inverse_twiddles_acc.data(),
+                              int64_t{a.size(2)} / 2);
+        },
+        a_acc,
+        even_acc,
+        odd_acc,
+        inverse_twiddles_acc,
+        params_acc,
+        i);
   }
 
   // Normalize.
-  inverse_ntt_normalize_montgomery_kernel<scalar_t>
-      <<<to_montgomery_grid, dim_block, 0, stream>>>(a_acc, params_acc);
+  fhelium_launch(
+      inverse_ntt_normalize_montgomery_kernel<scalar_t>,
+      to_montgomery_grid,
+      dim_block,
+      0,
+      stream,
+      [&](fhelium::describe::Work& work) {
+        describe_coefficients(work, a_acc, 1);
+      },
+      a_acc,
+      params_acc);
 }
 
 void inverse_ntt_montgomery_indexed_inplace_cuda(

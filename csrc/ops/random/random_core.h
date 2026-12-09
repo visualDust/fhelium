@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <type_traits>
 
+#include <fhelium/cost/work.h>
+
 #if defined(_MSC_VER) && !defined(__CUDACC__) && !defined(__HIPCC__)
 #include <intrin.h>
 #endif
@@ -366,7 +368,8 @@ constexpr int64_t blocks_for(int64_t count) {
 constexpr int kSeededKeyRowWords = 6;
 // Coefficients that one seeded-key sampling call produces; a multiple of
 // both segment lengths.
-constexpr int kSeededKeyCoefficientsPerCall = 8;
+constexpr int kSeededKeyCoefficientsPerCall =
+    ::fhelium::work::kSeededKeyCoefficientsPerCall;
 constexpr int64_t kSeededKeyIndexLimit = int64_t{1} << 16;
 constexpr int64_t kSeededKeySegmentLimit = int64_t{1} << 24;
 // A candidate is rejected with probability (2^W mod q) / 2^W < 1/2, so fewer

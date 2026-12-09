@@ -1,10 +1,10 @@
 # FHElium examples
 
-Each numbered file demonstrates one usage model or method; the [tutorial catalog](../docs/tutorial/index.md) lists them with a walkthrough page each. Run them from the repository root with the Python/PyTorch environment used to build FHElium:
+Each numbered file demonstrates one usage model or method. The [tutorial catalog](../docs/tutorial/index.md) lists examples 01–23 with walkthrough pages. Run them from the repository root with the Python/PyTorch environment used to build FHElium:
 
 ```bash
 python examples/01_eager_basics.py
-python examples/01_eager_basics.py --device cuda:0 --preset slots8192-scale40-depth7
+python examples/01_eager_basics.py --device cuda:0 --preset slots8192-scale40-levels7
 ```
 
 Scripts with configurable workloads expose `--help`. Eager scripts accept `--preset` and `--device`. Examples 16–19 require CUDA, and the bootstrap example 09 requires CUDA and a substantially larger working set. Example 15 writes its files to a temporary directory, or to `--output-dir`, and prints the matching `cpp/load_artifact --tensors` command.

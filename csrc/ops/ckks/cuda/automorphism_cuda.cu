@@ -91,20 +91,32 @@ void apply_coefficient_galois_automorphism_cuda(
                        "apply_coefficient_galois_automorphism",
                        "twice_modulus");
   const int device = residues.device().index();
-  cudaSetDevice(device);
+  fhelium::gpu::set_device(device);
   auto stream = at::cuda::getCurrentCUDAStream(device);
-  dim3 grid(input.size(0),
-            (input.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-            input.size(1));
+  const fhelium::work::Planes planes{
+      input.size(0), input.size(1), input.size(2)};
+  const auto config = fhelium::work::tiled(planes);
   AT_DISPATCH_INTEGRAL_TYPES(
       residues.scalar_type(), "apply_coefficient_galois_automorphism", [&] {
-        coefficient_galois_automorphism_kernel<scalar_t>
-            <<<grid, kCudaBlockSize, 0, stream>>>(
-                FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
-                FHELIUM_CUDA_ACCESSOR32(input, scalar_t, 3),
-                FHELIUM_CUDA_ACCESSOR32(source_indices, int32_t, 1),
-                FHELIUM_CUDA_ACCESSOR32(source_sign, int8_t, 1),
-                FHELIUM_CUDA_ACCESSOR32(twice_modulus, scalar_t, 1));
+        fhelium_launch(
+            coefficient_galois_automorphism_kernel<scalar_t>,
+            config,
+            stream,
+            [&](fhelium::describe::Work& work) {
+              const fhelium::describe::Operands operands{
+                  output, input, source_indices, source_sign};
+              work.add(fhelium::work::galois_automorphism(
+                           fhelium::work::Galois::coefficient,
+                           planes,
+                           sizeof(scalar_t),
+                           operands.bytes()),
+                       operands);
+            },
+            FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
+            FHELIUM_CUDA_ACCESSOR32(input, scalar_t, 3),
+            FHELIUM_CUDA_ACCESSOR32(source_indices, int32_t, 1),
+            FHELIUM_CUDA_ACCESSOR32(source_sign, int8_t, 1),
+            FHELIUM_CUDA_ACCESSOR32(twice_modulus, scalar_t, 1));
       });
 }
 
@@ -119,18 +131,30 @@ void apply_ntt_galois_automorphism_cuda(const torch::Tensor residues_ntt,
               "apply_ntt_galois_automorphism indices must be int32 on the "
               "operand device");
   const int device = residues_ntt.device().index();
-  cudaSetDevice(device);
+  fhelium::gpu::set_device(device);
   auto stream = at::cuda::getCurrentCUDAStream(device);
-  dim3 grid(input.size(0),
-            (input.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-            input.size(1));
+  const fhelium::work::Planes planes{
+      input.size(0), input.size(1), input.size(2)};
+  const auto config = fhelium::work::tiled(planes);
   AT_DISPATCH_INTEGRAL_TYPES(
       residues_ntt.scalar_type(), "apply_ntt_galois_automorphism", [&] {
-        ntt_galois_automorphism_kernel<scalar_t>
-            <<<grid, kCudaBlockSize, 0, stream>>>(
-                FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
-                FHELIUM_CUDA_ACCESSOR32(input, scalar_t, 3),
-                FHELIUM_CUDA_ACCESSOR32(source_indices, int32_t, 1));
+        fhelium_launch(
+            ntt_galois_automorphism_kernel<scalar_t>,
+            config,
+            stream,
+            [&](fhelium::describe::Work& work) {
+              const fhelium::describe::Operands operands{
+                  output, input, source_indices};
+              work.add(
+                  fhelium::work::galois_automorphism(fhelium::work::Galois::ntt,
+                                                     planes,
+                                                     sizeof(scalar_t),
+                                                     operands.bytes()),
+                  operands);
+            },
+            FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
+            FHELIUM_CUDA_ACCESSOR32(input, scalar_t, 3),
+            FHELIUM_CUDA_ACCESSOR32(source_indices, int32_t, 1));
       });
 }
 
@@ -151,19 +175,31 @@ void add_ntt_galois_automorphism_cuda(torch::Tensor& target,
               "add_ntt_galois_automorphism_ requires matching target and "
               "residues, int32 indices and one parameter column per row");
   const int device = residues_ntt.device().index();
-  cudaSetDevice(device);
+  fhelium::gpu::set_device(device);
   auto stream = at::cuda::getCurrentCUDAStream(device);
-  dim3 grid(input.size(0),
-            (input.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-            input.size(1));
+  const fhelium::work::Planes planes{
+      input.size(0), input.size(1), input.size(2)};
+  const auto config = fhelium::work::tiled(planes);
   AT_DISPATCH_INTEGRAL_TYPES(
       residues_ntt.scalar_type(), "add_ntt_galois_automorphism_", [&] {
-        add_ntt_galois_automorphism_kernel<scalar_t>
-            <<<grid, kCudaBlockSize, 0, stream>>>(
-                FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
-                FHELIUM_CUDA_ACCESSOR32(input, scalar_t, 3),
-                FHELIUM_CUDA_ACCESSOR32(source_indices, int32_t, 1),
-                FHELIUM_CUDA_ACCESSOR32(rns_params, scalar_t, 2));
+        fhelium_launch(
+            add_ntt_galois_automorphism_kernel<scalar_t>,
+            config,
+            stream,
+            [&](fhelium::describe::Work& work) {
+              const fhelium::describe::Operands operands{
+                  output, input, source_indices};
+              work.add(fhelium::work::galois_automorphism(
+                           fhelium::work::Galois::add_ntt,
+                           planes,
+                           sizeof(scalar_t),
+                           operands.bytes()),
+                       operands);
+            },
+            FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
+            FHELIUM_CUDA_ACCESSOR32(input, scalar_t, 3),
+            FHELIUM_CUDA_ACCESSOR32(source_indices, int32_t, 1),
+            FHELIUM_CUDA_ACCESSOR32(rns_params, scalar_t, 2));
       });
 }
 

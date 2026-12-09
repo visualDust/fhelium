@@ -177,12 +177,13 @@ class ExpressionGraph:
 
     @cached_property
     def parameter_index(self) -> int:
+        """Return the table argument of the first RNS parameter operand of a pointwise node, or -1."""
         for node in self.nodes:
             structure = generated_structure(node)
             if structure is not None and structure.layout != "transform":
                 for index in structure.operands("parameters"):
                     return self.table_index(node.operands[index])
-        raise ValueError("Pointwise fusion has no RNS parameter operand")
+        return -1
 
     @cached_property
     def key_inputs(self) -> tuple[tuple[int, int, int, int, int, int], ...]:

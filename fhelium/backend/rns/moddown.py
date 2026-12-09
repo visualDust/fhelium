@@ -16,7 +16,7 @@ from fhelium.backend.lowering import ExecBuilder
 
 @dataclass(frozen=True)
 class NativeModDownImplementation:
-    r"""Divide RNS accumulators by auxiliary and depth-group products.
+    r"""Divide RNS accumulators by auxiliary and rescale-group products.
 
     ``ModDownQpToQ`` returns $\lfloor (x + h)/P \rfloor \bmod Q$ with
     $h = 0$ or $(P - 1)/2$. ``ModDownNttQpToQ`` returns
@@ -25,7 +25,7 @@ class NativeModDownImplementation:
     zero before the forward NTT. ``ModDownAddRescale`` returns
     $\lfloor (v + Pa + H_P + PH_D)/(PD) \rfloor$ on the surviving Q rows.
     ``RoundedTrailingQuotient`` divides by the product of the trailing rows
-    after the optional row reordering. Depth and CKKS scale are preserved
+    after the optional row reordering. Basis and CKKS scale are preserved
     except for the joint rescale.
     """
 

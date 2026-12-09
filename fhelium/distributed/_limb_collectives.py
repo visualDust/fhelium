@@ -155,7 +155,6 @@ def _validate_limb_shards(
 
     first = shards[0]
     common_fields = (
-        "depth",
         "scale",
         "polynomial_domain",
         "modulus_basis",
@@ -209,7 +208,6 @@ def _concatenate_limb_shards(
     first = shards[0]
     return Ciphertext(
         data=torch.cat([shard.data for shard in shards], dim=-2),
-        depth=first.depth,
         scale=first.scale,
         prime_ids=tuple(
             prime_id for shard in shards for prime_id in shard.prime_ids

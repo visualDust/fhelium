@@ -5,12 +5,15 @@ from __future__ import annotations
 import pytest
 import torch
 
-from fhelium import CkksConfig, Preset
+from fhelium import CkksParameters, ModulusChain, Ring, assemble_chain
+from fhelium import Preset
 from fhelium.eager import Engine
 
 
 def _assert_hoisted_rotation_lifecycle(device: str) -> None:
-    engine = Engine(Preset.slots8192_scale40_depth7, rng_seed=941, rng_nonce=17)
+    engine = Engine(
+        Preset.slots8192_scale40_levels7, rng_seed=941, rng_nonce=17
+    )
     with torch.device(device):
         message = torch.linspace(
             -0.01, 0.01, engine.num_slots, dtype=torch.float64
@@ -18,7 +21,7 @@ def _assert_hoisted_rotation_lifecycle(device: str) -> None:
         secret_key = engine.create_secret_key()
         public_key = engine.create_public_key(secret_key)
         source = engine.encrypt(engine.encode(message), public_key)
-        source = engine.mod_switch_to_depth(source, 2)
+        source = engine.mod_switch(source, engine.parameters.chain[-3])
         keys = [
             engine.create_rotation_key(step, secret_key) for step in (1, -3, 1)
         ]
@@ -26,7 +29,7 @@ def _assert_hoisted_rotation_lifecycle(device: str) -> None:
     def fresh_hoisted(rotation_keys):
         """Return hoisted rotations from an Engine without cached executors."""
 
-        return Engine(engine.config).rotate_many_with_keys(
+        return Engine(engine.parameters).rotate_many_with_keys(
             source, rotation_keys, use_hoisting=True, moddown_rounding="floor"
         )
 
@@ -100,18 +103,18 @@ def test_cuda_hoisted_rotation_reuses_executor_across_calls() -> None:
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda:0"])
-def test_hybrid_key_operations_across_depths(device: str) -> None:
+def test_hybrid_key_operations_across_consumed_levels(device: str) -> None:
     if device.startswith("cuda") and not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
-    config = CkksConfig.catalog_suffix_chain(
-        logN=12,
-        scale_bits=40,
-        depth=7,
-        p_count=4,
-        catalog_logN=16,
-        enforce_security_budget=False,
+    parameters = assemble_chain(
+        ring=Ring(logN=12, enforce_security_budget=False),
+        rescales=(40,) * 7,
+        terminal=40,
+        auxiliary=(4, 60),
+        scale=2.0**40,
+        prime_logN=16,
     )
-    engine = Engine(config, allow_automatic_key_generation=False)
+    engine = Engine(parameters, allow_automatic_key_generation=False)
     with torch.device(device):
         source_secret = engine.create_secret_key()
         destination_secret = engine.create_secret_key()
@@ -126,10 +129,12 @@ def test_hybrid_key_operations_across_depths(device: str) -> None:
             -0.01, 0.01, engine.num_slots, dtype=torch.float64
         ) * (1 + 0.3j)
         encrypted = engine.encrypt_message(message, public)
-        for depth in (0, 3, 6):
+        for consumed_levels in (0, 3, 6):
             source = (
-                engine.mod_switch_to_depth(encrypted, depth)
-                if depth
+                engine.mod_switch(
+                    encrypted, engine.parameters.chain[-1 - (consumed_levels)]
+                )
+                if consumed_levels
                 else encrypted
             )
             switched = engine.switch_key(source, switch_key)
@@ -143,3 +148,38 @@ def test_hybrid_key_operations_across_depths(device: str) -> None:
                 coefficient = engine.ntt_domain_to_coefficient_domain(rotated)
                 decoded = engine.decrypt_message(coefficient, source_secret)
                 assert (decoded - torch.roll(message, step)).abs().max() < 1e-5
+
+
+def test_hoisted_rotations_select_equal_size_bases_by_source_basis() -> None:
+    base = assemble_chain(
+        ring=Ring(logN=12, enforce_security_budget=False),
+        rescales=(40,) * 3,
+        terminal=40,
+        auxiliary=(2, 60),
+        scale=2.0**40,
+    )
+    parameters = CkksParameters(
+        ring=base.ring,
+        primes=base.primes,
+        chain=ModulusChain(
+            ((0, 1, 3), (0, 1, 2), (0, 1, 2, 3)), (2.0**40,) * 3
+        ),
+    )
+    engine = Engine(parameters, rng_seed=941, rng_nonce=17)
+    secret = engine.create_secret_key()
+    public = engine.create_public_key(secret)
+    keys = [engine.create_rotation_key(step, secret) for step in (1, -3)]
+    message = torch.linspace(-0.01, 0.01, engine.num_slots, dtype=torch.float64)
+    for basis in (
+        parameters.chain[1],
+        parameters.chain[0],
+        parameters.chain[1],
+    ):
+        source = engine.encrypt_message(message, public, basis=basis)
+        results = engine.rotate_many_with_keys(source, keys)
+        for step, result in zip((1, -3), results, strict=True):
+            assert result.prime_ids == basis
+            recovered = engine.decrypt_message(result, secret)
+            torch.testing.assert_close(
+                recovered.real, torch.roll(message, step), rtol=0, atol=1e-6
+            )

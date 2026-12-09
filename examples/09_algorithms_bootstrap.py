@@ -1,13 +1,13 @@
 r"""Refresh a full-slot CKKS ciphertext with :mod:`fhelium.bootstrap`.
 
-The default chain is the built-in preset ``slots32768-scale40-depth29-boot13``:
-$N=2^{16}$, int32 residues, and a 16-depth bootstrap segment
-followed by 13 application depths. ``bootstrap.plan(engine,
+The default chain is the built-in preset ``slots32768-scale40-levels29-boot13``:
+$N=2^{16}$, int32 residues, and a bootstrap segment of 16 rescales
+followed by 13 application rescales. ``bootstrap.plan(engine,
 intermediate_weight=48)`` selects the ``"3/38"`` profile and an encapsulated
-modulus raise through an intermediate secret of Hamming weight 48. A value at
-the maximum depth 29 is refreshed to depth 16 through Eager execution,
-``fhelium.compile``, or a captured CUDA Graph. ``--construction dense`` instead
-uses a 50-bit catalog suffix chain with the ``"7/44"`` profile and a centered
+modulus raise through an intermediate secret of Hamming weight 48. A value on
+the level-0 basis is refreshed to level 13 through Eager
+execution, ``fhelium.compile``, or a captured CUDA Graph. ``--construction
+dense`` instead uses a 50-bit suffix chain with the ``"7/44"`` profile and a centered
 raise, which publishes no encapsulation keys. The message range is an empirical
 end-to-end input; it does not establish the EvalMod input bound for an
 application.
@@ -32,7 +32,7 @@ def parse_args() -> argparse.Namespace:
         choices=("fast", "dense"),
         default="fast",
         help=(
-            "fast: slots32768-scale40-depth29-boot13 with the 3/38 profile and "
+            "fast: slots32768-scale40-levels29-boot13 with the 3/38 profile and "
             "an encapsulated raise; dense: 50-bit suffix chain with the 7/44 "
             "profile and a centered raise"
         ),
@@ -63,8 +63,11 @@ def refresh(engine, plan, keys, value, execution):
     prepared = bootstrap.prepare(engine, plan, value, keys=keys)
     compiled = fc.compile(prepared, graph=execution == "graph")
     try:
-        # The first call runs the prepared computation while compilation
-        # proceeds; with a Graph, the second call captures it.
+        # The first call runs the prepared computation in Eager mode while
+        # compilation proceeds; with a Graph, the second compiled call
+        # captures it.
+        compiled(value)
+        compiled.wait()
         for _ in range(2):
             compiled(value)
         torch.cuda.synchronize()
@@ -81,14 +84,18 @@ def main() -> None:
     args = parse_args()
     device = torch.device("cuda:0")
     if args.construction == "fast":
-        config = fh.CkksConfig.parse(
-            fh.Preset.slots32768_scale40_depth29_boot13
+        parameters = fh.CkksParameters.parse(
+            fh.Preset.slots32768_scale40_levels29_boot13
         )
     else:
-        config = fh.CkksConfig.catalog_suffix_chain(
-            logN=16, scale_bits=50, depth=27, p_count=4
+        parameters = fh.assemble_chain(
+            ring=fh.Ring(logN=16),
+            rescales=(50,) * 27,
+            terminal=50,
+            auxiliary=(4, 60),
+            scale=2.0**50,
         )
-    engine = Engine(config, allow_automatic_key_generation=False)
+    engine = Engine(parameters, allow_automatic_key_generation=False)
     secret_key = engine.create_secret_key(device=device)
     public_key = engine.create_public_key(secret_key)
 
@@ -103,9 +110,10 @@ def main() -> None:
         print(f"worst-case |I|+1: {plan.modulus_raise_bound}")
     else:
         plan = bootstrap.plan(engine, "7/44")
+    chain = engine.parameters.chain
     for stage in plan.stages():
         print(
-            f"{stage.name}: depth {stage.input_depth} -> {stage.output_depth}"
+            f"{stage.name}: level {chain.level(stage.input_basis)} -> {chain.level(stage.output_basis)}"
         )
     print(f"refresh window: {plan.refresh_window}")
     keys = bootstrap.create_evaluation_keys(engine, plan, secret_key)
@@ -118,13 +126,15 @@ def main() -> None:
     ).to(device)
     values = (2 * real - 1) + 1j * (2 * imag - 1)
     ciphertext = engine.encrypt_message(
-        values, public_key, depth=plan.source_depth
+        values, public_key, basis=plan.source_basis
     )
 
     torch.cuda.reset_peak_memory_stats()
     refreshed, seconds = refresh(engine, plan, keys, ciphertext, args.execution)
     error = (engine.decrypt_message(refreshed, secret_key) - values).abs()
-    print(f"depth {ciphertext.depth} -> {refreshed.depth}")
+    print(
+        f"level {chain.level(ciphertext.prime_ids)} -> {chain.level(refreshed.prime_ids)}"
+    )
     print(f"bootstrap seconds ({args.execution}): {seconds:.4f}")
     print(f"max error: {error.max().item():.3e}")
     print(

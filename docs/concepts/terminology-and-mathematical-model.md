@@ -8,19 +8,18 @@ FHElium implements the Cheon–Kim–Kim–Song (CKKS) approximate homomorphic e
 
 | Symbol or term | Meaning | FHElium representation |
 | --- | --- | --- |
-| $N=2^{\mathtt{logN}}$ | Polynomial-ring dimension | `config.N` |
+| $N=2^{\mathtt{logN}}$ | Polynomial-ring dimension | `parameters.ring.N` |
 | $S=N/2$ | Complex slot capacity | `engine.num_slots` |
-| $q_0,\ldots,q_{L-1}$ | Ordered Q primes | `config.q_moduli` |
-| $B_d$ | Active Q basis at depth $d$, a set of Q prime IDs | `config.q_bases[d]`, `config.q_prime_ids(d)` |
-| $Q_d$ | Product of the primes in $B_d$ | `depth` plus Q `prime_ids` |
-| $D_d$, $R_d$ | Primes dropped and introduced by the rescale $d\to d+1$ | $B_d\setminus B_{d+1}$, $B_{d+1}\setminus B_d$ |
-| $\rho_d$ | Rescale ratio $\prod D_d/\prod R_d$ | `config.transition_ratio(d, d + 1)` |
-| $p_j$ | One special prime | One prime in `config.p_moduli` |
-| $P=\prod_jp_j$ | Special modulus used by hybrid key switching | P portion of a QP basis |
-| $Q_d$ or $Q_dP$ | Current modulus product of a Q or QP value | `modulus_basis`, `depth`, and `prime_ids` |
-| $D$ | Greatest public depth | `config.max_depth` or `engine.max_depth` |
-| $D-d$ | Public rescale transitions remaining | `engine.depth_remaining(value)` |
-| $\Delta_d$ | Default creation and planning scale of depth $d$ | `config.scale_at(d)` |
+| $q_0,\ldots,q_{n-1}$ | Prime pool; prime id $i$ names $q_i$ | `parameters.primes` |
+| $B$ | Q basis of a value: an increasing tuple of prime ids | `value.prime_ids` of a Q value |
+| $Q_B=\prod_{i\in B}q_i$ | Ciphertext modulus of a value on $B$ | Product of `parameters.moduli_of(B)` |
+| $B_0,\ldots,B_D$ | Modulus chain: the default rescale route | `parameters.chain[i]`, `parameters.chain.bases` |
+| $D_i$, $R_i$ | Primes dropped and introduced by the rescale $B_i\to B_{i-1}$ | $B_i\setminus B_{i-1}$, $B_{i-1}\setminus B_i$ |
+| $\rho_i$ | Rescale ratio $\prod D_i/\prod R_i$ | `parameters.transition_ratio(chain[i], chain[i - 1])` |
+| $P=\prod_{j\in A}q_j$ | Auxiliary modulus of hybrid key switching over the auxiliary prime ids $A$ | `parameters.key_layout(B).auxiliary_ids` |
+| $Q_B$ or $Q_BP$ | Modulus of a Q or QP value | `modulus_basis` and `prime_ids` |
+| $i$ | Chain rescales remaining from $B_i$ | `engine.levels_remaining(value)` |
+| $\Delta_i$ | Default creation and planning scale of $B_i$ | `parameters.chain.scales[i]`, `parameters.chain.scale(B_i)` |
 | $\Delta(v)$ | Actual scale carried by value $v$ | `value.scale` |
 | $s(X)$ | Secret-key polynomial | `SecretKey` |
 | $c(X)=(c_0,\ldots,c_{k-1})$ | Ciphertext component polynomials | Leading component axis |
@@ -28,7 +27,7 @@ FHElium implements the Cheon–Kim–Kim–Song (CKKS) approximate homomorphic e
 | $\operatorname{Rot}_r$ | Signed slot rotation | `rotation_step` |
 | $\operatorname{SRound}$ | Stochastic integer quantization | Encoding quantizer |
 
-A **Q prime** is a prime factor of the ciphertext modulus. Q primes have one configured order, and each depth's active Q basis $B_d$ is an interval of that order. A public rescale replaces $B_d$ by $B_{d+1}$ and divides by the rescale ratio $\rho_d$. The basis $B_D$ at `max_depth` is the terminal basis; it remains available for ordinary arithmetic. In a **suffix chain**, every $B_{d+1}$ is a suffix of $B_d$, and the dropped primes $D_d$ form the **Q group** of depth $d$. A **special prime** is a factor of P. `auxiliary basis` describes a temporary basis-conversion role such as QP; it is not a prime kind.
+The **prime pool** is the ordered tuple of NTT primes of a configuration; a **prime id** is a position in it. A **Q prime** of a value is a prime of its Q basis, a factor of its ciphertext modulus. The **modulus chain** is an ordered sequence of Q bases $B_0,\ldots,B_D$ indexed by remaining level, with a default scale per basis. A rescale replaces $B_i$ by $B_{i-1}$ and divides by the rescale ratio $\rho_i$; a transition drops at least one prime and may restore primes that an earlier transition dropped. $B_0$ is the terminal chain basis; it remains available for ordinary arithmetic. In a **suffix chain**, every $B_{i-1}$ is a suffix of $B_i$, and the dropped primes $D_i$ form the **Q group** of transition $i$. An **auxiliary prime** is a prime of the auxiliary basis $P$ of a key layout; the **spare primes** are the pool primes outside every chain basis and form the default auxiliary basis.
 
 A **slot** is one packed complex message position. Applications decide how vectors, matrices, padding, and masks map to the $S$ slots.
 
@@ -36,8 +35,8 @@ A **slot** is one packed complex message position. Applications decide how vecto
 
 | Term | Definition |
 | --- | --- |
-| `Preset` | A reviewed named recipe that resolves to a `CkksConfig` containing prime values. Its name records slot capacity, default-scale target, maximum public depth, and the default Engine residue dtype selected by its primes. |
-| `CkksConfig` | The immutable CKKS parameter set: ring, ordered Q primes, per-depth active Q bases and default scales, P special primes, Gaussian error standard deviation, security category, and budget-enforcement policy. |
+| `Preset` | A reviewed named recipe that resolves to a `CkksParameters` containing prime values. Its name records slot capacity, default-scale target, number of chain rescales, and the default Engine residue dtype selected by its primes. |
+| `CkksParameters` | The immutable CKKS parameter set: a `Ring` (dimension, Gaussian error standard deviation, security category and budget-enforcement policy), the prime pool, and a `ModulusChain` of Q bases with default scales. |
 | `RnsExecutionFormat` | The device-local residue dtype and Montgomery radix selected from the configured prime values, optionally constrained by an expert Engine override. |
 | `fhelium.eager.Engine` | The process-local eager evaluator. It selects an RNS execution format, lazily creates device resources, selects evaluation keys from its key set `engine.keys`, and invokes registered implementations. |
 
@@ -47,22 +46,20 @@ See [Configuration and modulus chain](ckks/context-and-modulus-chain.md).
 
 ## CKKS value-state coordinates
 
-A **CKKS value state** is the combination of concrete value type, tensor topology, depth, actual scale, ordered `prime_ids`, plaintext representation, polynomial domain, modulus basis, residue representation, and component or key specialization. Device placement is a separate storage property.
+A **CKKS value state** is the combination of concrete value type, tensor topology, actual scale, ordered `prime_ids`, plaintext representation, polynomial domain, modulus basis, residue representation, and component or key specialization. Device placement is a separate storage property.
 
 | Coordinate | Values | Meaning |
 | --- | --- | --- |
 | Plaintext representation | `slots`, `integer_coefficients`, `approximate_coefficients`, `rns` | Meaning of the plaintext payload |
 | Polynomial domain | `coefficient`, `ntt` | Polynomial coefficients or NTT evaluations |
 | Residue representation | `standard`, `montgomery` | Ordinary or Montgomery residues |
-| Modulus basis | `Q`, `QP` | Active $Q_d$ rows or active $Q_dP$ rows |
-| `prime_ids` | Ordered parameter-row identifiers | Modulus represented by each physical limb row |
-| Depth | Integer $d$ in $[0,D]$ | Index of the active Q basis $B_d$ in the chain |
-| Depth remaining | $D-d$ | Public rescale transitions still available |
+| Modulus basis | `Q`, `QP` | Rows of $Q_B$, or rows of $Q_B$ followed by the auxiliary rows of $P$ |
+| `prime_ids` | Ordered prime ids | Modulus represented by each physical limb row; the Q part is the Q basis $B$ |
 | Actual scale | Positive finite binary64 $\Delta(v)$ | Per-value encoding factor |
 | Component count | Usually two or three for ciphertexts | Degree of the ciphertext phase in $s(X)$ |
 | Placement | CPU or indexed CUDA device | Tensor storage location |
 
-Each coordinate identifies a different property: QP names a modulus basis; depth selects the active Q basis in the chain; `prime_ids` identify physical rows; polynomial domain describes the coordinate system within each polynomial; plaintext representation describes the payload's numerical meaning. Placement locates its storage.
+Each coordinate identifies a different property: QP names a modulus basis; `prime_ids` identify the Q basis and the physical rows; polynomial domain describes the coordinate system within each polynomial; plaintext representation describes the payload's numerical meaning. Placement locates its storage.
 
 ### Plaintext representation
 
@@ -86,7 +83,7 @@ A coefficient-domain polynomial is indexed by coefficients. An NTT-domain polyno
 
 RNS plaintexts additionally support `(coefficient, montgomery)`. A **Residue Number System (RNS)** represents an integer polynomial by residues modulo pairwise-coprime primes. One residue-polynomial row is a **limb**, and `prime_ids[limb_index]` identifies its modulus. The Chinese remainder theorem identifies that residue vector with a unique integer class modulo the prime product. [Integer-to-RNS conversion and reconstruction](ckks/context-and-modulus-chain.md#integers-rns-and-the-chinese-remainder-theorem) gives the maps and representative conventions.
 
-At depth $d$, Q contains the primes of $B_d$. QP appends all P special-prime rows to those Q rows. One public rescale advances to $d+1$ and divides scale by $\rho_d$; modulus switching to a basis contained in the source basis changes depth while preserving scale. Default scales and prime widths are independent.
+A value on Q basis $B$ has the rows of $B$; QP appends the auxiliary rows to those Q rows. A rescale moves to the target basis, by default the next chain basis, and divides scale by the transition ratio; modulus switching to a basis contained in the source basis selects rows and preserves scale. Default scales and prime widths are independent.
 
 ## Tensor and dimension terminology
 
@@ -103,9 +100,9 @@ A **homogeneous batch** is zero or more local message dimensions whose members s
 | `PublicKey.data` | `[key_component=2, limb, coefficient_or_ntt_index]` |
 | `KeySwitchKey.data` | `[key_digit, key_component=2, limb, coefficient_or_ntt_index]` |
 
-A **compressed plaintext** stores a structured polynomial or NTT layout whose compact entries and optional implicit values expand to a full RNS plaintext. Compression follows the encoded axis and retains depth, actual scale, domain, basis, and prime rows. [Value model and identity](ckks/value-model-and-identity.md#compressed-plaintext-represents-a-structured-rns-layout) defines cyclic, contiguous, and strided-sparse expansion.
+A **compressed plaintext** stores a structured polynomial or NTT layout whose compact entries and optional implicit values expand to a full RNS plaintext. Compression follows the encoded axis and retains actual scale, domain, basis, and prime rows. [Value model and identity](ckks/value-model-and-identity.md#compressed-plaintext-represents-a-structured-rns-layout) defines cyclic, contiguous, and strided-sparse expansion.
 
-A **ciphertext component** is one polynomial $c_j(X)$. Fresh ciphertexts have two components; ciphertext-ciphertext multiplication produces three until relinearization. In key switching, `key_digit_index` is the stable key-storage digit identity, whereas a local `digit_index` is the position among digits active at one depth.
+A **ciphertext component** is one polynomial $c_j(X)$. Fresh ciphertexts have two components; ciphertext-ciphertext multiplication produces three until relinearization. In key switching, `key_digit_index` is the stable key-storage digit identity, whereas a local `digit_index` is the position among digits active on one Q basis.
 
 The tensor axes and identifiers have the following distinct meanings:
 
@@ -213,7 +210,7 @@ $$
 (\text{coefficient},\text{standard}).
 $$
 
-For RNS plaintexts, `standard_residues_to_montgomery_residues` and its inverse change residue representation in coefficient domain, while the NTT methods change polynomial domain on Montgomery residues. These transitions preserve depth, actual scale, basis, and `prime_ids`. An inverse NTT remains RNS and is not CRT reconstruction. Every primitive transition requires its named source state. Callers inspect state before choosing a transition; numerical dispatch does not generally reject a value solely because its metadata already names the target state.
+For RNS plaintexts, `standard_residues_to_montgomery_residues` and its inverse change residue representation in coefficient domain, while the NTT methods change polynomial domain on Montgomery residues. These transitions preserve actual scale, basis, and `prime_ids`. An inverse NTT remains RNS and is not CRT reconstruction. Every primitive transition requires its named source state. Callers inspect state before choosing a transition; numerical dispatch does not generally reject a value solely because its metadata already names the target state.
 
 ### Addition, subtraction, and negation
 
@@ -224,7 +221,7 @@ c_{\mathrm{out},j}=c_{\mathrm{lhs},j}\mathbin{\pm}c_{\mathrm{rhs},j}
 \pmod{B_\ell}.
 $$
 
-The operands must already match in tensor shape, depth, exact binary64 actual scale, component count, polynomial domain, basis, residue representation, and `prime_ids`. FHElium does not hide depth, scale, domain, or component alignment inside addition. The caller is responsible for selecting operands produced with compatible CKKS parameters. Negation maps each component to $-c_j\bmod B_\ell$ and preserves state metadata.
+The operands must already match in tensor shape, binary64 actual scale, component count, polynomial domain, basis, residue representation, and `prime_ids`. FHElium does not hide basis, scale, domain, or component alignment inside addition. The caller is responsible for selecting operands produced with compatible CKKS parameters. Negation maps each component to $-c_j\bmod B_\ell$ and preserves state metadata.
 
 ### Ciphertext multiplication
 
@@ -239,11 +236,11 @@ w_2=a_1b_1
 \pmod{B_\ell}.
 $$
 
-It returns three NTT/Montgomery components at unchanged depth with $\Delta(w)=\Delta(a)\Delta(b)$. The primitive does not implicitly relinearize, change domain, or rescale. Public relinearization accepts a three-component NTT/Montgomery Q ciphertext and uses internal QP key material and scratch space. After P ModDown it returns two Q components in coefficient/standard state by default, or NTT/Montgomery state when that output domain is selected.
+It returns three NTT/Montgomery components on the unchanged Q basis with $\Delta(w)=\Delta(a)\Delta(b)$. The primitive does not implicitly relinearize, change domain, or rescale. Public relinearization accepts a three-component NTT/Montgomery Q ciphertext and uses internal QP key material and scratch space. After P ModDown it returns two Q components in coefficient/standard state by default, or NTT/Montgomery state when that output domain is selected.
 
 ### Plaintext arithmetic
 
-An **operation-ready plaintext** is encoded at a depth and prepared in the arithmetic state required by an evaluator operation; write its polynomial as $a_{\rm pt}$. For addition it is Montgomery RNS in the ciphertext’s polynomial domain and updates only component zero. The following equations describe ordinary polynomial residues; the implementation accounts for the operand residue representations:
+An **operation-ready plaintext** is encoded on a Q basis and prepared in the arithmetic state required by an evaluator operation; write its polynomial as $a_{\rm pt}$. For addition it is Montgomery RNS in the ciphertext’s polynomial domain and updates only component zero. The following equations describe ordinary polynomial residues; the implementation accounts for the operand residue representations:
 
 $$
 c'_0=c_0+a_{\rm pt},
@@ -265,28 +262,26 @@ In plaintext addition and multiplication, the plaintext batch shape and the ciph
 
 ### Rescale and modulus switch
 
-At depth $\ell$, let $D_\ell=B_\ell\setminus B_{\ell+1}$ and $R_\ell=B_{\ell+1}\setminus B_\ell$ be the dropped and introduced Q primes, $D=\prod D_\ell$, $R=\prod R_\ell$, and $\rho_\ell=D/R$. **Rescale** computes a rounded quotient on the rows of the next basis:
+For a value on Q basis $B$ and a target basis $B'$, let $D=B\setminus B'$ and $R=B'\setminus B$ be the dropped and introduced primes, and $\rho=\prod_{i\in D}q_i/\prod_{i\in R}q_i$. **Rescale** computes a rounded quotient on the rows of the target basis:
 
 $$
-c'=\operatorname{Round}\!\left(\frac{cR}{D}\right)
-\pmod{Q_{\ell+1}},
+c'=\operatorname{Round}\!\left(\frac{c\prod_{i\in R}q_i}{\prod_{i\in D}q_i}\right)
+\pmod{Q_{B'}},
 \qquad
-\ell'=\ell+1,
-\qquad
-\Delta(c')=\frac{\Delta(c)}{\rho_\ell}.
+\Delta(c')=\frac{\Delta(c)}{\rho}.
 $$
 
-`rounding="nearest"` and `rounding="floor"` identify distinct quotient laws. A QP rescale retains P rows, so its output basis is $Q_{\ell+1}P$. The **rescale divisor** is available through `engine.rescale_divisor(depth=...)` for a non-final public depth; it returns $\rho_\ell$ as a `Fraction`.
+`engine.rescale(value)` targets the next chain basis, for which $\rho=\rho_i$; `engine.rescale(value, basis)` targets any basis that drops at least one prime. `rounding="nearest"` and `rounding="floor"` identify distinct quotient laws. A QP rescale retains the auxiliary rows, so its output modulus is $Q_{B'}P$. The **rescale divisor** $\rho$ is available as a `Fraction` through `engine.rescale_divisor(value)` or `engine.rescale_divisor(source, target)`.
 
-A **modulus switch** to target depth $t$ with $B_t\subseteq B_\ell$ restricts rows from $Q_\ell$ or $Q_\ell P$ to the rows of $B_t$ without dividing coefficients:
+A **modulus switch** to a target basis $B'\subseteq B$ restricts rows from $Q_B$ or $Q_BP$ to the rows of $B'$ without dividing coefficients:
 
 $$
-c'=c\pmod{Q_t},
+c'=c\pmod{Q_{B'}},
 \qquad
 \Delta(c')=\Delta(c).
 $$
 
-Message preservation requires the centered represented value not to wrap under the smaller target modulus. When $B_t\not\subseteq B_\ell$, the switch multiplies by the integer $k=\operatorname{round}(\Delta_t\rho/\Delta(c))$, where $\rho$ is the ratio of the source and target basis products, and rescales from $B_\ell$ to $B_t$; the result records $\Delta(c')=\Delta_t$.
+Message preservation requires the centered represented value not to wrap under the smaller target modulus. When $B'\not\subseteq B$, `engine.mod_switch(value, B')` multiplies by the integer $k=\operatorname{round}(\Delta_{B'}\rho/\Delta(c))$, where $\Delta_{B'}$ is the default scale of the chain basis $B'$, and rescales from $B$ to $B'$; the result records $\Delta(c')=\Delta_{B'}$.
 
 ### Rotation, automorphism, and hoisting
 
@@ -304,14 +299,14 @@ matching `torch.roll(m, shifts=r)`. Slot $j$ holds the evaluation at $\zeta^{5^j
 
 | Term | Definition |
 | --- | --- |
-| ModUp | Basis extension of each active hybrid digit from its source-prime subset into active $Q_\ell P$, preserving the integer represented by that digit. |
+| ModUp | Basis extension of each active hybrid digit from its source-prime subset into $Q_BP$, preserving the integer represented by that digit. |
 | ModDown | Hybrid key-switch down-conversion from QP to Q, including division by $P$ under its documented rounding law. |
 | ModRaise | Centered RNS basis extension used by bootstrapping. It reconstructs over a depleted source basis, chooses the centered representative, and reduces it into a larger Q basis. The current full-slot entry uses the single structural row `[q_b]`. |
 | Bootstrapping | CKKS refresh that raises available modulus, maps coefficients to slots, applies periodic reduction, and maps slots back to coefficients. A bootstrap callable executes this composition; its output is a refreshed ciphertext. |
 | CoeffsToSlots / SlotsToCoeffs | Linear transforms between coefficient coordinates and cyclotomic slot coordinates. Full-slot branch construction obtains the conjugate coordinate by conjugation. |
 | BSGS | Baby-step/giant-step decomposition of a diagonal linear transform into caller-selected rotation groups and an execution schedule, trading key families and repeated work against intermediate computation. |
 | Periodic reduction | Bootstrap approximation of the periodic map that removes the encoded large-modulus quotient. The composition field is named `modular_reduction`. |
-| Structural base Q prime | The single Q prime left after the private bootstrap-entry transition drops every public scale prime. `[q_b]` remains a Q basis, not a third `modulus_basis` value. |
+| Structural base Q prime | The single Q prime of the bootstrap source basis, left after the bootstrap entry drops every other prime. `[q_b]` remains a Q basis, not a third `modulus_basis` value. |
 
 ### Basis-conversion equations
 
@@ -396,16 +391,16 @@ a_{\rm src}-Q_{\rm src}, & a_{\rm src}>\lfloor Q_{\rm src}/2\rfloor,
 \end{cases}
 $$
 
-and extends it to the selected target depth $\ell_{\rm raise}$:
+and extends it to the selected raise basis $B_{\rm raise}$:
 
 $$
-\left(\operatorname{ModRaise}_{Q_{\rm src}\rightarrow Q_{\ell_{\rm raise}}}
+\left(\operatorname{ModRaise}_{Q_{\rm src}\rightarrow Q_{B_{\rm raise}}}
   (a_{\rm src})\right)_{q_i}
 =\widetilde a_{\rm src}\bmod q_i,
-\qquad i\in I_{\ell_{\rm raise}}.
+\qquad i\in B_{\rm raise}.
 $$
 
-The application must establish that the intended integer coefficient lies in $[-\lfloor Q_{\rm src}/2\rfloor,\lfloor Q_{\rm src}/2\rfloor]$, so the source residues identify it without aliasing. FHElium's current full-slot bootstrap is the special case $Q_{\rm src}=q_b$ before raising to its selected target depth.
+The application must establish that the intended integer coefficient lies in $[-\lfloor Q_{\rm src}/2\rfloor,\lfloor Q_{\rm src}/2\rfloor]$, so the source residues identify it without aliasing. FHElium's current full-slot bootstrap is the special case $Q_{\rm src}=q_b$ before raising to its selected raise basis.
 
 ### Bootstrap and linear-transform equations
 
@@ -463,7 +458,7 @@ $$
 \operatorname{Rot}_{h+\beta}(v)\mathbin{\odot}\lambda_{h+\beta}.
 $$
 
-Direct and BSGS schedules therefore implement the same linear map while using different rotation grouping and intermediate accumulation orders. See [Composable CKKS bootstrapping](ckks/composable-bootstrapping.md) for the full normalization, depth, scale, key, and error model.
+Direct and BSGS schedules therefore implement the same linear map while using different rotation grouping and intermediate accumulation orders. See [Composable CKKS bootstrapping](ckks/composable-bootstrapping.md) for the full normalization, basis, scale, key, and error model.
 
 ## Distributed terminology
 
@@ -558,8 +553,8 @@ See [Compile pipeline](compile-pipeline.md), [Compiled execution](execution/comp
 The model distinguishes the following pairs and groups:
 
 - default scale $\Delta_0$ and per-value actual scale $\Delta(v)$;
-- depth and ordered `prime_ids`;
-- Q/QP modulus basis and depth;
+- the Q basis of a value and the level of that basis;
+- Q/QP modulus basis and the Q basis;
 - semantic `modulus_basis` and the internal `include_p` implementation selector;
 - plaintext representation, polynomial domain, and residue representation;
 - inverse NTT and CRT reconstruction;

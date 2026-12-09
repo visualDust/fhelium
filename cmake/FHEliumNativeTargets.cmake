@@ -398,8 +398,22 @@ function(add_fhelium_torch_library name src_dir runner_dir artifact_dir library)
     ARCHIVE DESTINATION ${FHELIUM_SDK_ROOT}/lib)
 endfunction()
 
-function(add_fhelium_runtime_info_module name cpp_path out_subdir)
-  python3_add_library(${name} MODULE WITH_SOABI ${cpp_path})
+function(add_fhelium_runtime_info_module name src_dir)
+  find_package(
+    Python3
+    COMPONENTS Interpreter Development.Module
+    REQUIRED)
+  find_package(Threads REQUIRED)
+  set(_runtime_sources "${src_dir}/api.cpp" "${src_dir}/cpu/measure.cpp")
+  if(FHELIUM_BUILD_CUDA)
+    list(APPEND _runtime_sources "${src_dir}/cuda/backend.cpp")
+  elseif(FHELIUM_BUILD_HIP)
+    list(APPEND _runtime_sources "${src_dir}/hip/backend.cpp")
+  else()
+    list(APPEND _runtime_sources "${src_dir}/cpu/backend.cpp")
+  endif()
+  python3_add_library(${name} MODULE WITH_SOABI ${_runtime_sources})
+  target_link_libraries(${name} PRIVATE Threads::Threads)
   _fhelium_map_msvc_build_paths(${name})
   if(MSVC
      AND FHELIUM_BUILD_CUDA
@@ -408,13 +422,15 @@ function(add_fhelium_runtime_info_module name cpp_path out_subdir)
     set_target_properties(${name} PROPERTIES VS_GLOBAL_CudaToolkitCustomDir
                                              "${_CUDA_ROOT}/")
   endif()
-  if(FHELIUM_BUILD_HIP)
-    target_link_libraries(${name} PRIVATE hip::host)
-  else()
-    target_link_libraries(${name} PRIVATE CUDA::cudart)
+  if(FHELIUM_BUILD_CUDA)
+    target_link_libraries(${name} PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
     target_include_directories(${name} PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  elseif(FHELIUM_BUILD_HIP)
+    target_link_libraries(${name} PRIVATE hip::host)
   endif()
-  target_include_directories(${name} PRIVATE ${TORCH_INCLUDE_DIRS})
+  target_include_directories(
+    ${name} PRIVATE ${TORCH_INCLUDE_DIRS} "${src_dir}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/include")
   set_target_properties(
     ${name}
     PROPERTIES PREFIX ""
@@ -427,16 +443,12 @@ function(add_fhelium_runtime_info_module name cpp_path out_subdir)
                OUTPUT_NAME "${name}"
                SUFFIX "${FHELIUM_PYTHON_EXTENSION_SUFFIX}")
   if(SKBUILD_STATE STREQUAL "editable")
-    install(
-      TARGETS ${name}
-      LIBRARY
-        DESTINATION ${CMAKE_CURRENT_SOURCE_DIR}/fhelium/native/${out_subdir}
-      RUNTIME
-        DESTINATION ${CMAKE_CURRENT_SOURCE_DIR}/fhelium/native/${out_subdir})
+    set(_runtime_destination "${CMAKE_CURRENT_SOURCE_DIR}/fhelium/native")
   else()
-    install(
-      TARGETS ${name}
-      LIBRARY DESTINATION native/${out_subdir}
-      RUNTIME DESTINATION native/${out_subdir})
+    set(_runtime_destination native)
   endif()
+  install(
+    TARGETS ${name}
+    LIBRARY DESTINATION "${_runtime_destination}"
+    RUNTIME DESTINATION "${_runtime_destination}")
 endfunction()

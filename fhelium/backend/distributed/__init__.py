@@ -2,6 +2,8 @@
 
 from .operations import (
     TorchBroadcastImplementation,
+    TorchAllGatherImplementation,
+    TorchGatherImplementation,
     TorchCiphertextAllReduceImplementation,
     TorchProcessGroupQueryImplementation,
     distributed_operation_contributions,
@@ -14,6 +16,8 @@ from .resources import (
 __all__ = [
     "PROCESS_GROUP_RESOURCE_KIND",
     "TorchBroadcastImplementation",
+    "TorchAllGatherImplementation",
+    "TorchGatherImplementation",
     "TorchCiphertextAllReduceImplementation",
     "ProcessGroupExecutionResource",
     "TorchProcessGroupQueryImplementation",

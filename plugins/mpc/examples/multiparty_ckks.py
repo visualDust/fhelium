@@ -2,7 +2,7 @@
 
 """Simulate three CKKS parties in one process: collective keys, threshold decryption, public-key switching and refresh.
 
-Each party has its own Engine and secret share; a server Engine holds only the aggregated public and evaluation keys. Every message passes through ``fhelium_mpc.encode`` and ``decode`` as it would cross a network. The server evaluates ``roll(x * y, 1)`` with Eager operations and with ``fhelium.compile``; any two of the three parties decrypt the result, switch it to a querier's public key, or refresh it to depth zero.
+Each party has its own Engine and secret share; a server Engine holds only the aggregated public and evaluation keys. Every message passes through ``fhelium_mpc.encode`` and ``decode`` as it would cross a network. The server evaluates ``roll(x * y, 1)`` with Eager operations and with ``fhelium.compile``; any two of the three parties decrypt the result, switch it to a querier's public key, or refresh it to the first chain basis.
 """
 
 from __future__ import annotations
@@ -14,8 +14,9 @@ from typing import cast
 
 import torch
 
+from fhelium import Ring, assemble_chain
 import fhelium_mpc as mpc
-from fhelium import CkksConfig, compile as fc
+from fhelium import compile as fc
 from fhelium.eager import Engine, flooding_profile
 from fhelium.values import Ciphertext
 
@@ -37,16 +38,20 @@ def main() -> None:
     args = parser.parse_args()
     device = torch.device(args.device)
 
-    config = CkksConfig.catalog_suffix_chain(
-        logN=14, scale_bits=50, depth=4, p_count=2
+    parameters = assemble_chain(
+        ring=Ring(logN=14),
+        rescales=(50,) * 4,
+        terminal=50,
+        auxiliary=(2, 60),
+        scale=2.0**50,
     )
-    server = Engine(config, allow_automatic_key_generation=False)
+    server = Engine(parameters, allow_automatic_key_generation=False)
     names = ("A", "B", "C")
     descriptor = mpc.Descriptor(
         server, parties=names, threshold=2, crs_seed=secrets.token_bytes(32)
     )
     parties = {
-        name: mpc.Party(Engine(config), descriptor, name, device=device)
+        name: mpc.Party(Engine(parameters), descriptor, name, device=device)
         for name in names
     }
 
@@ -86,11 +91,15 @@ def main() -> None:
     # Server computation on ciphertexts encrypted under the joint public key.
     generator = torch.Generator().manual_seed(7)
     x = (
-        torch.rand(config.num_slots, generator=generator, dtype=torch.float64)
+        torch.rand(
+            parameters.ring.num_slots, generator=generator, dtype=torch.float64
+        )
         - 0.5
     ).to(device)
     y = (
-        torch.rand(config.num_slots, generator=generator, dtype=torch.float64)
+        torch.rand(
+            parameters.ring.num_slots, generator=generator, dtype=torch.float64
+        )
         - 0.5
     ).to(device)
     ct_x = server.encrypt_message(x, device=device)
@@ -118,7 +127,7 @@ def main() -> None:
     )
     print(
         f"flooding sigma 2^{math.log2(profile.sigma):.1f}, expected slot RMS error "
-        f"2^{profile.slot_error_bits(results['eager'].scale, config.N):.1f} per party"
+        f"2^{profile.slot_error_bits(results['eager'].scale, parameters.ring.N):.1f} per party"
     )
 
     def decrypt(ct, active):
@@ -141,7 +150,7 @@ def main() -> None:
             )
 
     # Public-key switching to a querier who holds an ordinary secret key.
-    querier = Engine(config)
+    querier = Engine(parameters)
     querier_secret = querier.create_secret_key(device=device)
     querier_public = querier.create_public_key(querier_secret)
     active = ("B", "C")
@@ -166,7 +175,7 @@ def main() -> None:
         f"PCKS to querier by B+C: max abs error {float((decoded - expected).abs().max()):.3e}"
     )
 
-    # Collective refresh from depth 1 to depth 0.
+    # Collective refresh from chain position 1 to the first chain basis.
     source = results["eager"]
     active = ("A", "C")
     refreshed = mpc.combine_refresh(
@@ -189,7 +198,7 @@ def main() -> None:
         ],
     )
     print(
-        f"refresh by A+C: depth {source.depth} -> {refreshed.depth}, "
+        f"refresh by A+C: {len(source.prime_ids)} -> {len(refreshed.prime_ids)} primes, "
         f"max abs error {float((decrypt(refreshed, names) - expected).abs().max()):.3e}"
     )
     product = server.relinearize(
@@ -202,7 +211,7 @@ def main() -> None:
     )
     error = float((decrypt(product, names) - expected**2).abs().max())
     print(
-        f"square after refresh: depth {product.depth}, max abs error {error:.3e}"
+        f"square after refresh: {len(product.prime_ids)} primes, max abs error {error:.3e}"
     )
 
 

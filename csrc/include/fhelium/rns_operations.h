@@ -253,8 +253,9 @@ moddown_add_rescale_workspace_bytes(const at::Tensor& products,
 /// (residues of $H$), and, when $R$ is nonempty, `restore` (Montgomery
 /// multipliers of $R$ for the rows of $B$) and `target_keep_positions` (rows
 /// of $B'$ holding $B \cap B'$). Without `target_keep_positions`, the kept
-/// rows are the rows of $B'$ in order. NTT input also reads `product_inverse`
-/// ($D^{-1}$ for the target rows), `dropped_inverse`, and `target_forward`.
+/// rows are the rows of $B'$ in order. `product_inverse` holds $D^{-1}$
+/// in Montgomery form for the target rows. NTT input also reads
+/// `dropped_inverse` and `target_forward`.
 FHELIUM_API at::Tensor rational_rescale(const at::Tensor& source,
                                         const RescaleTables& tables,
                                         std::string_view input_domain,

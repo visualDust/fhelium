@@ -4,26 +4,30 @@ Compile represents a compiled function as an MLIR module whose operations belong
 
 ## Module structure
 
-A captured module contains one public function, `@entry`, whose arguments are the Ciphertext arguments of the call and whose results are the CKKS values the function returns. The function attribute `fhelium_ckks.chain` holds the modulus chain of the CKKS configuration. Preparation outlining adds a second public function, `@entry_prepare`, named by the attribute `fhelium_ckks.preparation` of `@entry`. A bootstrap adds private functions that hold the bootstrap algorithm.
+A captured module contains one public function, `@entry`, whose arguments are the Ciphertext arguments of the call and whose results are the CKKS values the function returns. The module attributes `fhelium_ckks.primes` and `fhelium_ckks.chain` hold the prime pool and the modulus chain of the CKKS configuration; every operation and type of the module refers to them. Preparation outlining adds a second public function, `@entry_prepare`, named by the attribute `fhelium_ckks.preparation` of `@entry`. A bootstrap adds private functions that hold the bootstrap algorithm.
 
-The following module multiplies a ciphertext by a plaintext encoded from a public Tensor and rescales the product. It is the module after the default pipeline and preparation outlining; the chain alias and the type parameters are printed as the compiler prints them, with long lines truncated:
+The following module multiplies a ciphertext by a plaintext encoded from a public Tensor and rescales the product, with the `slots8192_scale40_levels7` preset. It is the module after the default pipeline and preparation outlining; the attribute aliases and the type parameters are printed as the compiler prints them, with long lists and lines truncated:
 
 ```text
-func.func @entry(%arg0: !fhelium_ckks.ciphertext<chain = #chain, depth = 0, scale = 34608298348641.012 : f64, domain = coefficient, residues = standard, components = 2>) -> !fhelium_ckks.ciphertext<chain = #chain, depth = 1, scale = 1105505280162.5217 : f64, domain = ntt, residues = montgomery, components = 2> attributes {fhelium_ckks.chain = #chain, fhelium_ckks.preparation = @entry_prepare} {
-  %0 = fhelium_ckks.material "prepared_0" : !fhelium_ckks.plaintext<chain = #chain, depth = 0, scale = 34608298348641.012 : f64, encoding = rns, domain = ntt, residues = montgomery>
-  %1 = fhelium_ckks.to_ntt %arg0 : ...
-  %2 = fhelium_ckks.multiply_plaintext %1, %0 : ...
-  %3 = fhelium_ckks.rescale %2 : ...
-  return %3 : ...
-}
-func.func @entry_prepare() -> !fhelium_ckks.plaintext<...> attributes {fhelium_ckks.chain = #chain} {
-  %0 = fhelium_ckks.material "tensor_0" : tensor<8192xf64>
-  %1 = fhelium_ckks.tensor_call "aten::mul.Tensor"(%0) {descriptor = "..."} : (tensor<8192xf64>) -> tensor<8192xf64>
-  %2 = fhelium_ckks.encode %1 {chain = #chain, depth = 0 : i64, scale = 34608298348641.012 : f64} : ...
-  %3 = fhelium_ckks.to_rns %2 : ...
-  %4 = fhelium_ckks.to_montgomery %3 : ...
-  %5 = fhelium_ckks.to_ntt %4 : ...
-  return %5 : ...
+#primes = #fhelium_ckks.primes<moduli = [32899073, 32931841, 33128449, ...], ring_dimension = 16384>
+#chain = #fhelium_ckks.chain<basis_offsets = [0, 12, 22, 31, ...], basis_ids = [0, 1, 2, ..., 11, 2, 3, ..., 11, ...], scales = [34608298348641.012, 1105505280162.5215, ...], rescale_divisors = [...]>
+module attributes {fhelium_ckks.chain = #chain, fhelium_ckks.primes = #primes} {
+  func.func @entry(%arg0: !fhelium_ckks.ciphertext<prime_ids = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], scale = 34608298348641.012 : f64, domain = coefficient, residues = standard, components = 2>) -> !fhelium_ckks.ciphertext<prime_ids = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11], scale = 1105505280162.5217 : f64, domain = ntt, residues = montgomery, components = 2> attributes {fhelium_ckks.preparation = @entry_prepare} {
+    %0 = fhelium_ckks.material "prepared_0" : !fhelium_ckks.plaintext<prime_ids = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], scale = 34608298348641.012 : f64, encoding = rns, domain = ntt, residues = montgomery>
+    %1 = fhelium_ckks.to_ntt %arg0 : ...
+    %2 = fhelium_ckks.multiply_plaintext %1, %0 : ...
+    %3 = fhelium_ckks.rescale %2 : ...
+    return %3 : ...
+  }
+  func.func @entry_prepare() -> !fhelium_ckks.plaintext<...> {
+    %0 = fhelium_ckks.material "tensor_0" : tensor<8192xf64>
+    %1 = fhelium_ckks.tensor_call "aten::mul.Tensor"(%0) {descriptor = "..."} : (tensor<8192xf64>) -> tensor<8192xf64>
+    %2 = fhelium_ckks.encode %1 {prime_ids = array<i64: 0, 1, 2, ..., 11>, scale = 34608298348641.012 : f64} : ...
+    %3 = fhelium_ckks.to_rns %2 : ...
+    %4 = fhelium_ckks.to_montgomery %3 : ...
+    %5 = fhelium_ckks.to_ntt %4 : ...
+    return %5 : ...
+  }
 }
 ```
 
@@ -33,7 +37,7 @@ func.func @entry_prepare() -> !fhelium_ckks.plaintext<...> attributes {fhelium_c
 
 | Dialect | Operations and types |
 | --- | --- |
-| `fhelium_ckks` | CKKS ciphertext, plaintext, compressed-plaintext, and key types; the modulus-chain attribute; evaluator operations, representation transitions, rescale and modulus switching, bootstrap calls, materials, and calls of PyTorch operators on public Tensors |
+| `fhelium_ckks` | CKKS ciphertext, plaintext, compressed-plaintext, and key types; the prime-pool and modulus-chain attributes; evaluator operations, representation transitions, rescale and modulus switching, bootstrap calls, materials, and calls of PyTorch operators on public Tensors |
 | `fhelium_logical` | Slot-vector arithmetic on ciphertexts and public Tensors (`add`, `subtract`, `multiply`, `negate`, `add_scalar`, `multiply_scalar`, `roll`, `sum`) whose relinearizations, rescales, and alignments are placed by the pipeline; a result type is the state after every pending step |
 | `fhelium_rns` | Residue arithmetic, component packing, rescale and basis conversion, key-switch digit products, numerical tables, and fused regions |
 | `fhelium_ntt` | Forward and inverse negacyclic NTT transitions and the NTT-domain automorphism |
@@ -49,16 +53,16 @@ A `fhelium_ckks` value type records the state that determines how its residues a
 
 | Type | Parameters |
 | --- | --- |
-| `!fhelium_ckks.ciphertext` | chain, depth, actual scale, polynomial domain (`coefficient` or `ntt`), residue representation (`standard` or `montgomery`), component count, modulus basis (`Q` or `QP`), batch shape |
-| `!fhelium_ckks.plaintext` | chain, depth, actual scale, encoding (`integer_coefficients` or `rns`), polynomial domain, residue representation, modulus basis, batch shape |
-| `!fhelium_ckks.compressed_plaintext` | chain, depth, actual scale, domain, residue representation, compression layout (`cyclic`, `contiguous`, or `strided_sparse`), unique count, modulus basis, batch shape |
+| `!fhelium_ckks.ciphertext` | Q prime ids, actual scale, polynomial domain (`coefficient` or `ntt`), residue representation (`standard` or `montgomery`), component count, modulus basis (`Q` or `QP`), batch shape |
+| `!fhelium_ckks.plaintext` | Q prime ids, actual scale, encoding (`integer_coefficients` or `rns`), polynomial domain, residue representation, modulus basis, batch shape |
+| `!fhelium_ckks.compressed_plaintext` | Q prime ids, actual scale, domain, residue representation, compression layout (`cyclic`, `contiguous`, or `strided_sparse`), unique count, modulus basis, batch shape |
 | `!fhelium_ckks.key` | key role, prime ids of the key rows, and the digit partition of the Q prime ids |
 
-Depth is the consumed-depth index of the modulus chain: depth $d$ selects the Q basis of the chain at $d$, and a rescale moves a value from $d$ to $d+1$. The chain attribute `#fhelium_ckks.chain` lists the Q and P primes, the Q basis of every depth as prime ids, the default scale of each depth, the binary64 rescale ratio $\rho_d = D_d/R_d$ between consecutive depths, and the ring dimension $N$. Prime id $i < |Q|$ names the Q prime $q_i$; id $|Q| + j$ names the P prime $p_j$. The actual scale of a value is a per-value binary64 number and is independent of the prime widths; a rescale divides it by the rescale ratio of the dropped depth group, which can contain several primes.
+The `prime_ids` of a value type list the Q basis of the value as ids into the prime pool `#fhelium_ckks.primes`, which records the prime moduli and the ring dimension $N$. A QP value has the same Q basis in its type; its auxiliary rows are the spare primes of the pool, the primes outside every chain basis, and Eager `prime_ids` of the value list them after the Q basis. The chain attribute `#fhelium_ckks.chain` lists the chain bases as prime ids (`basis_offsets` and `basis_ids`), the default scale of each basis, and the binary64 rescale ratio $\rho_i$ from basis $i$ to basis $i+1$, with $1$ after the last basis. The actual scale of a value is a per-value binary64 number and is independent of the prime widths; a rescale divides it by the ratio of the transition, which can drop several primes.
 
-Depth $-1$ and scale $0$ denote a depth and a scale that are not assigned yet. They occur in modules lowered from `fhelium_logical` and in encodes whose placement is left to depth and scale assignment; captured modules carry assigned states, because capture records the state Eager assigns.
+An empty `prime_ids` list and scale $0$ denote a basis and a scale that are not assigned yet. They occur in modules lowered from `fhelium_logical` and in encodes whose placement is left to basis and scale assignment; captured modules carry assigned states, because capture records the state Eager assigns.
 
-Every `fhelium_ckks` evaluator operation infers its result type from its operand types and attributes, so constructing an operation computes the same state transition that the corresponding Eager method applies. A multiplication of NTT/Montgomery ciphertexts at scales $\Delta_l$ and $\Delta_r$ produces a three-component ciphertext at scale $\Delta_l\Delta_r$; `relinearize` produces two components; `rescale` advances the depth and divides the scale by $\rho_d$. A key type records the actual prime and digit layout of the key, which determines the key-switch tables of every operation that consumes it.
+Every `fhelium_ckks` evaluator operation infers its result type from its operand types and attributes, so constructing an operation computes the same state transition that the corresponding Eager method applies. A multiplication of NTT/Montgomery ciphertexts at scales $\Delta_l$ and $\Delta_r$ produces a three-component ciphertext at scale $\Delta_l\Delta_r$; `relinearize` produces two components; `rescale` moves to the target basis given by its result type, by default the next chain basis, and divides the scale by the transition ratio. A key type records the actual prime and digit layout of the key, which determines the key-switch tables of every operation that consumes it.
 
 ## Materials
 
@@ -84,11 +88,11 @@ The preparation function runs on the host Torch path through the Eager Engine. I
 
 ## Bootstrap callees
 
-`fhelium_ckks.bootstrap @callee(%x)` refreshes a ciphertext through the private function `@callee`, which holds the captured bootstrap algorithm: modulus raising, CoeffsToSlots, EvalMod, and SlotsToCoeffs over its own materials; preparation outlining leaves private functions unchanged. The result type is the callee's result type, so the depth transition $d_\mathrm{in} \to d_\mathrm{out}$ with $d_\mathrm{out} < d_\mathrm{in}$ belongs to the callee. Bootstraps of one prepared plan at one input type share one callee, so a function that bootstraps several ciphertexts of one state contains the algorithm once. Backend lowering lowers each callee together with the entry.
+`fhelium_ckks.bootstrap @callee(%x)` refreshes a ciphertext through the private function `@callee`, which holds the captured bootstrap algorithm: modulus raising, CoeffsToSlots, EvalMod, and SlotsToCoeffs over its own materials; preparation outlining leaves private functions unchanged. The result type is the callee's result type, so the basis transition from the input basis to the refreshed output basis, which lies earlier on the chain, belongs to the callee. Bootstraps of one prepared plan at one input type share one callee, so a function that bootstraps several ciphertexts of one state contains the algorithm once. Backend lowering lowers each callee together with the entry.
 
 ## Lowered operations and tables
 
-After Backend lowering, the function computes with `fhelium_rns` and `fhelium_ntt` operations on the same `fhelium_ckks` value types. Their numerical operands are `fhelium_rns.table` values, each described by the chain and the prime ids it serves: RNS parameters of a basis, NTT tables, rescale tables from depth $d$ to $d+1$, Galois index tables of a rotation step, and key-switch table groups of a depth and key layout. Equal descriptions share one table value, and linking resolves each description to Tensors built from the Backend's device resources. A `fhelium_rns.fused` operation holds a region of RNS and NTT operations and names the generated-kernel implementation that executes it.
+After Backend lowering, the function computes with `fhelium_rns` and `fhelium_ntt` operations on the same `fhelium_ckks` value types. Their numerical operands are `fhelium_rns.table` values, each described by a kind and the prime ids it serves: RNS parameters of a basis, NTT tables, rescale tables of a source and target basis, Galois index tables of a rotation step, and key-switch table groups of a source basis and key layout. Equal descriptions share one table value, and linking resolves each description to Tensors built from the Backend's device resources. A `fhelium_rns.fused` operation holds a region of RNS and NTT operations and names the generated-kernel implementation that executes it.
 
 ## Reference semantics
 
@@ -98,5 +102,5 @@ After Backend lowering, the function computes with `fhelium_rns` and `fhelium_nt
 
 - [Compile pipeline](compile-pipeline.md) describes capture, the pass pipeline, lowering, linking, and specialization.
 - [Value-state transitions](ckks/value-state-transitions.md) defines the state each type records.
-- [Configuration and modulus chain](ckks/context-and-modulus-chain.md) defines depths, prime groups, and rescale ratios.
+- [Configuration and modulus chain](ckks/context-and-modulus-chain.md) defines the prime pool, the modulus chain, and rescale ratios.
 - [Compiled execution](execution/compiled-execution.md) describes the exec schedules that linking produces.

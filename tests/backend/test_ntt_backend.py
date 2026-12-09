@@ -8,7 +8,8 @@ import torch
 
 from fhelium.backend.assembly import create_builtin_operation_registry
 from fhelium.backend.rns.format import RnsExecutionFormat
-from fhelium.config import CkksConfig, Preset
+from fhelium import Ring, assemble_chain
+from fhelium.config import CkksParameters, Preset
 from fhelium.config.ntt import (
     CompactFixedRadixPolicy,
     compatible_ntt_backends,
@@ -24,17 +25,17 @@ from fhelium.native.wrapper import ntt_diagnostic_ops, ntt_ops, rns_ops
 INDEXED_BACKEND = "radix2_indexed"
 RADIX2_PRODUCTION_BACKENDS = ("radix2_compact", "radix2_compact_shoup32")
 FIXED_RADIX_CASES = (
-    (Preset.slots8192_scale40_depth7, "radix4_compact"),
-    (Preset.slots16384_scale40_depth16, "radix8_compact"),
-    (Preset.slots32768_scale40_depth34, "radix16_compact"),
+    (Preset.slots8192_scale40_levels7, "radix4_compact"),
+    (Preset.slots16384_scale40_levels16, "radix8_compact"),
+    (Preset.slots32768_scale40_levels34, "radix16_compact"),
 )
 EXACT_BACKEND_CASES = (
     (
-        Preset.slots8192_scale40_depth7,
+        Preset.slots8192_scale40_levels7,
         (*RADIX2_PRODUCTION_BACKENDS, "radix4_compact"),
     ),
-    (Preset.slots16384_scale40_depth16, ("radix8_compact",)),
-    (Preset.slots32768_scale40_depth34, ("radix16_compact",)),
+    (Preset.slots16384_scale40_levels16, ("radix8_compact",)),
+    (Preset.slots32768_scale40_levels34, ("radix16_compact",)),
 )
 
 
@@ -75,22 +76,31 @@ def _require_cuda() -> None:
 def _cpu_indexed_runtime(
     preset: Preset,
 ) -> tuple[
-    CkksConfig, tuple[SimpleNamespace, torch.Tensor, torch.Tensor], torch.Tensor
+    CkksParameters,
+    tuple[SimpleNamespace, torch.Tensor, torch.Tensor],
+    torch.Tensor,
 ]:
-    config = CkksConfig.parse(preset)
-    execution_format = RnsExecutionFormat.select(config.moduli)
+    parameters = CkksParameters.parse(preset)
+    execution_format = RnsExecutionFormat.select(parameters.primes)
     dtype = execution_format.dtype
     radix = 1 << execution_format.radix_bits
     forward_indices, forward_twiddles, inverse_indices, inverse_twiddles = (
-        ntt_ops.indexed_radix2_plan(list(config.moduli), config.logN, dtype)
+        ntt_ops.indexed_radix2_plan(
+            list(parameters.primes), parameters.ring.logN, dtype
+        )
     )
     for indices in (forward_indices, inverse_indices):
-        ntt_ops.validate_indexed_schedule(indices[0], indices[1], config.N)
+        ntt_ops.validate_indexed_schedule(
+            indices[0], indices[1], parameters.ring.N
+        )
     plan = SimpleNamespace(
         forward_indices=forward_indices, inverse_indices=inverse_indices
     )
-    parameters = rns_ops.parameter_table(
-        list(config.moduli), config.logN, config.scale_at(0), dtype
+    rns_parameters = rns_ops.parameter_table(
+        list(parameters.primes),
+        parameters.ring.logN,
+        parameters.chain.scales[-1],
+        dtype,
     )
 
     def to_montgomery(table: torch.Tensor) -> torch.Tensor:
@@ -99,36 +109,36 @@ def _cpu_indexed_runtime(
                 [(int(value) * radix) % modulus for value in row.reshape(-1)],
                 dtype=dtype,
             ).reshape_as(row)
-            for row, modulus in zip(table, config.moduli, strict=True)
+            for row, modulus in zip(table, parameters.primes, strict=True)
         ]
         return torch.stack(rows)
 
     return (
-        config,
+        parameters,
         (
             plan,
             to_montgomery(forward_twiddles),
             to_montgomery(inverse_twiddles),
         ),
-        parameters,
+        rns_parameters,
     )
 
 
 @pytest.mark.parametrize(
     "preset",
     [
-        Preset.slots8192_scale30_depth9,
-        Preset.slots8192_scale30_depth9,
+        Preset.slots8192_scale30_levels9,
+        Preset.slots8192_scale30_levels9,
     ],
 )
 def test_cpu_indexed_ntt_uses_the_same_exact_schema_and_representation(
     preset: Preset,
 ) -> None:
-    config, tables, parameters = _cpu_indexed_runtime(preset)
-    dtype = RnsExecutionFormat.select(config.moduli).dtype
+    parameters, tables, rns_parameters = _cpu_indexed_runtime(preset)
+    dtype = RnsExecutionFormat.select(parameters.primes).dtype
     plan, forward_twiddles, inverse_twiddles = tables
     generator = torch.Generator().manual_seed(
-        20260811 + config.total_modulus_bits
+        20260811 + parameters.total_modulus_bits
     )
     active_limb_count = 3
     standard = (
@@ -137,11 +147,11 @@ def test_cpu_indexed_ntt_uses_the_same_exact_schema_and_representation(
                 torch.randint(
                     0,
                     modulus,
-                    (2, config.N),
+                    (2, parameters.ring.N),
                     dtype=dtype,
                     generator=generator,
                 )
-                for modulus in config.moduli[:active_limb_count]
+                for modulus in parameters.primes[:active_limb_count]
             ]
         )
         .transpose(0, 1)
@@ -149,7 +159,7 @@ def test_cpu_indexed_ntt_uses_the_same_exact_schema_and_representation(
     )
     active_forward_twiddles = forward_twiddles[:active_limb_count]
     active_inverse_twiddles = inverse_twiddles[:active_limb_count]
-    active_parameters = parameters[:, :active_limb_count]
+    active_parameters = rns_parameters[:, :active_limb_count]
     table_snapshots = tuple(
         table.clone()
         for table in (
@@ -179,7 +189,7 @@ def test_cpu_indexed_ntt_uses_the_same_exact_schema_and_representation(
         active_parameters,
     )
     active_moduli = torch.tensor(
-        config.moduli[:active_limb_count], dtype=dtype
+        parameters.primes[:active_limb_count], dtype=dtype
     ).view(1, -1, 1)
     assert torch.equal(
         torch.remainder(transformed_inplace - transformed, active_moduli),
@@ -258,15 +268,15 @@ def test_cpu_indexed_ntt_uses_the_same_exact_schema_and_representation(
 def test_indexed_ntt_preparation_rejects_invalid_schedules_and_execution_checks_storage() -> (
     None
 ):
-    config, tables, parameters = _cpu_indexed_runtime(
-        Preset.slots8192_scale30_depth9
+    parameters, tables, rns_parameters = _cpu_indexed_runtime(
+        Preset.slots8192_scale30_levels9
     )
-    dtype = RnsExecutionFormat.select(config.moduli).dtype
+    dtype = RnsExecutionFormat.select(parameters.primes).dtype
     plan, forward_twiddles, _ = tables
     standard = torch.stack(
         [
-            torch.arange(config.N, dtype=dtype) % modulus
-            for modulus in config.moduli
+            torch.arange(parameters.ring.N, dtype=dtype) % modulus
+            for modulus in parameters.primes
         ]
     )
 
@@ -276,21 +286,21 @@ def test_indexed_ntt_preparation_rejects_invalid_schedules_and_execution_checks_
             plan.forward_indices[0][:-1],
             plan.forward_indices[1][:-1],
             forward_twiddles[:, :-1],
-            parameters,
+            rns_parameters,
         )
 
     out_of_range = plan.forward_indices[0].clone()
-    out_of_range[0, 0] = config.N
+    out_of_range[0, 0] = parameters.ring.N
     with pytest.raises(RuntimeError, match="out-of-range coefficient index"):
         ntt_ops.validate_indexed_schedule(
-            out_of_range, plan.forward_indices[1], config.N
+            out_of_range, plan.forward_indices[1], parameters.ring.N
         )
 
     duplicate = plan.forward_indices[0].clone()
     duplicate[0, 1] = duplicate[0, 0]
     with pytest.raises(RuntimeError, match="partition every coefficient"):
         ntt_ops.validate_indexed_schedule(
-            duplicate, plan.forward_indices[1], config.N
+            duplicate, plan.forward_indices[1], parameters.ring.N
         )
 
     overlapping = standard[:1].expand(2, -1, -1)
@@ -300,7 +310,7 @@ def test_indexed_ntt_preparation_rejects_invalid_schedules_and_execution_checks_
             plan.forward_indices[0],
             plan.forward_indices[1],
             forward_twiddles,
-            parameters,
+            rns_parameters,
         )
 
 
@@ -309,7 +319,7 @@ def _cuda_runtime(preset: Preset, ntt_backend: str) -> SimpleNamespace:
         preset, ntt_backend=ntt_backend, allow_automatic_key_generation=False
     )
     return SimpleNamespace(
-        config=engine.config,
+        parameters=engine.parameters,
         device=torch.device("cuda:0"),
         rns=engine.rns_context("cuda:0"),
         ntt=engine.ntt_context("cuda:0"),
@@ -318,12 +328,12 @@ def _cuda_runtime(preset: Preset, ntt_backend: str) -> SimpleNamespace:
 
 def _standard_rows(engine: SimpleNamespace) -> torch.Tensor:
     coefficients = torch.arange(
-        engine.config.N,
+        engine.parameters.ring.N,
         dtype=engine.rns.dtype,
         device=engine.device,
     )
     rows = []
-    for row_id, modulus in enumerate(engine.config.moduli):
+    for row_id, modulus in enumerate(engine.parameters.primes):
         row = torch.remainder(coefficients + 97 * row_id, modulus)
         row[1::2] = modulus - 1 - row[1::2]
         rows.append(row)
@@ -353,17 +363,17 @@ def test_fixed_radix_root_powers_are_primitive_and_invertible(
     preset: Preset,
     backend: str,
 ) -> None:
-    config = CkksConfig.parse(preset)
+    parameters = CkksParameters.parse(preset)
     policy = resolve_ntt_backend_policy(backend)
     assert isinstance(policy, CompactFixedRadixPolicy)
     _, _, forward_roots, inverse_roots = ntt_ops.power_of_two_radix_twiddles(
-        list(config.moduli),
-        config.logN,
+        list(parameters.primes),
+        parameters.ring.logN,
         policy.radix,
-        RnsExecutionFormat.select(config.moduli).dtype,
+        RnsExecutionFormat.select(parameters.primes).dtype,
     )
 
-    for row, modulus in enumerate(config.moduli):
+    for row, modulus in enumerate(parameters.primes):
         forward_root = int(forward_roots[row, 1])
         inverse_root = int(inverse_roots[row, 1])
         assert pow(forward_root, policy.radix, modulus) == 1
@@ -481,7 +491,7 @@ def test_native_ntt_schema_families_reject_invalid_twiddle_shapes(
     family: str,
 ) -> None:
     _require_cuda()
-    engine = _cuda_runtime(Preset.slots8192_scale40_depth7, backend)
+    engine = _cuda_runtime(Preset.slots8192_scale40_levels7, backend)
     tables = engine.ntt.ntt_tables
     operand = _standard_rows(engine)
     engine.rns.to_montgomery_(operand, include_p=True)
@@ -510,17 +520,17 @@ def test_native_ntt_schema_families_reject_invalid_twiddle_shapes(
     ("preset", "backend", "shared_memory_limits"),
     [
         (
-            Preset.slots8192_scale40_depth7,
+            Preset.slots8192_scale40_levels7,
             "radix4_compact",
             (1, 2, 4, 6, 8),
         ),
         (
-            Preset.slots16384_scale40_depth16,
+            Preset.slots16384_scale40_levels16,
             "radix8_compact",
             (2, 3, 5, 6, 8),
         ),
         (
-            Preset.slots32768_scale40_depth34,
+            Preset.slots32768_scale40_levels34,
             "radix16_compact",
             (3, 4, 7, 8),
         ),
@@ -583,16 +593,15 @@ def test_partial_shared_tail_bit_budgets_match_global_digits_exactly(
 
 def test_compressed_encoding_accepts_batch_above_cuda_grid_z_limit():
     _require_cuda()
-    config = CkksConfig.catalog_suffix_chain(
-        logN=9,
-        scale_bits=25,
-        depth=1,
-        p_count=1,
-        p_bits=28,
-        catalog_logN=14,
-        enforce_security_budget=False,
+    parameters = assemble_chain(
+        ring=Ring(logN=9, enforce_security_budget=False),
+        rescales=(25,),
+        terminal=25,
+        auxiliary=(1, 28),
+        scale=2.0**25,
+        prime_logN=14,
     )
-    engine = Engine(config, ntt_backend=INDEXED_BACKEND)
+    engine = Engine(parameters, ntt_backend=INDEXED_BACKEND)
     message = torch.ones((65537, 256), dtype=torch.complex128, device="cuda")
     result = engine.prepare_compressed_plaintext(message, scale=2.0**20)
     expected = engine.prepare_compressed_plaintext(message[0], scale=2.0**20)

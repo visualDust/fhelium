@@ -5,27 +5,29 @@ unary ``-``, :meth:`~fhelium.values.Ciphertext.roll`,
 :meth:`~fhelium.values.Ciphertext.sum` and ``torch.roll``/``torch.sum``) act
 on slot vectors with PyTorch semantics and run through the Engine that
 produced the operand. Their results are *managed*: this module decides where
-relinearization, rescaling and depth or scale alignment happen.
+relinearization, rescaling and basis or scale alignment happen.
 
 A managed result may hold a *pending* state: an unrescaled product, possibly
-with three components in the NTT domain. A pending value reports the depth,
-scale and Q rows it has after its pending steps; any other access to its
+with three components in the NTT domain. A pending value reports the scale
+and Q rows it has after its pending steps; any other access to its
 fields applies them in place (:func:`materialize`), so explicit Engine
 methods, decryption and serialization see an ordinary two-component
-coefficient-domain ciphertext. Operations run the following CKKS steps, with
-$d$ the operand depth and $\Delta_d$ the configured scale of depth $d$:
+coefficient-domain ciphertext. Managed operands lie on bases of the Engine's
+modulus chain, and a rescale moves to the next chain basis. Operations run the
+following CKKS steps, with $B$ the operand basis and $\Delta_B$ the chain's
+default scale of $B$:
 
-- ``a * b`` on ciphertexts: both operands are materialized, the operand of
-  lower depth is ModSwitched to the depth of the other, and both are
+- ``a * b`` on ciphertexts: both operands are materialized, the operand
+  earlier on the chain is ModSwitched to the basis of the other, and both are
   transformed to the NTT domain and multiplied; the three-component product
   is pending and has scale $s_a s_b$.
-- ``a * t`` on a Tensor: ``t`` is encoded at depth $d$ and scale $\Delta_d$
+- ``a * t`` on a Tensor: ``t`` is encoded on $B$ at scale $\Delta_B$
   and multiplied in the NTT domain; ``a * x`` on a float multiplies by
-  $\operatorname{RandRound}(x\Delta_d)$. Both products are pending.
+  $\operatorname{RandRound}(x\Delta_B)$. Both products are pending.
 - ``a * k`` on an int multiplies every residue by $k$ in any state.
 - ``-a`` negates in any state.
 - ``a + b`` and ``a - b`` on ciphertexts add directly when both have the same
-  component count, pending state, depth and scale; otherwise both are
+  component count, pending state, basis and scale; otherwise both are
   materialized and aligned first.
 - ``a + t`` and ``a + x`` materialize ``a`` and add ``t`` encoded, or ``x``
   rounded, at the actual scale of ``a``; ``a - t`` is $-(-a+t)$ and
@@ -65,21 +67,15 @@ if TYPE_CHECKING:
 class Pending:
     """The unapplied state of a managed value and the fields it has once applied."""
 
-    __slots__ = ("raw", "depth", "scale", "prime_ids")
+    __slots__ = ("raw", "scale", "prime_ids")
 
     def __init__(self, engine: Engine, raw: Ciphertext) -> None:
-        config = engine.config
-        if raw.depth >= config.max_depth:
-            raise ValueError(
-                f"A product at depth {raw.depth} cannot be rescaled; the "
-                f"configuration's last depth is {config.max_depth}"
-            )
+        parameters = engine.parameters
         self.raw = raw
-        self.depth = raw.depth + 1
+        self.prime_ids = parameters.chain.next(raw.prime_ids)
         self.scale = quotient_scale(
-            raw.scale, config.rescale_divisor(raw.depth)
+            raw.scale, parameters.rescale_divisor(raw.prime_ids)
         )
-        self.prime_ids = config.q_prime_ids(self.depth)
 
 
 def _engine(*values: object) -> Engine:
@@ -140,12 +136,11 @@ def materialize(value: Ciphertext) -> Ciphertext:
     if raw.component_count == 3:
         applied = engine.relinearize(raw, rescale=True)
     else:
-        applied = engine.rescale_to_next_depth(raw)
+        applied = engine.rescale(raw)
     fields = vars(value)
     del fields["_pending"]
     for name in (
         "data",
-        "depth",
         "scale",
         "prime_ids",
         "polynomial_domain",
@@ -174,40 +169,42 @@ def _relinearized(engine: Engine, value: Ciphertext) -> tuple[Ciphertext, bool]:
     return raw, True
 
 
-def _mod_switch_scale(engine: Engine, value: Ciphertext, depth: int) -> float:
-    bases = engine.config.q_bases
-    if set(bases[depth]) <= set(value.prime_ids):
+def _mod_switch_scale(engine: Engine, value: Ciphertext, target: int) -> float:
+    basis = engine.parameters.chain[target]
+    if set(basis) <= set(value.prime_ids):
         return value.scale
-    return engine.config.scale_at(depth)
+    return engine.parameters.chain.scales[target]
 
 
 def align(
     engine: Engine, lhs: Ciphertext, rhs: Ciphertext
 ) -> tuple[Ciphertext, Ciphertext]:
-    r"""Bring two materialized operands to one depth and actual scale.
+    r"""Bring two materialized operands to one chain basis and actual scale.
 
-    The operand with the lower depth (``lhs`` at equal depths) is moved to the
-    other's depth $t$ and scale $S$. A ModSwitch suffices when it reaches $S$.
-    Otherwise the operand is ModSwitched to $t-1$ (when below it), multiplied
-    by the integer $k=\operatorname{round}(S\rho/s)$ for its scale $s$ and the
-    rescale ratio $\rho=D/R$ of $t-1\to t$, and rescaled; the result records
-    $S$. At equal depths with different scales, $t$ is one depth further and
-    the other operand is ModSwitched to it first.
+    The operand at the higher level (``lhs`` at equal levels) moves to the other's level $t$ and scale $S$. A ModSwitch suffices when it reaches $S$. Otherwise the operand moves to level $t+1$ when needed, is multiplied by $k=\operatorname{round}(S\rho/s)$ for its actual scale $s$ and the rescale ratio of $B_{t+1}\to B_t$, and is rescaled; the result records $S$. At equal levels with different scales, $t$ is one level lower and the other operand is ModSwitched there first.
     """
 
-    if lhs.depth == rhs.depth and lhs.scale == rhs.scale:
+    chain = engine.parameters.chain
+    lhs_level, rhs_level = (
+        chain.level(lhs.prime_ids),
+        chain.level(rhs.prime_ids),
+    )
+    if lhs_level == rhs_level and lhs.scale == rhs.scale:
         return lhs, rhs
-    swapped = rhs.depth < lhs.depth
+    swapped = rhs_level > lhs_level
     low, high = (rhs, lhs) if swapped else (lhs, rhs)
-    config = engine.config
-    if low.depth < high.depth:
-        target = high.depth
+    low_level, high_level = (
+        (rhs_level, lhs_level) if swapped else (lhs_level, rhs_level)
+    )
+    parameters = engine.parameters
+    if low_level > high_level:
+        target = high_level
         if _mod_switch_scale(engine, low, target) == high.scale:
-            low = engine.mod_switch_to_depth(low, target)
+            low = engine.mod_switch(low, chain[target])
             return (high, low) if swapped else (low, high)
     else:
-        target = high.depth + 1
-        if target > config.max_depth:
+        target = high_level - 1
+        if target < 0:
             raise ScaleMismatchError(
                 operation="align",
                 lhs_name="lhs",
@@ -215,12 +212,12 @@ def align(
                 rhs_name="rhs",
                 rhs_scale=rhs.scale,
             )
-        high = engine.mod_switch_to_depth(high, target)
-    if target - 1 > low.depth:
-        low = engine.mod_switch_to_depth(low, target - 1)
+        high = engine.mod_switch(high, chain[target])
+    if target + 1 < low_level:
+        low = engine.mod_switch(low, chain[target + 1])
     multiplier = round(
         Fraction(high.scale)
-        * config.transition_ratio(target - 1, target)
+        * parameters.transition_ratio(chain[target + 1], chain[target])
         / Fraction(low.scale)
     )
     if multiplier < 1:
@@ -231,9 +228,7 @@ def align(
             rhs_name="rhs",
             rhs_scale=rhs.scale,
         )
-    low = engine.rescale_to_next_depth(
-        engine.multiply_integer_scalar(low, multiplier)
-    )
+    low = engine.rescale(engine.multiply_integer_scalar(low, multiplier))
     low.scale = high.scale
     return (high, low) if swapped else (low, high)
 
@@ -259,7 +254,7 @@ def _decrypt_copy(engine: Engine, value: Ciphertext) -> torch.Tensor:
         raw = (
             engine.relinearize(raw, rescale=True)
             if raw.component_count == 3
-            else engine.rescale_to_next_depth(raw)
+            else engine.rescale(raw)
         )
     return engine.decrypt_message(raw)
 
@@ -357,7 +352,7 @@ def _add(
         if not (
             pending_a == pending_b
             and a.component_count == b.component_count
-            and a.depth == b.depth
+            and a.prime_ids == b.prime_ids
             and a.scale == b.scale
             and a.polynomial_domain == b.polynomial_domain
         ):
@@ -371,7 +366,7 @@ def _add(
         if negate_rhs:
             a = engine.negate(a)
         plaintext = engine.prepare_plaintext_for_addition(
-            engine.encode(cast(torch.Tensor, rhs), depth=a.depth, scale=a.scale)
+            engine.encode(cast(torch.Tensor, rhs), basis=a, scale=a.scale)
         )
         total = engine.add_plaintext(a, plaintext)
         if negate_rhs:
@@ -405,10 +400,15 @@ def _multiply(lhs: Ciphertext, rhs: object) -> Ciphertext:
     engine = _engine(lhs, rhs)
     if isinstance(rhs, Ciphertext):
         a, b = _full(engine, lhs), _full(engine, rhs)
-        if a.depth < b.depth:
-            a = engine.mod_switch_to_depth(a, b.depth)
-        elif b.depth < a.depth:
-            b = engine.mod_switch_to_depth(b, a.depth)
+        chain = engine.parameters.chain
+        a_level, b_level = (
+            chain.level(a.prime_ids),
+            chain.level(b.prime_ids),
+        )
+        if a_level > b_level:
+            a = engine.mod_switch(a, b.prime_ids)
+        elif b_level > a_level:
+            b = engine.mod_switch(b, a.prime_ids)
         a_ntt = engine.coefficient_domain_to_ntt_domain(a)
         b_ntt = (
             a_ntt if rhs is lhs else engine.coefficient_domain_to_ntt_domain(b)
@@ -420,10 +420,10 @@ def _multiply(lhs: Ciphertext, rhs: object) -> Ciphertext:
             engine, engine.multiply_integer_scalar(raw, rhs), pending
         )
     a = _full(engine, lhs)
-    scale = engine.config.scale_at(a.depth)
+    scale = engine.parameters.chain.scale(a.prime_ids)
     if _public_tensor(rhs):
         plaintext = engine.prepare_plaintext_for_multiplication(
-            engine.encode(cast(torch.Tensor, rhs), depth=a.depth, scale=scale)
+            engine.encode(cast(torch.Tensor, rhs), basis=a, scale=scale)
         )
         product = engine.ntt_domain_to_coefficient_domain(
             engine.multiply_plaintext(

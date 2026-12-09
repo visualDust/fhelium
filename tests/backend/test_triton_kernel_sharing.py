@@ -1,4 +1,4 @@
-"""Generated Triton kernels share source across depths and physical layouts."""
+"""Generated Triton kernels share source across consumed_levels and physical layouts."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from fhelium.backend.triton._expressions import (
     InputLayout,
 )
 from fhelium.backend.triton._pointwise import PointwisePlan
+from fhelium.backend.triton._resources import MONTGOMERY_SITES
 
 N = 256
 
@@ -20,7 +21,9 @@ def _region(rows: int) -> FusedRegion:
     state = {"shape": (rows, N), "device": "cuda:0", "dtype": "torch.int64"}
     x, y = RegionValue("polynomial", state), RegionValue("polynomial", state)
     parameters = RegionValue("parameters", {})
-    region = FusedRegion((x, y, parameters), (), (), "triton-fused")
+    region = FusedRegion(
+        (x, y, parameters), (), (), "triton-fused", MONTGOMERY_SITES
+    )
     (total,) = region.add(
         "fhelium_rns.add_standard",
         (x, y, parameters),
@@ -43,11 +46,13 @@ def _plan(rows: int, strides: tuple[int, int]) -> PointwisePlan:
 
 
 def test_kernel_shares_source_across_rows_and_strides():
-    depth_a = _plan(4, (N, 1))
-    depth_b = _plan(6, (2 * N, 2))
-    assert depth_a.kernel.function is depth_b.kernel.function
-    assert depth_a.scalars != depth_b.scalars
-    assert depth_a.inputs == depth_b.inputs == (0, 1)
+    consumed_levels_a = _plan(4, (N, 1))
+    consumed_levels_b = _plan(6, (2 * N, 2))
+    assert (
+        consumed_levels_a.kernel.function is consumed_levels_b.kernel.function
+    )
+    assert consumed_levels_a.scalars != consumed_levels_b.scalars
+    assert consumed_levels_a.inputs == consumed_levels_b.inputs == (0, 1)
 
 
 _INTERPRETER_CHECK = """
@@ -120,7 +125,7 @@ def test_compact_implicit_load_broadcasts_scalar_pointer():
         Expr,
         KernelArguments,
     )
-    from fhelium.backend.triton._pointwise import compile_source
+    from fhelium.backend.triton._jit import function
 
     if not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
@@ -161,7 +166,7 @@ def test_compact_implicit_load_broadcasts_scalar_pointer():
         f"    {line}\n" for line in lines
     )
     output = torch.empty((2, 16), dtype=torch.int64, device="cuda:0")
-    compile_source(source)[(1, 2)](
+    function("fused", source)[(1, 2)](
         *(inputs[i] for i in arguments.inputs),
         output,
         32,

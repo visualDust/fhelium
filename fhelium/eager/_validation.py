@@ -12,7 +12,7 @@ from typing import Protocol
 
 import torch
 
-from fhelium.config import CkksConfig
+from fhelium.config import CkksParameters
 from fhelium.errors import ScaleMismatchError, StateError
 from fhelium.values import (
     Ciphertext,
@@ -34,7 +34,7 @@ class RnsLayout(Protocol):
 
     def prime_ids(
         self,
-        depth: int,
+        basis: tuple[int, ...],
         *,
         include_p: bool = False,
     ) -> tuple[int, ...]: ...
@@ -44,16 +44,9 @@ class RnsLayout(Protocol):
 class CkksValidator:
     """Validate CKKS values and keys for one CKKS parameter set."""
 
-    config: CkksConfig
+    parameters: CkksParameters
     rns_layout: RnsLayout
     rns_dtype: torch.dtype
-
-    def _validate_depth(self, depth: object) -> int:
-        if type(depth) is not int:
-            raise TypeError("depth must be an integer")
-        if not 0 <= depth <= self.config.max_depth:
-            raise ValueError(f"depth must be in [0, {self.config.max_depth}]")
-        return depth
 
     def _validate_tensor(
         self,
@@ -69,29 +62,32 @@ class CkksValidator:
             raise TypeError(
                 f"{value_name} dtype {tensor.dtype} differs from {expected_dtype}"
             )
-        if tensor.size(-1) != self.config.N:
+        if tensor.size(-1) != self.parameters.ring.N:
             raise ValueError(
                 f"{value_name} final extent {tensor.size(-1)} differs from "
-                f"ring dimension {self.config.N}"
+                f"ring dimension {self.parameters.ring.N}"
             )
 
     def _validate_prime_ids(
         self,
         *,
-        depth: int,
         modulus_basis: object,
         prime_ids: tuple[int, ...],
         value_name: str,
     ) -> None:
+        """Require pool rows, followed in QP by the spare auxiliary rows."""
+
         if modulus_basis not in {"Q", "QP"}:
             raise ValueError(f"{value_name} has unsupported modulus basis")
-        expected = self.rns_layout.prime_ids(
-            depth,
-            include_p=modulus_basis == "QP",
-        )
-        if prime_ids != expected:
+        spare = self.parameters.spare_prime_ids if modulus_basis == "QP" else ()
+        basis = prime_ids[: len(prime_ids) - len(spare)]
+        if (
+            not basis
+            or prime_ids[len(basis) :] != spare
+            or any(i >= len(self.parameters.primes) for i in prime_ids)
+        ):
             raise ValueError(
-                f"{value_name} prime_ids {prime_ids} differ from {expected}"
+                f"{value_name} prime_ids {prime_ids} are not a {modulus_basis} basis of the prime pool"
             )
 
     def validate_ciphertext(self, value: Ciphertext) -> None:
@@ -99,10 +95,8 @@ class CkksValidator:
 
         if not isinstance(value, Ciphertext):
             raise TypeError(f"Expected Ciphertext, got {type(value).__name__}")
-        depth = self._validate_depth(value.depth)
         self._validate_tensor(value.data, value_name="Ciphertext")
         self._validate_prime_ids(
-            depth=depth,
             modulus_basis=value.modulus_basis,
             prime_ids=value.prime_ids,
             value_name="Ciphertext",
@@ -113,7 +107,6 @@ class CkksValidator:
 
         if not isinstance(value, Plaintext):
             raise TypeError(f"Expected Plaintext, got {type(value).__name__}")
-        self._validate_depth(value.depth)
         if value.is_slots:
             if value.message is None:
                 raise ValueError("Slots Plaintext has no message tensor")
@@ -130,7 +123,6 @@ class CkksValidator:
         )
         if value.is_rns:
             self._validate_prime_ids(
-                depth=value.depth,
                 modulus_basis=value.modulus_basis,
                 prime_ids=value.prime_ids,
                 value_name="Plaintext",
@@ -163,40 +155,40 @@ class CkksValidator:
             p_rows = key.prime_ids[len(q_rows) :]
             if (
                 not q_rows
-                or any(i >= self.config.num_q_primes for i in q_rows)
                 or key.prime_ids[: len(q_rows)] != q_rows
                 or not p_rows
-                or any(i >= self.config.total_num_primes for i in key.prime_ids)
+                or any(i >= len(self.parameters.primes) for i in key.prime_ids)
             ):
                 raise ValueError(
-                    "Key-switch rows must store Q rows followed by distinct auxiliary catalog rows"
+                    "Key-switch rows must store digit rows followed by distinct auxiliary pool rows"
                 )
             expected_shape = (
                 len(key.digit_prime_ids),
                 key.data.size(1),
                 len(key.prime_ids),
-                self.config.N,
+                self.parameters.ring.N,
             )
             if tuple(key.data.shape) != expected_shape:
                 raise ValueError(
                     f"Key-switch shape differs from {expected_shape}"
                 )
         else:
-            self._validate_prime_ids(
-                depth=0,
-                modulus_basis=key.modulus_basis,
-                prime_ids=key.prime_ids,
-                value_name=type(key).__name__,
+            expected = self.rns_layout.prime_ids(
+                self.parameters.chain[-1], include_p=key.modulus_basis == "QP"
             )
+            if key.prime_ids != expected:
+                raise ValueError(
+                    f"{type(key).__name__} prime_ids {key.prime_ids} differ from {expected}"
+                )
         if isinstance(key, PublicKey):
-            expected_shape = (2, len(key.prime_ids), self.config.N)
+            expected_shape = (2, len(key.prime_ids), self.parameters.ring.N)
             if tuple(key.data.shape) != expected_shape:
                 raise ValueError(
                     f"PublicKey shape {tuple(key.data.shape)} differs from "
                     f"{expected_shape}"
                 )
         elif isinstance(key, SecretKey):
-            expected_shape = (len(key.prime_ids), self.config.N)
+            expected_shape = (len(key.prime_ids), self.parameters.ring.N)
             if tuple(key.data.shape) != expected_shape:
                 raise ValueError(
                     f"SecretKey shape {tuple(key.data.shape)} differs from "
@@ -204,12 +196,12 @@ class CkksValidator:
                 )
 
     def validate_secret_key(self, key: SecretKey) -> None:
-        """Validate a depth-zero secret key."""
+        """Validate a secret key on the first chain basis."""
 
         self._validate_key_storage(key, expected_type=SecretKey)
 
     def validate_public_key(self, key: PublicKey) -> None:
-        """Validate a depth-zero public encryption key."""
+        """Validate a public encryption key on the first chain basis."""
 
         self._validate_key_storage(key, expected_type=PublicKey)
 
@@ -231,7 +223,7 @@ class CkksValidator:
         if isinstance(key, RotationKey):
             normalized = RotationKey.normalize_step(
                 key.rotation_step,
-                ring_dimension=self.config.N,
+                ring_dimension=self.parameters.ring.N,
             )
             if key.rotation_step != normalized:
                 raise ValueError("RotationKey step is not normalized")
@@ -249,12 +241,12 @@ def require_matching_operands(
     """Require the shared value state of two operands of one Eager operation.
 
     The compared fields are those of the corresponding captured operation:
-    depth, prime rows and modulus basis; polynomial domain and residue
+    prime rows and modulus basis; polynomial domain and residue
     representation for ciphertext pairs; component count when the operation
     does not zero-extend; and the actual scale for additive operations.
     """
 
-    fields = ("depth", "prime_ids", "modulus_basis")
+    fields = ("prime_ids", "modulus_basis")
     if not plaintext:
         fields += ("polynomial_domain", "residue_representation")
         if components:

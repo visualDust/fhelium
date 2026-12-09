@@ -8,7 +8,7 @@ This example accumulates three-component products before relinearization and reu
 
 ```bash
 python examples/04_eager_ntt_reuse.py \
-  --preset slots8192-scale40-depth7 \
+  --preset slots8192-scale40-levels7 \
   --pair-count 3
 ```
 
@@ -23,7 +23,7 @@ multiplier_ntt = engine.coefficient_domain_to_ntt_domain(engine.encrypt_message(
 
 - both inputs have two components;
 - both inputs are in the same NTT/Montgomery representation;
-- depth, scale, basis, and active prime IDs are compatible;
+- level, scale, basis, and active prime IDs are compatible;
 - the caller established compatible CKKS parameter provenance;
 - the result is a three-component NTT ciphertext;
 - no implicit relinearization or rescale occurs.
@@ -66,10 +66,10 @@ The optimization is valid only while all terms share a matching layout and scale
 ## 3. Relinearize and rescale once
 
 ```python
-output = engine.rescale_to_next_depth(engine.relinearize(accumulator))
+output = engine.rescale(engine.relinearize(accumulator))
 ```
 
-Relinearization key-switches the `c2` contribution back into two ciphertext components. It is usually much more expensive than an elementwise modular addition, so reducing its count is useful for dot products, matrix methods, and polynomial schedules. The accumulated product still carries scale $\Delta^2$; the rescale consumes one depth after relinearization.
+Relinearization key-switches the `c2` contribution back into two ciphertext components. It is usually much more expensive than an elementwise modular addition, so reducing its count is useful for dot products, matrix methods, and polynomial schedules. The accumulated product still carries scale $\Delta^2$; the rescale consumes one level after relinearization.
 
 ## 4. Keep reusable operands in NTT form
 
@@ -85,7 +85,7 @@ The example transforms the fixed operand once and reuses it in three products wi
 The application must still account for:
 
 - the memory cost of retaining the prepared operand;
-- its depth and scale;
+- its level and scale;
 - whether consumers mutate it;
 - whether later operations require coefficient-domain form.
 

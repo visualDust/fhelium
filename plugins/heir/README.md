@@ -23,15 +23,15 @@ import torch
 import fhelium as fh
 import fhelium_heir
 
-config = fh.CkksConfig.catalog_suffix_chain(logN=14, scale_bits=40, depth=6, p_count=2)
+parameters = fh.CkksParameters.catalog_suffix_chain(logN=14, scale_bits=40, level=6, p_count=2)
 
 # 1. HEIR parameter file and heir-opt arguments for this configuration.
-options = fhelium_heir.heir_options(config, parameter_file="params.yaml")
+options = fhelium_heir.heir_options(parameters, parameter_file="params.yaml")
 open("params.yaml", "w").write(options.parameters)
 print(" ".join(options.command("heir-opt", "matvec.mlir")))  # 2. run this, saving stdout
 
 # 3. Translate the generic-form CKKS output and load the generated module.
-program = fhelium_heir.load("matvec.ckks.mlir", config)
+program = fhelium_heir.load("matvec.ckks.mlir", parameters)
 
 engine = program.engine(device="cuda:0", allow_automatic_key_generation=False)
 program.create_keys(engine, device="cuda:0")
@@ -40,14 +40,14 @@ result = program.matvec(engine, program.encrypt_arg0(engine, x))
 print(program.decrypt_result0(engine, result))
 ```
 
-`fhelium_heir.compile_source(source, config, heir_opt="heir-opt")` runs all three steps. `fhelium_heir.translate(..., output="program.py")` writes the module source, which `fhelium_heir.load_file` imports and `fhelium.compile` can cache on disk. The command line offers the same steps:
+`fhelium_heir.compile_source(source, parameters, heir_opt="heir-opt")` runs all three steps. `fhelium_heir.translate(..., output="program.py")` writes the module source, which `fhelium_heir.load_file` imports and `fhelium.compile` can cache on disk. The command line offers the same steps:
 
 ```bash
-python -m fhelium_heir options --config-file config.json --output-dir build   # prints heir-opt arguments
-python -m fhelium_heir translate matvec.ckks.mlir --config-file config.json -o program.py
+python -m fhelium_heir options --parameters-file parameters.json --output-dir build   # prints heir-opt arguments
+python -m fhelium_heir translate matvec.ckks.mlir --parameters-file parameters.json -o program.py
 ```
 
-`config.json` holds `CkksConfig.dumps()`; `--preset` names a built-in preset instead.
+`parameters.json` holds `CkksParameters.dumps()`; `--preset` names a built-in preset instead.
 
 ## Generated module
 
@@ -55,13 +55,13 @@ python -m fhelium_heir translate matvec.ckks.mlir --config-file config.json -o p
 | --- | --- |
 | `<function>(engine, ...)` | The server computation under `fhelium.compile`; `.reference` is the Eager function. Ciphertext tensors are Python lists. |
 | `encrypt_arg<i>`, `encrypt_zero<i>`, `decrypt_result<i>` | Client functions that pack, encrypt, decrypt, and unpack in HEIR's slot layouts. |
-| `engine(device=None, **options)` | An Engine for `CONFIG`; with `device`, it also installs a secret key and a public key. |
-| `create_keys(engine, secret_key=None, *, device=None)` | Adds the relinearization and rotation keys at the depths where the server computation uses them. |
+| `engine(device=None, **options)` | An Engine for `PARAMETERS`; with `device`, it also installs a secret key and a public key. |
+| `create_keys(engine, secret_key=None, *, device=None)` | Adds the relinearization and rotation keys at the levels where the server computation uses them. |
 | `bootstrap_plan(engine)`, `prepare_bootstrap(engine, ...)` | Present when HEIR inserted bootstraps; prepare one refresh per bootstrap input signature after the bootstrap keys exist. |
 
 ## Bootstrapping
 
-Pass keyword arguments of `fhelium.bootstrap.plan` as `plan` to both `heir_options` and the translator, for example `plan={"intermediate_weight": 48}` with `fh.Preset.slots32768_scale40_depth29_boot13`. HEIR then plans application levels from the plan's output depth to one depth before its source depth and bootstraps when a ciphertext reaches level 0.
+Pass keyword arguments of `fhelium.bootstrap.plan` as `plan` to both `heir_options` and the translator, for example `plan={"intermediate_weight": 48}` with `fh.Preset.slots32768_scale40_levels29_boot13`. HEIR then plans application levels from the plan's output level to one level before its source level and bootstraps when a ciphertext reaches level 0.
 
 ## Example
 
@@ -69,4 +69,4 @@ Pass keyword arguments of `fhelium.bootstrap.plan` as `plan` to both `heir_optio
 
 ## Scope
 
-The translator reads CKKS arithmetic, relinearization, rescale, level reduction, rotation, and bootstrap operations, structured `scf.for`/`scf.if` control flow with integer bounds, and static-shape tensors of ciphertexts. It rejects BGV/BFV modules, HEIR `kernel` operations (generate with `hasKernelLinearTransform=0` and `hasKernelChebyshev=0`, as `heir_options` does), `scf.while`, and floating-point arithmetic in the server computation. HEIR's parameter selection and noise analysis do not certify the translated program; its security is that of the FHElium configuration and keys used to run it. The documentation page [Translate HEIR programs](https://fhelium.550w.host/how-to/translate-heir-programs) describes the depth and scale correspondence.
+The translator reads CKKS arithmetic, relinearization, rescale, level reduction, rotation, and bootstrap operations, structured `scf.for`/`scf.if` control flow with integer bounds, and static-shape tensors of ciphertexts. It rejects BGV/BFV modules, HEIR `kernel` operations (generate with `hasKernelLinearTransform=0` and `hasKernelChebyshev=0`, as `heir_options` does), `scf.while`, and floating-point arithmetic in the server computation. HEIR's parameter selection and noise analysis do not certify the translated program; its security is that of the FHElium configuration and keys used to run it. The documentation page [Translate HEIR programs](https://fhelium.550w.host/how-to/translate-heir-programs) describes the level and scale correspondence.

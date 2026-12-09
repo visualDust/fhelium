@@ -13,11 +13,6 @@ from fhelium.runtime.cuda_graph import (
     CudaGraphPool,
     CudaGraphProgram,
 )
-from fhelium.runtime.topology import (
-    CpuTopology,
-    CudaDeviceInfo,
-    CudaTopology,
-)
 from fhelium.runtime.memory import MemorySnapshot
 from fhelium.runtime.signature import (
     TensorSignature,
@@ -28,12 +23,9 @@ from fhelium.runtime.signature import (
 __all__ = [
     "BufferedValue",
     "CopyHandle",
-    "CpuTopology",
-    "CudaDeviceInfo",
     "CudaGraphCaptureStats",
     "CudaGraphPool",
     "CudaGraphProgram",
-    "CudaTopology",
     "DoubleBuffer",
     "MemorySnapshot",
     "ReusableValueBuffer",

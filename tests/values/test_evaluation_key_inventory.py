@@ -61,11 +61,12 @@ def test_inventory_retains_object_identity_and_role_views():
     inventory.clear()
     assert len(inventory) == 0 and inventory.rotation_keys == ()
     assert selected[1] is rotation
-    with pytest.raises(
-        TypeError,
-        match='rotation, relinearization, conjugation and encapsulation',
-    ):
-        inventory.add(key(KeySwitchKey))
+    switching = key(KeySwitchKey)
+    inventory.add(switching)
+    assert tuple(inventory) == (switching,)
+    inventory.update((rotation, relin))
+    assert inventory.retain((rotation, switching)) is inventory
+    assert tuple(inventory) == (switching, rotation)
 
 
 def test_rotation_selection_requires_one_complete_layout_and_actual_coverage():
@@ -164,26 +165,39 @@ def test_composed_selection_counts_repeated_primitive_invocations():
     assert selected[3] is direct[0] and selected[5] is direct[1]
 
 
-@pytest.mark.parametrize('source_depth', [0, 3])
-def test_selected_keys_serve_interval_basis_in_default_chain(source_depth):
-    from fhelium import CkksConfig, Preset
+@pytest.mark.parametrize('source_consumed_levels', [0, 3])
+def test_selected_keys_serve_interval_basis_in_default_chain(
+    source_consumed_levels,
+):
+    from fhelium import CkksParameters, Preset
     from fhelium.eager import Engine
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     engine = Engine(
-        CkksConfig.parse(Preset.slots16384_scale40_depth16), rng_seed=17
+        CkksParameters.parse(Preset.slots16384_scale40_levels16), rng_seed=17
     )
-    depth = 3
-    assert engine.config.q_bases[depth] == tuple(range(4, 23))
+    consumed_levels = 3
+    assert engine.parameters.chain[-1 - (consumed_levels)] == tuple(
+        range(4, 23)
+    )
     secret = engine.create_secret_key(device=device)
     public = engine.create_public_key(secret, device=device)
     inventory = EvaluationKeySet(
         [
             engine.create_rotation_key(
-                1, secret, source_depth=source_depth, device=device
+                1,
+                secret,
+                source_basis=engine.parameters.chain[
+                    -1 - (source_consumed_levels)
+                ],
+                device=device,
             ),
             engine.create_conjugation_key(
-                secret, source_depth=source_depth, device=device
+                secret,
+                source_basis=engine.parameters.chain[
+                    -1 - (source_consumed_levels)
+                ],
+                device=device,
             ),
         ]
     )
@@ -191,10 +205,15 @@ def test_selected_keys_serve_interval_basis_in_default_chain(source_depth):
         torch.linspace(-1, 1, engine.num_slots, dtype=torch.float64),
         torch.linspace(1, -1, engine.num_slots, dtype=torch.float64).roll(7),
     ).to(device)
-    value = engine.encrypt_message(clear, public, depth=depth, device=device)
+    value = engine.encrypt_message(
+        clear,
+        public,
+        basis=engine.parameters.chain[-1 - (consumed_levels)],
+        device=device,
+    )
     layout = dict(
         q_prime_ids=value.prime_ids,
-        ring_dimension=engine.config.N,
+        ring_dimension=engine.parameters.ring.N,
         dtype=value.data.dtype,
         device=value.device,
     )
@@ -210,3 +229,40 @@ def test_selected_keys_serve_interval_basis_in_default_chain(source_depth):
         assert result.prime_ids == value.prime_ids
         error = (engine.decrypt_message(result, secret) - expected).abs().max()
         assert error < 1e-5
+
+
+def test_layout_lookup_respects_dtype_and_ring_dimension():
+    from dataclasses import replace
+    from fhelium import CkksParameters, Preset
+    from fhelium.eager import Engine
+    from fhelium.values import EvaluationKeyLayout
+
+    parameters = CkksParameters.parse(Preset.slots8192_scale40_levels7)
+    engine = Engine(parameters)
+    declared = engine.declare_key(
+        RotationKey, rotation_step=1, source_basis=engine.parameters.chain[0]
+    )
+    wrong_dtype = replace(
+        declared, data=torch.empty(declared.data.shape, dtype=torch.int64)
+    )
+    wrong_ring = replace(
+        declared,
+        data=torch.empty(
+            (*declared.data.shape[:-1], parameters.ring.N // 2),
+            dtype=engine.dtype,
+        ),
+    )
+    correct = replace(
+        declared, data=torch.empty(declared.data.shape, dtype=engine.dtype)
+    )
+    layout = EvaluationKeyLayout(
+        "rotation",
+        (len(engine.parameters.chain) - 1),
+        declared.prime_ids,
+        declared.digit_prime_ids,
+        1,
+    )
+    engine.keys.update((wrong_dtype, wrong_ring, correct))
+    assert engine.select_key_layout(layout, device="cpu") is correct
+    engine.keys.remove(correct)
+    assert engine.select_key_layout(layout, device="cpu") is None

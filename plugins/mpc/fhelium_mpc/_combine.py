@@ -59,7 +59,9 @@ def _seeded_key(
         "digit_prime_ids": declared.digit_prime_ids,
         "seed": rows,
         "seed_spec": SeedSpec(
-            moduli=tuple(engine.config.moduli[i] for i in declared.prime_ids)
+            moduli=tuple(
+                engine.parameters.primes[i] for i in declared.prime_ids
+            )
         ),
     }
     if isinstance(declared, RotationKey):
@@ -76,7 +78,7 @@ def aggregate_public_key(
 
     check_shares(descriptor, shares, PublicKeyShare, descriptor.parties)
     device = shares[0].k0.device
-    prime_ids = engine.config.q_prime_ids(0)
+    prime_ids = engine.parameters.chain[-1]
     k0 = ring.sum_lazy(engine, [share.k0 for share in shares], prime_ids)
     seed = descriptor.seed("public_key", device=device)
     a = engine.expand_seed(seed, prime_ids=prime_ids, device=device)[0]
@@ -175,8 +177,8 @@ def _output_shares(
 ):
     active = common_active(shares)
     check_shares(descriptor, shares, expected_type, active)
-    if any(share.depth != ciphertext.depth for share in shares):
-        raise ValueError("shares were produced at another ciphertext depth")
+    if any(share.prime_ids != ciphertext.prime_ids for share in shares):
+        raise ValueError("shares were produced on another ciphertext basis")
     return active
 
 
@@ -198,7 +200,6 @@ def combine_decryption(
     )
     return Plaintext(
         message=None,
-        depth=source.depth,
         scale=source.scale,
         data=engine.reconstruct_q_coefficients(phase, source),
         representation="approximate_coefficients",
@@ -225,7 +226,6 @@ def combine_public_key_switch(
     return engine.attach(
         Ciphertext(
             data=torch.stack((c0, c1)),
-            depth=source.depth,
             scale=source.scale,
             prime_ids=source.prime_ids,
         )
@@ -238,24 +238,23 @@ def combine_refresh(
     ciphertext: Ciphertext,
     shares: Sequence[RefreshShare],
 ) -> Ciphertext:
-    r"""Return the refreshed ciphertext $(\lfloor r x\rceil+\sum_i h_{1,i},\,a)$ at the target depth.
+    r"""Return the refreshed ciphertext $(\lfloor r x\rceil+\sum_i h_{1,i},\,a)$ on the target basis.
 
     $x=c_0+\sum_i h_{0,i}$, read as the centered integer in $(-q_\ell/2,q_\ell/2]$, equals $\Delta_\mathrm{in}m+e+\sum_ie^{\mathrm{flood}}_i-\sum_iM_i$ when the masks fit the input modulus, and $r=\Delta_\mathrm{out}/\Delta_\mathrm{in}$. :meth:`fhelium.eager.Engine.scaled_basis_conversion` computes $\lfloor rx\rceil$ in the target rows on the ciphertext's device for $|x|<2^{b+\lceil\log_2(|T|+1)\rceil}$, with $b$ the largest ``mask_bits`` of the shares. The output phase is $r(\Delta_\mathrm{in}m+e+\sum_ie^{\mathrm{flood}}_i)$ plus rounding and key-generation noise, at scale $\Delta_\mathrm{out}$.
     """
 
     _output_shares(descriptor, shares, RefreshShare, ciphertext)
     targets = {
-        (share.nonce, share.target_depth, share.target_scale)
+        (share.nonce, share.target_basis, share.target_scale)
         for share in shares
     }
     if len(targets) != 1:
         raise ValueError("refresh shares disagree on nonce or target")
-    nonce, target_depth, target_scale = targets.pop()
+    nonce, target_ids, target_scale = targets.pop()
     mask_bits = max(share.mask_bits for share in shares)
-    config = engine.config
+    parameters = engine.parameters
     source = ring.coefficient_ciphertext(engine, ciphertext)
     input_ids = source.prime_ids
-    target_ids = config.q_prime_ids(target_depth)
     device = source.device
     masked = ring.sum_standard(
         engine, [source.c0, *(share.h0 for share in shares)], input_ids
@@ -277,14 +276,11 @@ def combine_refresh(
         prime_ids=target_ids,
         count=math.prod(batch),
         device=device,
-    ).reshape(*batch, len(target_ids), config.N)
-    c1 = ring.ntt_to_coefficient(
-        engine, a, a, depth=target_depth, prime_ids=target_ids
-    )[0]
+    ).reshape(*batch, len(target_ids), parameters.ring.N)
+    c1 = ring.ntt_to_coefficient(engine, a, a, prime_ids=target_ids)[0]
     return engine.attach(
         Ciphertext(
             data=torch.stack((c0, c1)),
-            depth=target_depth,
             scale=target_scale,
             prime_ids=target_ids,
         )

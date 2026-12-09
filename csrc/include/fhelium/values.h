@@ -6,7 +6,7 @@
 // (Ciphertext, Plaintext, CompressedPlaintext, SecretKey, PublicKey,
 // RelinearizationKey, RotationKey, ConjugationKey, EncapsulationKey and the
 // other key kinds of `fhelium.values`); `metadata` holds the value's fields as
-// a JSON object, such as `depth`, `scale`, `prime_ids`, `polynomial_domain`,
+// a JSON object, such as `scale`, `prime_ids`, `polynomial_domain`,
 // `residue_representation` and, for key-switching keys, `digit_prime_ids` and
 // `rotation_step`; `tensors` holds its payloads by name, `data` for the
 // residues of a ciphertext or key. The file stores the container metadata

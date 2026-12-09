@@ -110,18 +110,18 @@ class CosineDoubleAngle:
     The homomorphic input is a two-component Q ciphertext in either
     coefficient/standard or NTT/Montgomery representation, with payload axes
     `[component, *batch, limb, coefficient]`, active `prime_ids`, and
-    actual scale matching the arithmetic owner's target at the input depth.
+    actual scale matching the arithmetic owner's target at the input level.
     Evaluation is functional.
     With ``retain_ntt=True``, a coefficient input is transformed once and the
     polynomial and double-angle chain retain NTT/Montgomery form until one
     final inverse transform. Otherwise each multiplication returns to the
     input representation. Rescale removes one Q group and divides actual scale by its product.
     The output uses the input representation, batch and component axes, Q
-    basis, and context; its depth advances by `required_depths`, its limb axis
-    contains the corresponding suffix of `prime_ids`, and its actual scale follows the arithmetic owner's depth schedule.
+    basis, and context; its level advances by `consumed_levels`, its limb axis
+    contains the corresponding suffix of `prime_ids`, and its actual scale follows the arithmetic owner's level schedule.
 
     More iterations reduce the seed frequency but each iteration costs one
-    ciphertext multiplication, relinearization, and rescale depth. Neither the
+    ciphertext multiplication, relinearization, and rescale level. Neither the
     class nor `evaluate` measures the encrypted branch range; the caller must
     establish $|r|\le B$.
     """
@@ -220,42 +220,44 @@ class CosineDoubleAngle:
         return float(self.input_bound) if self.fuse_input_normalization else 1.0
 
     @property
-    def required_depths(self) -> int:
-        """Count normalization, polynomial-evaluation, and recurrence depths."""
+    def consumed_levels(self) -> int:
+        """Count normalization, polynomial-evaluation, and recurrence levels."""
 
         return (
             int(not self.fuse_input_normalization)
-            + self.polynomial_plan.required_depths(self.polynomial)
+            + self.polynomial_plan.consumed_levels(self.polynomial)
             + self.double_angle_iterations
         )
 
-    def relinearization_depths(
-        self, *, input_depth: int = 0
+    def relinearization_levels(
+        self, *, input_level: int
     ) -> tuple[int, ...] | None:
         """Compose normalization, polynomial products and double-angle products."""
-        declare = getattr(self.polynomial_plan, "relinearization_depths", None)
+        declare = getattr(self.polynomial_plan, "relinearization_levels", None)
         if not callable(declare):
             return None
-        polynomial_start = input_depth + int(not self.fuse_input_normalization)
-        depths = cast(
+        polynomial_start = input_level - int(not self.fuse_input_normalization)
+        levels = cast(
             tuple[int, ...] | None,
-            declare(self.polynomial, input_depth=polynomial_start),
+            declare(self.polynomial, input_level=polynomial_start),
         )
-        if depths is None:
+        if levels is None:
             return None
         recurrence_start = (
             polynomial_start
-            + self.polynomial_plan.required_depths(self.polynomial)
+            - self.polynomial_plan.consumed_levels(self.polynomial)
         )
         return tuple(
             sorted(
-                set(depths)
+                set(levels)
                 | set(
                     range(
                         recurrence_start,
-                        recurrence_start + self.double_angle_iterations,
+                        recurrence_start - self.double_angle_iterations,
+                        -1,
                     )
-                )
+                ),
+                reverse=True,
             )
         )
 
@@ -272,12 +274,12 @@ class CosineDoubleAngle:
         r"""Evaluate $\rho_B$ homomorphically under the class coordinate convention.
 
         With non-fused normalization the input represents raw $r$ and the first
-        depth computes $x=r/B$. With fused normalization it already represents
+        rescale computes $x=r/B$. With fused normalization it already represents
         $x$. Each recurrence iteration squares and relinearizes the current
         ciphertext, rescales once, doubles it by addition, and subtracts
         the stage constant. The output represents
-        $\rho_B(x)=\sin(\pi r)/\pi$ at
-        `ciphertext.depth + required_depths`.
+        $\rho_B(x)=\sin(\pi r)/\pi$ ``consumed_levels`` levels
+        after the input basis.
         Input storage is not mutated or aliased by the result.
         """
 

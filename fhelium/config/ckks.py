@@ -1,12 +1,12 @@
-"""Define CKKS parameter presets and the validated configuration model."""
+"""Define the CKKS ring, prime pool, modulus chain and parameter presets."""
 
 import math
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from fractions import Fraction
-from collections.abc import Mapping
 from enum import Enum
+from fractions import Fraction
 from functools import cached_property
-from typing import Any, cast
+from typing import Any
 
 import torch
 
@@ -14,111 +14,282 @@ from fhelium._version import __version__
 from fhelium.config.security import (
     SecurityAssessment,
     _lookup_maximum_modulus_bits,
-    assess_config_security,
+    assess_parameter_security,
 )
 from fhelium.errors import (
+    ChainEndError,
     SecurityBudgetExceededError,
     SecurityParametersUnsupportedError,
 )
 from fhelium.native.wrapper import ckks_ops
 
+Basis = tuple[int, ...]
+"""Increasing prime ids of the prime pool; row ``j`` of a value on the basis is modulo ``primes[basis[j]]``."""
+
 
 class Preset(Enum):
     """Built-in CKKS parameter presets.
 
-    Each member name records the complex slot capacity, the maximum-depth
-    default scale bits, and the maximum public depth. Every preset uses NTT
-    primes below $2^{30}$, so the Engine selects int32 residues for it; the
-    Q order and depth bases follow the rescale-ratio construction described
-    by :class:`CkksConfig`. A ``-bootN`` suffix marks a chain whose first 16
-    depths form the segment consumed by the ``"3/38"`` bootstrap profile of
-    :func:`fhelium.bootstrap.plan`, leaving ``N`` application depths after a
-    refresh. Its Q primes outside the application chain have about 25, 28 and
-    30 bits, and the P directory holds every remaining prime below $2^{30}$
-    that fits the security budget; key layouts take their auxiliary primes
-    from P and from Q primes inactive at the source depth. All presets select
-    the 128-bit classical security
-    category, Gaussian error standard deviation 3.19, and uniform-ternary
-    secret sampling. :meth:`CkksConfig.parse` accepts keyword overrides when an
-    application needs a derived configuration.
+    Each member name records the complex slot capacity, the default scale bits of level 0, and the maximum level of the chain. Every preset uses NTT primes below $2^{30}$, so the Engine selects int32 residues for it; the chain bases follow the rescale-ratio construction described by :class:`ModulusChain`. A ``-bootN`` suffix marks a chain whose highest 16 levels form the segment consumed by the ``"3/38"`` bootstrap profile of :func:`fhelium.bootstrap.plan`, leaving ``N`` application rescales after a refresh. Its chain primes outside the application segment have about 25, 28 and 30 bits, and the pool lists after the chain primes every remaining prime below $2^{30}$ that fits the security budget; key layouts take their auxiliary primes from the pool primes outside the source basis. All presets select the 128-bit classical security category, Gaussian error standard deviation 3.19, and uniform-ternary secret sampling. :meth:`CkksParameters.parse` accepts keyword overrides when an application needs a derived configuration.
     """
 
-    slots8192_scale30_depth9 = "slots8192-scale30-depth9"
-    slots8192_scale40_depth7 = "slots8192-scale40-depth7"
-    slots8192_scale50_depth5 = "slots8192-scale50-depth5"
-    slots16384_scale30_depth22 = "slots16384-scale30-depth22"
-    slots16384_scale40_depth16 = "slots16384-scale40-depth16"
-    slots16384_scale50_depth11 = "slots16384-scale50-depth11"
-    slots32768_scale30_depth46 = "slots32768-scale30-depth46"
-    slots32768_scale40_depth34 = "slots32768-scale40-depth34"
-    slots32768_scale50_depth27 = "slots32768-scale50-depth27"
-    slots65536_scale30_depth100 = "slots65536-scale30-depth100"
-    slots65536_scale40_depth75 = "slots65536-scale40-depth75"
-    slots65536_scale50_depth55 = "slots65536-scale50-depth55"
-    slots32768_scale40_depth20_boot4 = "slots32768-scale40-depth20-boot4"
-    slots32768_scale40_depth24_boot8 = "slots32768-scale40-depth24-boot8"
-    slots32768_scale40_depth29_boot13 = "slots32768-scale40-depth29-boot13"
-    slots32768_scale50_depth24_boot8 = "slots32768-scale50-depth24-boot8"
-    slots32768_scale50_depth28_boot12 = "slots32768-scale50-depth28-boot12"
+    slots8192_scale30_levels9 = "slots8192-scale30-levels9"
+    slots8192_scale40_levels7 = "slots8192-scale40-levels7"
+    slots8192_scale50_levels5 = "slots8192-scale50-levels5"
+    slots16384_scale30_levels22 = "slots16384-scale30-levels22"
+    slots16384_scale40_levels16 = "slots16384-scale40-levels16"
+    slots16384_scale50_levels11 = "slots16384-scale50-levels11"
+    slots32768_scale30_levels46 = "slots32768-scale30-levels46"
+    slots32768_scale40_levels34 = "slots32768-scale40-levels34"
+    slots32768_scale50_levels27 = "slots32768-scale50-levels27"
+    slots65536_scale30_levels100 = "slots65536-scale30-levels100"
+    slots65536_scale40_levels75 = "slots65536-scale40-levels75"
+    slots65536_scale50_levels55 = "slots65536-scale50-levels55"
+    slots32768_scale40_levels20_boot4 = "slots32768-scale40-levels20-boot4"
+    slots32768_scale40_levels24_boot8 = "slots32768-scale40-levels24-boot8"
+    slots32768_scale40_levels29_boot13 = "slots32768-scale40-levels29-boot13"
+    slots32768_scale50_levels24_boot8 = "slots32768-scale50-levels24-boot8"
+    slots32768_scale50_levels28_boot12 = "slots32768-scale50-levels28-boot12"
 
 
-def _dumped_moduli(
-    value: object,
+def ntt_primes(
+    bits: float,
+    ring_dimension: int,
+    count: int,
     *,
-    name: str,
-    require_nonempty: bool,
+    direction: str = "down",
+    exclude: Sequence[int] = (),
 ) -> tuple[int, ...]:
-    if not isinstance(value, (list, tuple)) or any(
-        type(modulus) is not int for modulus in value
-    ):
-        raise TypeError(
-            f"Serialized CKKS {name} must be a sequence of integers"
+    r"""Return ``count`` primes $q\equiv1\pmod{2N}$ near $t=2^{\mathtt{bits}}$, skipping ``exclude``.
+
+    ``"down"`` returns the largest primes below $t$ in decreasing order, ``"up"`` the smallest primes above $t$ in increasing order, and ``"nearest"`` the primes in increasing distance from $t$, testing the candidate below before the one above at each distance. ``"balanced"`` requires integer ``bits`` and alternates between primes above and below $t$, starting opposite the nearer one, so that the running product of $t/q$ stays near one. Primality uses a deterministic 64-bit Miller–Rabin test, so ``bits`` up to 61 is supported.
+    """
+
+    return tuple(
+        ckks_ops.ntt_primes(
+            float(bits), ring_dimension, count, direction, list(exclude)
         )
-    if require_nonempty and not value:
-        raise ValueError(f"Serialized CKKS {name} must be nonempty")
-    return tuple(value)
+    )
 
 
-def _transition(
-    bases: tuple[tuple[int, ...], ...], source: int, target: int
-) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    source_ids = set(bases[source])
-    target_ids = set(bases[target])
+def _transition(source: Basis, target: Basis) -> tuple[Basis, Basis]:
+    target_ids = set(target)
+    source_ids = set(source)
     return (
-        tuple(i for i in bases[source] if i not in target_ids),
-        tuple(i for i in bases[target] if i not in source_ids),
+        tuple(i for i in source if i not in target_ids),
+        tuple(i for i in target if i not in source_ids),
     )
 
 
 def balanced_scales(
-    q_moduli: tuple[int, ...],
-    q_bases: tuple[tuple[int, ...], ...],
+    primes: Sequence[int],
+    bases: Sequence[Basis],
     final_scale: float,
 ) -> tuple[float, ...]:
-    r"""Return the default scale of every depth for one Q chain.
+    r"""Return the default scale of every basis of a chain.
 
-    With $\rho_d=D_d/R_d$ the rescale ratio from depth $d$ to $d+1$, the
-    maximum depth uses ``final_scale`` and every earlier depth uses
-    $\Delta_d=\sqrt{\Delta_{d+1}\rho_d}$, so that the rescaled product of
-    two depth-$d$ default-scale values has scale $\Delta_{d+1}$.
+    With $\rho_i=D_i/R_i$ the rescale ratio from level $i$ to $i-1$, level 0 uses ``final_scale`` and every higher level uses $\Delta_i=\sqrt{\Delta_{i-1}\rho_i}$, so the rescaled product of two values at the default scale of level $i$ has scale $\Delta_{i-1}$.
     """
 
     scales = [float(final_scale)]
-    for depth in range(len(q_bases) - 2, -1, -1):
-        dropped, restored = _transition(q_bases, depth, depth + 1)
+    for index in range(1, len(bases)):
+        dropped, restored = _transition(bases[index], bases[index - 1])
         ratio = Fraction(
-            math.prod(q_moduli[i] for i in dropped),
-            math.prod(q_moduli[i] for i in restored),
+            math.prod(primes[i] for i in dropped),
+            math.prod(primes[i] for i in restored),
         )
         scales.append(math.sqrt(scales[-1] * float(ratio)))
-    return tuple(reversed(scales))
+    return tuple(scales)
+
+
+@dataclass(frozen=True)
+class Ring:
+    r"""CKKS ring and noise parameters.
+
+    CKKS acts on $R=\mathbb{Z}[X]/(X^N+1)$ with $N=2^{\mathtt{logN}}$; the $N/2$ slots follow the powers of the Galois generator 5 modulo $2N$. Encryption and key generation sample errors from a discrete Gaussian of standard deviation ``sigma`` and secrets from the uniform ternary distribution. ``security_bits`` selects the row of the built-in security table that bounds the product of the prime pool; ``enforce_security_budget=False`` lets an Engine accept a pool above that bound.
+    """
+
+    logN: int
+    sigma: float = 3.19
+    security_bits: int = 128
+    enforce_security_budget: bool = True
+
+    def __post_init__(self) -> None:
+        if type(self.logN) is not int or self.logN < 1:
+            raise ValueError("logN must be a positive integer")
+        sigma = float(self.sigma)
+        if not math.isfinite(sigma) or sigma <= 0.0:
+            raise ValueError("sigma must be positive and finite")
+        object.__setattr__(self, "sigma", sigma)
+        if type(self.security_bits) is not int or self.security_bits <= 0:
+            raise ValueError("security_bits must be a positive integer")
+
+    @property
+    def N(self) -> int:
+        """Polynomial ring dimension."""
+
+        return 1 << self.logN
+
+    @property
+    def num_slots(self) -> int:
+        """Number of complex CKKS slots, $N/2$."""
+
+        return self.N // 2
+
+
+class ModulusChain:
+    r"""Bases of a prime pool ordered by remaining level, with a default scale per basis.
+
+    ``bases[i]`` is the basis at level ``i``, an increasing tuple of prime ids. Level 0 is terminal; ``bases[-1]`` is the full-chain basis. A rescale from basis $B_i$ to $B_{i-1}$ drops $D_i=B_i\setminus B_{i-1}$, restores $R_i=B_{i-1}\setminus B_i$, and divides every coefficient and the actual scale by $\rho_i=D_i/R_i$; every transition drops at least one prime, and a prime may leave a basis and return later. The chain is the default rescale route of Eager values and the source of default key layouts; a value may also hold a basis outside the chain. ``scales[i]`` is the scale of values created on ``bases[i]`` without a scale. ``auxiliary[i]``, when given, lists the auxiliary primes of the default key layout of ``bases[i]``; otherwise :meth:`CkksParameters.key_layout` plans them.
+    """
+
+    def __init__(
+        self,
+        bases: Sequence[Sequence[int]],
+        scales: Sequence[float],
+        auxiliary: Sequence[Sequence[int]] | None = None,
+    ) -> None:
+        checked = []
+        for basis in bases:
+            basis = tuple(basis)
+            if (
+                not basis
+                or any(type(i) is not int for i in basis)
+                or basis[0] < 0
+                or any(a >= b for a, b in zip(basis, basis[1:]))
+            ):
+                raise ValueError(
+                    "chain bases must be nonempty increasing prime ids"
+                )
+            checked.append(basis)
+        if not checked:
+            raise ValueError("a modulus chain needs at least one basis")
+        for source, target in zip(checked[1:], checked):
+            if not _transition(source, target)[0]:
+                raise ValueError("every rescale must drop at least one prime")
+        if len(scales) != len(checked):
+            raise ValueError("scales must contain one scale per basis")
+        scale_values = tuple(float(scale) for scale in scales)
+        if any(not math.isfinite(s) or s <= 0.0 for s in scale_values):
+            raise ValueError("scales must be positive and finite")
+        if auxiliary is not None and len(auxiliary) != len(checked):
+            raise ValueError("auxiliary must list primes for every basis")
+        self.bases: tuple[Basis, ...] = tuple(checked)
+        self.scales = scale_values
+        self.auxiliary = (
+            None
+            if auxiliary is None
+            else tuple(tuple(primes) for primes in auxiliary)
+        )
+        self._levels = {basis: i for i, basis in enumerate(self.bases)}
+
+    @classmethod
+    def suffixes(
+        cls, group_sizes: Sequence[int], scale: float
+    ) -> "ModulusChain":
+        """Chain over prime ids ``0..sum(group_sizes)-1`` whose level ``i`` retains the final ``i + 1`` groups; every basis uses ``scale``."""
+
+        total = sum(group_sizes)
+        starts = [0]
+        for size in group_sizes[:-1]:
+            starts.append(starts[-1] + size)
+        return cls(
+            tuple(tuple(range(start, total)) for start in reversed(starts)),
+            (float(scale),) * len(group_sizes),
+        )
+
+    def __len__(self) -> int:
+        return len(self.bases)
+
+    def __getitem__(self, level: int) -> Basis:
+        return self.bases[level]
+
+    def __iter__(self) -> Iterator[Basis]:
+        return iter(self.bases)
+
+    def __contains__(self, basis: object) -> bool:
+        return basis in self._levels
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, ModulusChain)
+            and self.bases == other.bases
+            and self.scales == other.scales
+            and self.auxiliary == other.auxiliary
+        )
+
+    def __hash__(self) -> int:
+        return hash((self.bases, self.scales, self.auxiliary))
+
+    def level(self, basis: Sequence[int]) -> int:
+        """Remaining level of ``basis`` on the chain; :class:`ValueError` when it is not a chain basis."""
+
+        level = self._levels.get(tuple(basis))
+        if level is None:
+            raise ValueError(f"basis {tuple(basis)} is not on the chain")
+        return level
+
+    def scale(self, basis: Sequence[int]) -> float:
+        """Default scale of a chain basis."""
+
+        return self.scales[self.level(basis)]
+
+    def next(self, basis: Sequence[int]) -> Basis:
+        """The chain basis after ``basis``; :class:`ChainEndError` at the chain end or off the chain."""
+
+        level = self._levels.get(tuple(basis))
+        if level is None or level == 0:
+            raise ChainEndError(prime_ids=tuple(basis))
+        return self.bases[level - 1]
+
+    @cached_property
+    def prime_ids(self) -> Basis:
+        """Increasing ids of every prime of a chain basis."""
+
+        return tuple(sorted(set().union(*self.bases)))
+
+    @cached_property
+    def is_suffix_chain(self) -> bool:
+        """Whether every basis is a suffix of the chain primes, so no rescale restores primes."""
+
+        ids = self.prime_ids
+        return all(
+            basis == ids[len(ids) - len(basis) :] for basis in self.bases
+        )
+
+    def dumps(self) -> dict[str, object]:
+        record: dict[str, object] = {
+            "bases": [list(basis) for basis in self.bases],
+            "scales": list(self.scales),
+        }
+        if self.auxiliary is not None:
+            record["auxiliary"] = [list(primes) for primes in self.auxiliary]
+        return record
+
+    def __repr__(self) -> str:
+        auxiliary = (
+            "" if self.auxiliary is None else f", auxiliary={self.auxiliary!r}"
+        )
+        return f"ModulusChain(bases={self.bases!r}, scales={self.scales!r}{auxiliary})"
+
+
+@dataclass(frozen=True)
+class KeyLayout:
+    r"""Rows of a hybrid key-switching key for the source basis $B$.
+
+    ``source_ids`` lists $B$, ``auxiliary_ids`` the auxiliary primes of $P$, and ``digit_prime_ids`` consecutive runs of $B$ whose products are below $P$.
+    """
+
+    source_ids: Basis
+    auxiliary_ids: Basis
+    digit_prime_ids: tuple[Basis, ...]
 
 
 def _preset_parameters(preset: Preset) -> dict[str, object]:
-    """Resolve a preset to its Q and P prime values with libfhelium."""
+    """Resolve a preset to its ring, prime pool and chain with libfhelium."""
 
-    log_n, q_moduli, basis_rows, basis_sizes, scales, p_moduli = (
-        ckks_ops.preset_parameters(preset.value)
+    log_n, primes, basis_rows, basis_sizes, scales = ckks_ops.preset_parameters(
+        preset.value
     )
     bases = []
     start = 0
@@ -126,299 +297,136 @@ def _preset_parameters(preset: Preset) -> dict[str, object]:
         bases.append(tuple(basis_rows[start : start + size]))
         start += size
     return {
-        "q_moduli": tuple(q_moduli),
-        "q_bases": tuple(bases),
-        "scales": tuple(scales),
-        "p_moduli": tuple(p_moduli),
-        "logN": log_n,
+        "ring": Ring(logN=log_n),
+        "primes": tuple(primes),
+        "chain": ModulusChain(bases, scales),
     }
 
 
-@dataclass(frozen=True)
-class KeyLayout:
-    r"""Rows of a hybrid key-switching key whose source basis is $B_d$.
+class CkksParameters:
+    r"""Immutable CKKS parameters: a :class:`Ring`, an ordered prime pool and a :class:`ModulusChain` on it.
 
-    ``q_prime_ids`` lists $B_d$, ``p_prime_ids`` the auxiliary primes of
-    $P_d$, and ``digit_prime_ids`` consecutive runs of $B_d$ whose products
-    are below $P_d$.
-    """
-
-    depth: int
-    q_prime_ids: tuple[int, ...]
-    p_prime_ids: tuple[int, ...]
-    digit_prime_ids: tuple[tuple[int, ...], ...]
-
-
-class CkksConfig:
-    r"""Immutable CKKS mathematical and security parameters.
-
-    The configuration defines CKKS over $R=\mathbb{Z}[X]/(X^N+1)$, where $N=2^{\mathtt{logN}}$, together with an ordered Q prime list, the active basis and default scale of every public depth, and the hybrid key-switch modulus P. The $N/2$ slots follow the powers of the Galois generator 5 modulo $2N$.
-
-    ``q_bases[d]`` lists, in increasing order, the ids of the Q primes
-    $B_d$ active at depth ``d``; ``max_depth == len(q_bases) - 1``. Tensor
-    row ``j`` of a depth-``d`` value is modulo ``q_moduli[q_bases[d][j]]``.
-    $B_0$ holds every Q prime. A
-    rescale from depth $d$ to $d+1$ drops $D_d=B_d\setminus B_{d+1}$,
-    restores $R_d=B_{d+1}\setminus B_d$, and divides every coefficient and
-    the actual scale by $\rho_d=D_d/R_d$. A chain whose bases are Q suffixes
-    has $R_d=\varnothing$ and divides by the dropped group product; see
-    :meth:`suffix_chain`. A prime may leave a basis and return at a later
-    depth. Depth identifies the active basis; it does not count
-    multiplications or record how a value reached that basis.
-
-    ``scales[d]`` is the scale used at depth ``d`` when value creation omits a
-    scale; every live plaintext and ciphertext carries its own actual scale.
-    ``p_moduli`` is the catalog of primes reserved for key-switch auxiliary
-    moduli. A key generated without an explicit layout uses all of them as P;
-    a key whose source basis is $B_d$ may instead use any configured prime
-    outside $B_d$. The security budget applies to the product of every
-    configured Q and P prime, which bounds the modulus of every key. The Engine
-    selects the residue dtype and Montgomery radix from the prime values, and
-    each device-local RNS context materializes the corresponding arithmetic
-    tables.
+    Prime id ``i`` names ``primes[i]``; every prime is an NTT prime of the ring, and a value or key holds rows of any subset of the pool. Tensor row ``j`` of a value with ``prime_ids`` $B$ is modulo ``primes[B[j]]``. The security budget applies to the product of the whole pool, which bounds the modulus of every key. A key generated without an explicit layout uses :meth:`key_layout`; a key for source basis $B$ may instead use any pool primes outside $B$. The Engine selects the residue dtype and Montgomery radix from the prime values, and each device-local RNS context materializes the corresponding arithmetic tables.
     """
 
     def __init__(
-        self,
-        *,
-        q_moduli: tuple[int, ...],
-        q_bases: tuple[tuple[int, ...], ...],
-        scales: tuple[float, ...],
-        p_moduli: tuple[int, ...],
-        logN: int,
-        sigma: float = 3.19,
-        security_bits: int = 128,
-        enforce_security_budget: bool = True,
+        self, *, ring: Ring, primes: Sequence[int], chain: ModulusChain
     ) -> None:
-        if type(logN) is not int or logN < 1:
-            raise ValueError("logN must be a positive integer")
-        q = _dumped_moduli(q_moduli, name="q_moduli", require_nonempty=True)
-        if not isinstance(q_bases, (list, tuple)) or not q_bases:
-            raise TypeError("q_bases must be a nonempty sequence")
-        bases = []
-        for basis in q_bases:
-            if (
-                not isinstance(basis, (list, tuple))
-                or not basis
-                or any(type(i) is not int for i in basis)
-                or not 0 <= basis[0]
-                or basis[-1] >= len(q)
-                or any(a >= b for a, b in zip(basis, basis[1:]))
-            ):
-                raise ValueError(
-                    "q_bases entries must be nonempty increasing Q prime ids"
-                )
-            bases.append(tuple(basis))
-        bases_tuple = tuple(bases)
-        if bases_tuple[0] != tuple(range(len(q))):
-            raise ValueError("the depth-0 basis must hold every Q prime")
-        for depth in range(len(bases_tuple) - 1):
-            if not _transition(bases_tuple, depth, depth + 1)[0]:
-                raise ValueError("every rescale must drop at least one Q prime")
-        if not isinstance(scales, (list, tuple)) or len(scales) != len(
-            bases_tuple
+        pool = tuple(primes)
+        if not pool or any(type(q) is not int for q in pool):
+            raise TypeError("primes must be a nonempty sequence of integers")
+        if chain.prime_ids[-1] >= len(pool) or (
+            chain.auxiliary is not None
+            and any(i >= len(pool) for ids in chain.auxiliary for i in ids)
         ):
-            raise ValueError("scales must contain one scale per depth")
-        scale_values = []
-        for scale in scales:
-            if not isinstance(scale, (int, float)) or isinstance(scale, bool):
-                raise TypeError("scales must contain real numbers")
-            scale = float(scale)
-            if not math.isfinite(scale) or scale <= 0.0:
-                raise ValueError("scales must be positive and finite")
-            scale_values.append(scale)
-        special = _dumped_moduli(
-            p_moduli, name="p_moduli", require_nonempty=True
-        )
-        ckks_ops.validate_moduli(logN, list(q + special))
-        if not isinstance(sigma, (int, float)) or isinstance(sigma, bool):
-            raise TypeError("sigma must be a real number")
-        sigma = float(sigma)
-        if not math.isfinite(sigma) or sigma <= 0.0:
-            raise ValueError("sigma must be positive and finite")
-        if type(security_bits) is not int or security_bits <= 0:
-            raise ValueError("security_bits must be a positive integer")
-        if type(enforce_security_budget) is not bool:
-            raise TypeError("enforce_security_budget must be a boolean")
-
-        self.q_moduli = q
-        self.q_bases = bases_tuple
-        self.scales = tuple(scale_values)
-        self.p_moduli = special
-        self.logN = logN
-        self.sigma = sigma
-        self.security_bits = security_bits
-        self.enforce_security_budget = enforce_security_budget
+            raise ValueError("the chain names a prime id outside the pool")
+        ckks_ops.validate_moduli(ring.logN, list(pool))
+        self.ring = ring
+        self.primes = pool
+        self.chain = chain
         self._initialized = True
 
     @classmethod
     def suffix_chain(
         cls,
         *,
-        q_depth_groups: tuple[tuple[int, ...], ...],
+        ring: Ring,
+        groups: Sequence[Sequence[int]],
+        auxiliary: Sequence[int],
         scale: float,
-        p_moduli: tuple[int, ...],
-        logN: int,
-        **options: Any,
-    ) -> "CkksConfig":
-        r"""Build a chain whose depth-$d$ basis is the concatenation of groups ``d:``.
+    ) -> "CkksParameters":
+        r"""Build a chain whose level $i$ holds the primes of the final $i+1$ groups.
 
-        Each rescale drops one group and restores no prime, so it divides by
-        the group product. Every depth uses ``scale`` as its default scale.
+        The pool lists the groups in order, followed by ``auxiliary``. Each rescale drops one group and restores no prime, so it divides by the group product; every basis uses ``scale`` as its default scale.
         """
 
-        if (
-            not isinstance(q_depth_groups, (list, tuple))
-            or any(
-                not isinstance(group, (list, tuple)) or not group
-                for group in q_depth_groups
-            )
-            or not q_depth_groups
-        ):
-            raise TypeError(
-                "q_depth_groups must be a nonempty sequence of prime groups"
-            )
-        q_moduli = tuple(prime for group in q_depth_groups for prime in group)
-        starts = [0]
-        for group in q_depth_groups[:-1]:
-            starts.append(starts[-1] + len(group))
+        groups = tuple(tuple(group) for group in groups)
         return cls(
-            q_moduli=q_moduli,
-            q_bases=tuple(
-                tuple(range(start, len(q_moduli))) for start in starts
-            ),
-            scales=(float(scale),) * len(q_depth_groups),
-            p_moduli=tuple(p_moduli),
-            logN=logN,
-            **options,
-        )
-
-    @classmethod
-    def catalog_suffix_chain(
-        cls,
-        *,
-        logN: int,
-        scale_bits: int,
-        depth: int,
-        p_count: int,
-        p_bits: int = 60,
-        catalog_logN: int | None = None,
-        **options: Any,
-    ) -> "CkksConfig":
-        r"""Build a single-prime suffix chain from the packaged prime catalog.
-
-        Q holds the first ``depth + 1`` catalog primes of ``scale_bits`` bits
-        for ring dimension $2^{\mathtt{catalog\_logN}}$ (default ``logN``), one
-        per depth group, and P holds the first ``p_count`` special primes of
-        ``p_bits`` bits outside Q. Catalog primes of a larger ring dimension
-        satisfy $q\equiv1\pmod{2N}$ for every smaller $N$. Every depth uses
-        the default scale $2^{\mathtt{scale\_bits}}$. Primes of 30 or more bits
-        select int64 residues.
-        """
-
-        ring_dimension = 1 << (logN if catalog_logN is None else catalog_logN)
-        q = ckks_ops.scaling_primes(scale_bits, ring_dimension)[: depth + 1]
-        if len(q) != depth + 1:
-            raise ValueError(
-                f"the prime catalog holds fewer than {depth + 1} "
-                f"{scale_bits}-bit primes for N={ring_dimension}"
-            )
-        p = [
-            prime
-            for prime in ckks_ops.special_primes(p_bits, ring_dimension)
-            if prime not in q
-        ][:p_count]
-        return cls.suffix_chain(
-            q_depth_groups=tuple((prime,) for prime in q),
-            scale=float(2**scale_bits),
-            p_moduli=tuple(p),
-            logN=logN,
-            **options,
+            ring=ring,
+            primes=(*(q for group in groups for q in group), *auxiliary),
+            chain=ModulusChain.suffixes(tuple(map(len, groups)), scale),
         )
 
     def __setattr__(self, name: str, value: object) -> None:
         if self.__dict__.get("_initialized", False):
             raise AttributeError(
-                "CkksConfig is immutable; construct a new config"
+                "CkksParameters is immutable; construct a new parameter set"
             )
         object.__setattr__(self, name, value)
 
     def __delattr__(self, name: str) -> None:
         if self.__dict__.get("_initialized", False):
             raise AttributeError(
-                "CkksConfig is immutable; construct a new config"
+                "CkksParameters is immutable; construct a new parameter set"
             )
         object.__delattr__(self, name)
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, CkksParameters)
+            and self.ring == other.ring
+            and self.primes == other.primes
+            and self.chain == other.chain
+        )
+
+    def __hash__(self) -> int:
+        return hash((self.ring, self.primes, self.chain))
 
     @classmethod
     def parse(
         cls,
         src: Mapping[str, Any] | Preset,
         **overrides: Any,
-    ) -> "CkksConfig":
-        """Resolve a preset or deserialize a CKKS parameter set."""
+    ) -> "CkksParameters":
+        """Resolve a preset or deserialize a CKKS parameter set.
+
+        ``overrides`` replace the ``ring``, ``primes`` or ``chain`` of the source; a mapping as the ``ring`` override replaces only the named ring fields.
+        """
 
         parameters: dict[str, Any]
         if isinstance(src, Preset):
             parameters = _preset_parameters(src)
         else:
-            parameters = dict(src)
-            version = parameters.pop("fhelium_version", None)
+            record = dict(src)
+            version = record.pop("fhelium_version", None)
             if version is not None and version != __version__:
                 raise ValueError(
                     "Serialized CKKS configuration requires FHElium "
                     f"{version}; installed version is {__version__}"
                 )
-        parameters.update(overrides)
-        expected = {
-            "q_moduli",
-            "q_bases",
-            "scales",
-            "p_moduli",
-            "logN",
-            "sigma",
-            "security_bits",
-            "enforce_security_budget",
-        }
-        unexpected = parameters.keys() - expected
+            chain = record["chain"]
+            parameters = {
+                "ring": Ring(**record["ring"]),
+                "primes": tuple(record["primes"]),
+                "chain": ModulusChain(
+                    chain["bases"], chain["scales"], chain.get("auxiliary")
+                ),
+            }
+        unexpected = overrides.keys() - {"ring", "primes", "chain"}
         if unexpected:
-            name = min(unexpected)
-            raise TypeError(f"unexpected keyword argument {name!r}")
-        return cls(
-            q_moduli=cast(tuple[int, ...], tuple(parameters["q_moduli"])),
-            q_bases=cast(
-                tuple[tuple[int, ...], ...],
-                tuple(tuple(basis) for basis in parameters["q_bases"]),
-            ),
-            scales=cast(tuple[float, ...], tuple(parameters["scales"])),
-            p_moduli=cast(tuple[int, ...], tuple(parameters["p_moduli"])),
-            logN=cast(int, parameters["logN"]),
-            sigma=cast(float, parameters.get("sigma", 3.19)),
-            security_bits=cast(int, parameters.get("security_bits", 128)),
-            enforce_security_budget=cast(
-                bool, parameters.get("enforce_security_budget", True)
-            ),
-        )
+            raise TypeError(f"unexpected keyword argument {min(unexpected)!r}")
+        ring = overrides.pop("ring", None)
+        if isinstance(ring, Mapping):
+            ring = Ring(**{**vars(parameters["ring"]), **ring})
+        if ring is not None:
+            parameters["ring"] = ring
+        parameters.update(overrides)
+        return cls(**parameters)
 
     def dumps(self) -> dict[str, object]:
         """Serialize the parameter values and package version into a dictionary."""
 
         return {
             "fhelium_version": __version__,
-            "q_moduli": list(self.q_moduli),
-            "q_bases": [list(basis) for basis in self.q_bases],
-            "scales": list(self.scales),
-            "p_moduli": list(self.p_moduli),
-            "logN": self.logN,
-            "sigma": self.sigma,
-            "security_bits": self.security_bits,
-            "enforce_security_budget": self.enforce_security_budget,
+            "ring": dict(vars(self.ring)),
+            "primes": list(self.primes),
+            "chain": self.chain.dumps(),
         }
 
     def parameter_digest(self, rns_dtype: torch.dtype | None = None) -> str:
         r"""Return a digest of the parameters needed to interpret stored residues.
 
-        The digest is ``"sha256:"`` followed by the SHA-256 of a JSON record of the ring degree $N$, every configured prime $q_i$ in prime-ID order (Q followed by P), the primitive $2N$-th root of unity $\psi_i$ that the NTT evaluates at for each prime, and the residue dtype and Montgomery radix $R=2^r$ that an Engine with ``rns_dtype`` selects (the default selection for ``None``). Two configurations with the same digest give every prime ID, polynomial domain, residue representation and rotation step the same meaning; default scales, depth bases and the secret distribution do not enter the digest. :func:`fhelium.serialization.dumps` records it and :func:`fhelium.serialization.loads` compares it.
+        The digest is ``"sha256:"`` followed by the SHA-256 of a JSON record of the ring degree $N$, every pool prime $q_i$ in prime-id order, the primitive $2N$-th root of unity $\psi_i$ that the NTT evaluates at for each prime, and the residue dtype and Montgomery radix $R=2^r$ that an Engine with ``rns_dtype`` selects (the default selection for ``None``). Two configurations with the same digest give every prime id, polynomial domain, residue representation and rotation step the same meaning; the chain, default scales and the secret distribution do not enter the digest. :func:`fhelium.serialization.dumps` records it and :func:`fhelium.serialization.loads` compares it.
         """
 
         import hashlib
@@ -427,13 +435,13 @@ class CkksConfig:
         from fhelium.backend.rns.format import RnsExecutionFormat
         from fhelium.native.wrapper import ntt_ops
 
-        residue = RnsExecutionFormat.select(self.moduli, rns_dtype)
+        residue = RnsExecutionFormat.select(self.primes, rns_dtype)
         record = {
-            "ring_degree": self.N,
-            "moduli": list(self.moduli),
+            "ring_degree": self.ring.N,
+            "moduli": list(self.primes),
             "ntt_roots": [
-                ntt_ops.negacyclic_root(modulus, self.logN)
-                for modulus in self.moduli
+                ntt_ops.negacyclic_root(modulus, self.ring.logN)
+                for modulus in self.primes
             ],
             "residue_dtype": str(residue.dtype).removeprefix("torch."),
             "montgomery_radix_bits": residue.radix_bits,
@@ -442,187 +450,106 @@ class CkksConfig:
         return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
 
     @cached_property
-    def N(self) -> int:
-        """Polynomial ring dimension."""
+    def spare_prime_ids(self) -> Basis:
+        """Ids of the pool primes outside every chain basis, in pool order."""
 
-        return 1 << self.logN
+        used = set(self.chain.prime_ids)
+        return tuple(i for i in range(len(self.primes)) if i not in used)
 
-    @cached_property
-    def num_slots(self) -> int:
-        """Number of complex CKKS slots, $N/2$."""
+    def moduli_of(self, basis: Sequence[int]) -> tuple[int, ...]:
+        """The primes of ``basis`` in its order."""
 
-        return self.N // 2
+        return tuple(self.primes[i] for i in basis)
 
-    @cached_property
-    def max_depth(self) -> int:
-        """Greatest public CKKS depth represented by this Q chain."""
+    def key_layout(self, basis: Sequence[int]) -> KeyLayout:
+        r"""Return the default key layout for consumers with source basis $B$.
 
-        return len(self.q_bases) - 1
-
-    def _check_depth(self, depth: int) -> None:
-        if type(depth) is not int or not 0 <= depth <= self.max_depth:
-            raise ValueError(f"depth must be in [0, {self.max_depth}]")
-
-    def key_layout(self, depth: int) -> KeyLayout:
-        r"""Return the default key layout for consumers with basis $B_d$.
-
-        The auxiliary primes are the largest configured primes outside
-        $B_d\cup B_{d+1}$, which may include Q primes inactive at depths
-        ``d`` and ``d+1``; excluding $B_{d+1}$ keeps $P_d$ invertible modulo
-        the primes a fused rescale restores. With
-        $q=|B_d|$ auxiliary prime count $p$ and digit count $k$, one key
-        switch lifts and multiplies $k(q+p)$ rows and divides $q+p$ rows by
-        $P_d$; the layout minimizes the row work $(k+1)(q+p)$, then the key
-        rows $k(q+p)$, then $p$. The digits are consecutive runs of $B_d$ that
-        minimize the largest digit product below $P_d$. The product of every
-        configured prime bounds $Q_dP_d$ under the security budget.
+        For a chain basis with listed ``auxiliary`` primes, those primes form $P$. Otherwise $P$ holds the largest pool primes outside $B\cup B'$, where $B'$ is the next chain basis ($\varnothing$ at the chain end and off the chain); excluding $B'$ keeps $P$ invertible modulo the primes a fused rescale restores. With $q=|B|$, auxiliary prime count $p$ and digit count $k$, one key switch lifts and multiplies $k(q+p)$ rows and divides $q+p$ rows by $P$; the planned layout minimizes the row work $(k+1)(q+p)$, then the key rows $k(q+p)$, then $p$. The digits are the greedy number of consecutive runs of $B$ below $P$, split to minimize the largest digit product. The security budget bounds the pool product and therefore $Q_BP$.
         """
 
-        self._check_depth(depth)
+        basis = tuple(basis)
         cache = self.__dict__.setdefault("_key_layouts", {})
-        if depth in cache:
-            return cache[depth]
-        q_ids = self.q_bases[depth]
-        following = self.q_bases[depth + 1] if depth < self.max_depth else ()
-        p_ids, sizes = ckks_ops.plan_key_layout(
-            list(self.moduli), list(q_ids), list(following)
-        )
+        if basis in cache:
+            return cache[basis]
+        level = self.chain.level(basis) if basis in self.chain else None
+        moduli = list(self.primes)
+        if level is not None and self.chain.auxiliary is not None:
+            auxiliary = self.chain.auxiliary[level]
+            sizes = ckks_ops.plan_key_digits(
+                moduli, list(basis), list(auxiliary)
+            )
+        else:
+            following = (
+                self.chain.bases[level - 1]
+                if level is not None and level > 0
+                else ()
+            )
+            auxiliary, sizes = ckks_ops.plan_key_layout(
+                moduli, list(basis), list(following)
+            )
         digits, start = [], 0
         for size in sizes:
-            digits.append(tuple(q_ids[start : start + size]))
+            digits.append(basis[start : start + size])
             start += size
-        layout = KeyLayout(depth, q_ids, tuple(p_ids), tuple(digits))
-        cache[depth] = layout
+        layout = KeyLayout(basis, tuple(auxiliary), tuple(digits))
+        cache[basis] = layout
         return layout
 
-    def depth_remaining(self, depth: int) -> int:
-        """Return the public rescale transitions remaining at ``depth``."""
-
-        self._check_depth(depth)
-        return self.max_depth - depth
-
-    @cached_property
-    def moduli(self) -> tuple[int, ...]:
-        """Complete QP prime sequence used by RNS resources."""
-
-        return self.q_moduli + self.p_moduli
-
-    @cached_property
-    def num_q_primes(self) -> int:
-        """Number of prime rows in the complete Q chain."""
-
-        return len(self.q_moduli)
-
-    @cached_property
-    def num_p_primes(self) -> int:
-        """Number of special-prime rows in P."""
-
-        return len(self.p_moduli)
-
-    @cached_property
-    def total_num_primes(self) -> int:
-        """Number of prime rows in the complete QP basis."""
-
-        return len(self.moduli)
-
-    @cached_property
-    def is_suffix_chain(self) -> bool:
-        """Whether every depth basis is a Q suffix, so no rescale restores primes."""
-
-        return all(
-            basis == tuple(range(basis[0], self.num_q_primes))
-            for basis in self.q_bases
-        )
-
-    @property
-    def suffix_groups(self) -> tuple[tuple[int, ...], ...]:
-        """Return the Q prime groups dropped by successive rescales of a suffix chain."""
-
-        if not self.is_suffix_chain:
-            raise ValueError("Depth groups exist only for suffix chains")
-        starts = [basis[0] for basis in self.q_bases] + [self.num_q_primes]
-        return tuple(
-            self.q_moduli[start:stop] for start, stop in zip(starts, starts[1:])
-        )
-
-    def scale_at(self, depth: int) -> float:
-        """Return the default scale of values created at ``depth``."""
-
-        self._check_depth(depth)
-        return self.scales[depth]
-
-    def q_prime_ids(self, depth: int) -> tuple[int, ...]:
-        """Return the ordered Q prime ids active at ``depth``."""
-
-        self._check_depth(depth)
-        return self.q_bases[depth]
-
-    def active_q_moduli(self, depth: int) -> tuple[int, ...]:
-        """Return the ordered Q primes active at ``depth``."""
-
-        self._check_depth(depth)
-        return tuple(self.q_moduli[i] for i in self.q_bases[depth])
-
-    def is_subbasis(self, source: int, target: int) -> bool:
-        """Whether the basis of depth ``target`` is contained in that of ``source``."""
-
-        self._check_depth(source)
-        self._check_depth(target)
-        return set(self.q_bases[target]) <= set(self.q_bases[source])
-
     def basis_transition(
-        self, source: int, target: int
-    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
-        """Return the dropped and restored Q prime ids from ``source`` to ``target``."""
+        self, source: Sequence[int], target: Sequence[int]
+    ) -> tuple[Basis, Basis]:
+        """Return the dropped and restored prime ids from ``source`` to ``target``."""
 
-        self._check_depth(source)
-        self._check_depth(target)
-        return _transition(self.q_bases, source, target)
+        return _transition(tuple(source), tuple(target))
 
-    def transition_ratio(self, source: int, target: int) -> Fraction:
+    def transition_ratio(
+        self, source: Sequence[int], target: Sequence[int]
+    ) -> Fraction:
         r"""Return $D/R$ for the transition from ``source`` to ``target``."""
 
-        dropped, restored = self.basis_transition(source, target)
+        dropped, restored = _transition(tuple(source), tuple(target))
         return Fraction(
-            math.prod(self.q_moduli[i] for i in dropped),
-            math.prod(self.q_moduli[i] for i in restored),
+            math.prod(self.primes[i] for i in dropped),
+            math.prod(self.primes[i] for i in restored),
         )
 
-    def rescale_divisor(self, depth: int) -> Fraction:
-        r"""Return the rescale ratio $\rho_d=D_d/R_d$ from ``depth`` to ``depth + 1``."""
+    def rescale_divisor(
+        self, source: Sequence[int], target: Sequence[int] | None = None
+    ) -> Fraction:
+        r"""Return the rescale ratio $D/R$ from ``source`` to ``target``, by default the next chain basis."""
 
-        if type(depth) is not int or not 0 <= depth < self.max_depth:
-            raise ValueError(f"rescale depth must be in [0, {self.max_depth})")
-        return self.transition_ratio(depth, depth + 1)
+        if target is None:
+            target = self.chain.next(source)
+        return self.transition_ratio(source, target)
 
     @cached_property
     def inverse_ntt_scale(self) -> tuple[int, ...]:
-        r"""Return $N^{-1}\bmod m$ in complete QP prime order."""
+        r"""Return $N^{-1}\bmod q$ for every pool prime."""
 
-        return tuple(pow(self.N, -1, modulus) for modulus in self.moduli)
+        return tuple(pow(self.ring.N, -1, modulus) for modulus in self.primes)
 
     @cached_property
     def total_modulus_bits(self) -> int:
-        """Bit width of the complete QP product."""
+        """Bit width of the product of the prime pool."""
 
-        return ckks_ops.modulus_bits(list(self.moduli))
+        return ckks_ops.modulus_bits(list(self.primes))
 
     @cached_property
     def maximum_modulus_bits(self) -> int:
-        """Built-in complete-QP budget for the selected security category."""
+        """Built-in prime-pool budget for the selected security category."""
 
         maximum = _lookup_maximum_modulus_bits(
-            ring_dimension=self.N,
-            target_bits=self.security_bits,
+            ring_dimension=self.ring.N,
+            target_bits=self.ring.security_bits,
             secret_distribution="ternary",
-            error_stddev=self.sigma,
+            error_stddev=self.ring.sigma,
         )
         if maximum is None:
             raise SecurityParametersUnsupportedError(
-                ring_dimension=self.N,
-                target_bits=self.security_bits,
+                ring_dimension=self.ring.N,
+                target_bits=self.ring.security_bits,
                 secret_distribution="ternary",
-                error_stddev=self.sigma,
+                error_stddev=self.ring.sigma,
                 reason=(
                     "No built-in budget matches this configuration; see the "
                     "security guide for external assessment requirements."
@@ -632,20 +559,20 @@ class CkksConfig:
 
     @cached_property
     def security_assessment(self) -> SecurityAssessment:
-        """Return the built-in assessment of the complete QP product."""
+        """Return the built-in assessment of the prime-pool product."""
 
-        return assess_config_security(self)
+        return assess_parameter_security(self)
 
     def validate_security_budget(self) -> SecurityAssessment:
-        """Require the complete QP product to meet the configured budget."""
+        """Require the prime-pool product to meet the configured budget."""
 
         assessment = self.security_assessment
         if assessment.status == "unsupported":
             raise SecurityParametersUnsupportedError(
-                ring_dimension=self.N,
-                target_bits=self.security_bits,
+                ring_dimension=self.ring.N,
+                target_bits=self.ring.security_bits,
                 secret_distribution="ternary",
-                error_stddev=self.sigma,
+                error_stddev=self.ring.sigma,
                 reason=assessment.reason
                 or "No built-in budget matches this configuration.",
             )
@@ -656,8 +583,7 @@ class CkksConfig:
                     "A below-budget assessment must report its table budget"
                 )
             raise SecurityBudgetExceededError(
-                ring_dimension=self.N,
-                max_depth=self.max_depth,
+                ring_dimension=self.ring.N,
                 maximum_modulus_bits=maximum,
                 requested_modulus_bits=assessment.modulus_bits,
             )
@@ -665,14 +591,8 @@ class CkksConfig:
 
     def __repr__(self) -> str:
         return (
-            "CkksConfig("
-            f"q_moduli={self.q_moduli!r}, "
-            f"q_bases={self.q_bases!r}, "
-            f"scales={self.scales!r}, "
-            f"p_moduli={self.p_moduli!r}, "
-            f"logN={self.logN}, sigma={self.sigma!r}, "
-            f"security_bits={self.security_bits}, "
-            f"enforce_security_budget={self.enforce_security_budget})"
+            f"CkksParameters(ring={self.ring!r}, primes={self.primes!r}, "
+            f"chain={self.chain!r})"
         )
 
     def __str__(self) -> str:
@@ -682,14 +602,86 @@ class CkksConfig:
             if assessment.maximum_modulus_bits is not None
             else "unsupported"
         )
+        scales = self.chain.scales
         return (
-            f"CkksConfig(logN={self.logN}, N={self.N}, "
-            f"num_slots={self.num_slots}, max_depth={self.max_depth}, "
-            f"Q_primes={self.num_q_primes}, P_primes={self.num_p_primes}, "
-            f"scale_bits=({math.log2(self.scales[0]):.2f}, "
-            f"{math.log2(self.scales[-1]):.2f}), "
+            f"CkksParameters(logN={self.ring.logN}, N={self.ring.N}, "
+            f"num_slots={self.ring.num_slots}, levels={len(self.chain) - 1}, "
+            f"primes={len(self.primes)}, "
+            f"chain_primes={len(self.chain.prime_ids)}, "
+            f"scale_bits=({math.log2(scales[0]):.2f}, "
+            f"{math.log2(scales[-1]):.2f}), "
             f"total_modulus_bits={self.total_modulus_bits}, "
-            f"maximum_modulus_bits={maximum}, sigma={self.sigma}, "
-            f"security_bits={self.security_bits}, "
-            f"enforce_security_budget={self.enforce_security_budget})"
+            f"maximum_modulus_bits={maximum}, sigma={self.ring.sigma}, "
+            f"security_bits={self.ring.security_bits}, "
+            f"enforce_security_budget={self.ring.enforce_security_budget})"
         )
+
+
+def _group_widths(item: float | Sequence[float], max_prime_bits: float):
+    if isinstance(item, (int, float)):
+        count = math.ceil(item / max_prime_bits)
+        return (item / count,) * count
+    return tuple(item)
+
+
+def assemble_chain(
+    *,
+    ring: Ring,
+    rescales: Sequence[float | Sequence[float]],
+    terminal: float | Sequence[float],
+    auxiliary: tuple[int, float],
+    bootstrap: Sequence[Sequence[float]] = (),
+    scale: float,
+    max_prime_bits: float = 61,
+    prime_logN: int | None = None,
+) -> CkksParameters:
+    r"""Assemble a suffix chain from the bit widths of its rescales.
+
+    The chain drops, in order, the ``bootstrap`` groups and then the ``rescales`` groups, and ends with the ``terminal`` basis, which bounds the headroom left after the last rescale. Each group is either a ratio in bits, split into the fewest primes of at most ``max_prime_bits`` bits of equal width, or a sequence of prime widths. Primes of one integer width are drawn in chain order from :func:`ntt_primes` with ``direction="balanced"``, and primes of a fractional width with ``direction="nearest"``; ``auxiliary=(count, bits)`` appends ``count`` primes from ``direction="down"`` outside the chain. Primes are searched for ring dimension $2^{\mathtt{prime\_logN}}$ (default ``ring.logN``); primes for a larger ring also satisfy $q\equiv1\pmod{2N}$ of every smaller ring. Every basis uses ``scale`` as its default scale.
+    """
+
+    groups = [
+        _group_widths(item, max_prime_bits)
+        for item in (*bootstrap, *rescales, terminal)
+    ]
+    ring_dimension = 1 << (ring.logN if prime_logN is None else prime_logN)
+    widths = [width for group in groups for width in group]
+    supply: dict[float, list[int]] = {}
+    used: list[int] = []
+    for width in dict.fromkeys(widths):
+        integral = float(width).is_integer()
+        found = ntt_primes(
+            width,
+            ring_dimension,
+            widths.count(width),
+            direction="balanced" if integral else "nearest",
+            exclude=used,
+        )
+        supply[width] = list(found)
+        used.extend(found)
+    chain_primes = [supply[width].pop(0) for width in widths]
+    count, bits = auxiliary
+    extra = ntt_primes(
+        bits, ring_dimension, count, direction="down", exclude=chain_primes
+    )
+    start = 0
+    grouped = []
+    for group in groups:
+        grouped.append(chain_primes[start : start + len(group)])
+        start += len(group)
+    return CkksParameters.suffix_chain(
+        ring=ring, groups=grouped, auxiliary=extra, scale=scale
+    )
+
+
+__all__ = [
+    "Basis",
+    "CkksParameters",
+    "KeyLayout",
+    "ModulusChain",
+    "Preset",
+    "Ring",
+    "assemble_chain",
+    "balanced_scales",
+    "ntt_primes",
+]

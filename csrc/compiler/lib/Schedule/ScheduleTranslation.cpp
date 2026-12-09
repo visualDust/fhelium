@@ -106,8 +106,12 @@ class Translator {
     return int64_t(s.objects.size()) - 1;
   }
 
+  // The program step of the operation being translated.
+  int64_t step = -1;
+
   void emit(Op op, std::vector<schedule::Item> args = {}) {
     s.instructions.push_back({op, std::move(args)});
+    s.instructions.back().step = step;
   }
 
   static schedule::Item V(int64_t v) { return schedule::Item::integer(v); }
@@ -223,6 +227,10 @@ class Translator {
       Operation* op = ops[index];
       if (isTerminator(op)) return op;
       int64_t first = s.buffers.size();
+      auto location = dyn_cast<FileLineColLoc>(op->getLoc());
+      step = location && location.getFilename() == "step"
+                 ? int64_t(location.getLine())
+                 : -1;
       operation(op);
       if (!error.empty()) return nullptr;
       for (Value result : op->getResults()) {
@@ -985,8 +993,11 @@ std::string instantiate(MlirOperation moduleOp,
       argumentIds.push_back(index);
     }
   }
+  // Operations of program step k, the k-th call, carry the location
+  // `step:k:0`; translation attributes their instructions to the step.
   size_t position = 0;
-  while (position < count) {
+  for (unsigned step = 0; position < count; ++step) {
+    Location here = FileLineColLoc::get(context, "step", step, 0);
     int64_t fragment = calls[position++];
     int64_t operandCount = calls[position++];
     SmallVector<Value> operands;
@@ -1001,7 +1012,9 @@ std::string instantiate(MlirOperation moduleOp,
       Block& block = body.getBody().front();
       mapping.map(block.getArguments(), operands);
       for (Operation& op : block.without_terminator())
-        builder.clone(op, mapping);
+        builder.clone(op, mapping)->walk([&](Operation* cloned) {
+          cloned->setLoc(here);
+        });
       for (Value value : block.getTerminator()->getOperands())
         yielded.push_back(mapping.lookupOrDefault(value));
       results = yielded;
@@ -1021,14 +1034,14 @@ std::string instantiate(MlirOperation moduleOp,
             actual.getStrides())
           continue;
         Value storage = builder.create<ex::AllocOp>(
-            location,
+            here,
             ex::BufferType::get(context,
                                 "arena",
                                 expected.getSizes(),
                                 expected.getStrides(),
                                 expected.getDtype(),
                                 expected.getDevice()));
-        builder.create<ex::CopyOp>(location, storage, operand);
+        builder.create<ex::CopyOp>(here, storage, operand);
         operand = storage;
       }
       SmallVector<Type> types;
@@ -1042,7 +1055,7 @@ std::string instantiate(MlirOperation moduleOp,
                                             buffer.getDevice()));
       }
       auto call = builder.create<ex::CallScheduleOp>(
-          location,
+          here,
           types,
           FlatSymbolRefAttr::get(callee.getSymNameAttr()),
           builder.getDenseI64ArrayAttr({}),
@@ -1051,14 +1064,14 @@ std::string instantiate(MlirOperation moduleOp,
            llvm::zip(callee.getResultTypes(), call.getOutputs())) {
         auto buffer = cast<ex::BufferType>(type);
         Value storage = builder.create<ex::AllocOp>(
-            location,
+            here,
             ex::BufferType::get(context,
                                 "arena",
                                 buffer.getSizes(),
                                 buffer.getStrides(),
                                 buffer.getDtype(),
                                 buffer.getDevice()));
-        builder.create<ex::CopyOp>(location, storage, returned);
+        builder.create<ex::CopyOp>(here, storage, returned);
         yielded.push_back(storage);
       }
       results = yielded;
@@ -1077,7 +1090,7 @@ std::string instantiate(MlirOperation moduleOp,
       }
       results = builder
                     .create<ex::CallScheduleOp>(
-                        location,
+                        here,
                         types,
                         FlatSymbolRefAttr::get(callee.getSymNameAttr()),
                         DenseI64ArrayAttr(),

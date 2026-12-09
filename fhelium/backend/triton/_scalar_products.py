@@ -26,7 +26,6 @@ CUDA cores and reduce after every four terms.
 
 from __future__ import annotations
 
-from typing import Any
 
 import torch
 import triton
@@ -187,10 +186,6 @@ def _small_scalar_products_kernel(
         )
 
 
-def _kernel_source(name: str) -> Any:
-    return globals()[name]
-
-
 def digit_count(weight_bits: int) -> int:
     """Fewest balanced base-256 digits that represent every $|W|<2^b$, at most four."""
 
@@ -247,11 +242,10 @@ def sum_integer_scalar_products(
         kernel = builder.memo(
             (_small_scalar_products_kernel, grid),
             lambda: PreparedKernel(
-                _small_scalar_products_kernel,
+                ("static", _small_scalar_products_kernel.src),
                 grid,
                 num_warps=4,
                 num_stages=1,
-                source=(_kernel_source, "_small_scalar_products_kernel"),
             ),
         )
         with torch.cuda.device(x.device):
@@ -274,11 +268,10 @@ def sum_integer_scalar_products(
     kernel = builder.memo(
         (_scalar_products_kernel, grid),
         lambda: PreparedKernel(
-            _scalar_products_kernel,
+            ("static", _scalar_products_kernel.src),
             grid,
             num_warps=_WARPS,
             num_stages=_STAGES,
-            source=(_kernel_source, "_scalar_products_kernel"),
         ),
     )
     with torch.cuda.device(x.device):

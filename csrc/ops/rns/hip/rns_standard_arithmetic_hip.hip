@@ -9,11 +9,11 @@ namespace {
 
 enum class StandardBinaryOperation : int { kAdd, kSubtract, kNegate };
 
-template <typename scalar_t, StandardBinaryOperation operation>
+template <typename scalar_t, StandardBinaryOperation operation, typename offsets_t>
 __global__ void rns_standard_binary_kernel(
-    RnsRowsAccessor32<scalar_t> out,
-    const RnsRowsAccessor32<scalar_t> lhs,
-    const RnsRowsAccessor32<scalar_t> rhs,
+    RnsRowsAccessor32<scalar_t, offsets_t> out,
+    const RnsRowsAccessor32<scalar_t, offsets_t> lhs,
+    const RnsRowsAccessor32<scalar_t, offsets_t> rhs,
     const HipTensorAccessor32<scalar_t, 2> params) {
   const int row = blockIdx.x;
   const int coefficient = blockIdx.y * blockDim.x + threadIdx.x;
@@ -48,12 +48,16 @@ void launch_standard_binary(const RnsRows& out,
   dim3 grid(lhs.size(1),
             (lhs.size(2) + kHipBlockSize - 1) / kHipBlockSize,
             lhs.size(0));
-  rns_standard_binary_kernel<scalar_t, operation>
-      <<<grid, kHipBlockSize, 0, stream>>>(
-          FHELIUM_RNS_ROWS32(out, scalar_t),
-          FHELIUM_RNS_ROWS32(lhs, scalar_t),
-          FHELIUM_RNS_ROWS32(rhs, scalar_t),
-          FHELIUM_HIP_ACCESSOR32(params, scalar_t, 2));
+  dispatch_rns_rows32<scalar_t>(
+      [&](auto out_view, auto lhs_view, auto rhs_view) {
+        rns_standard_binary_kernel<scalar_t, operation>
+            <<<grid, kHipBlockSize, 0, stream>>>(
+                out_view,
+                lhs_view,
+                rhs_view,
+                FHELIUM_HIP_ACCESSOR32(params, scalar_t, 2));
+      },
+      out, lhs, rhs);
 }
 
 template <StandardBinaryOperation operation>

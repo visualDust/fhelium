@@ -2,7 +2,8 @@
 //
 // Result types follow from operand types and operation attributes through
 // InferTypeOpInterface, so builders compute the same state transitions that
-// Eager applies to its values.
+// Eager applies to its values. Operations that change the prime basis take
+// their target basis and scale from the result type.
 //
 //===----------------------------------------------------------------------===//
 
@@ -50,11 +51,12 @@ def CKKS_EncodeOp : CKKS_RandomOp<"encode"> {
   let description = [{
     $m(X)=\mathrm{RandRound}(\Delta\,\sigma^{-1}(z))$ with $\Delta$ =
     `scale`; leading message axes form the batch shape. The plaintext
-    records `depth` for its later RNS reduction. Depth `-1` leaves placement
-    to depth assignment and scale `0` leaves the scale to scale assignment.
+    records the Q basis `prime_ids` for its later RNS reduction. An empty
+    `prime_ids` leaves placement to basis assignment and scale `0` leaves
+    the scale to scale assignment.
   }];
-  let arguments = (ins AnyRankedTensor:$message, CKKS_ChainAttr:$chain,
-                       I64Attr:$depth, F64Attr:$scale);
+  let arguments = (ins AnyRankedTensor:$message, DenseI64ArrayAttr:$prime_ids,
+                       F64Attr:$scale);
   let results = (outs CKKS_Plaintext:$result);
   let assemblyFormat = "$message attr-dict `:` type($message) `->` type($result)";
 }
@@ -68,8 +70,8 @@ def CKKS_PrepareCompressedOp : CKKS_RandomOp<"prepare_compressed"> {
     result has the `strided_sparse` layout and an `ntt` result the
     `contiguous` layout; residues are Montgomery.
   }];
-  let arguments = (ins AnyRankedTensor:$message, CKKS_ChainAttr:$chain,
-                       I64Attr:$depth, F64Attr:$scale, I64Attr:$unique_count,
+  let arguments = (ins AnyRankedTensor:$message, DenseI64ArrayAttr:$prime_ids,
+                       F64Attr:$scale, I64Attr:$unique_count,
                        DefaultValuedAttr<StrAttr, "\"ntt\"">:$polynomial_domain,
                        DefaultValuedAttr<StrAttr, "\"Q\"">:$modulus_basis);
   let results = (outs CKKS_CompressedPlaintext:$result);
@@ -77,7 +79,7 @@ def CKKS_PrepareCompressedOp : CKKS_RandomOp<"prepare_compressed"> {
 }
 
 def CKKS_ToRnsOp : CKKS_InferOp<"to_rns"> {
-  let summary = "Reduce integer coefficients modulo the Q or QP basis at the plaintext depth";
+  let summary = "Reduce integer coefficients modulo the Q or QP basis of the plaintext";
   let arguments = (ins CKKS_Plaintext:$source,
                        DefaultValuedAttr<StrAttr, "\"Q\"">:$modulus_basis);
   let results = (outs CKKS_Plaintext:$result);
@@ -92,7 +94,7 @@ def CKKS_ToMontgomeryOp : CKKS_InferOp<"to_montgomery"> {
 }
 
 def CKKS_ToStandardOp : CKKS_InferOp<"to_standard"> {
-  let summary = "Map Montgomery residues $rR$ to $r \\bmod q_i$; domain, depth and scale are unchanged";
+  let summary = "Map Montgomery residues $rR$ to $r \\bmod q_i$; domain, basis and scale are unchanged";
   let arguments = (ins CKKS_Plaintext:$source);
   let results = (outs CKKS_Plaintext:$result);
   let assemblyFormat = "$source attr-dict `:` type($source) `->` type($result)";
@@ -209,7 +211,6 @@ def CKKS_MultiplyPlaintextOp : CKKS_InferOp<"multiply_plaintext"> {
   let arguments = (ins CKKS_Ciphertext:$ciphertext, CKKS_AnyPlaintext:$plaintext);
   let results = (outs CKKS_Ciphertext:$result);
   let assemblyFormat = "$ciphertext `,` $plaintext attr-dict `:` type($ciphertext) `,` type($plaintext) `->` type($result)";
-  let hasVerifier = 1;
 }
 
 def CKKS_AddPlaintextOp : CKKS_InferOp<"add_plaintext"> {
@@ -217,7 +218,6 @@ def CKKS_AddPlaintextOp : CKKS_InferOp<"add_plaintext"> {
   let arguments = (ins CKKS_Ciphertext:$ciphertext, CKKS_AnyPlaintext:$plaintext);
   let results = (outs CKKS_Ciphertext:$result);
   let assemblyFormat = "$ciphertext `,` $plaintext attr-dict `:` type($ciphertext) `,` type($plaintext) `->` type($result)";
-  let hasVerifier = 1;
 }
 
 def CKKS_SumPlaintextProductsOp : CKKS_InferOp<"sum_plaintext_products", [AttrSizedOperandSegments]> {
@@ -249,8 +249,8 @@ def CKKS_SumIntegerScalarProductsOp : CKKS_InferOp<"sum_integer_scalar_products"
     ciphertext enumerates the terms along its first batch axis. Every
     component and coefficient of every active prime row computes
     $y_g = \sum_k (W_{gk} \bmod q_i)\, c_k$, in either polynomial domain and
-    residue representation. The terms share depth, rows, domain,
-    representation and component count; depth and these fields are
+    residue representation. The terms share the prime basis, domain,
+    representation and component count; these fields are
     unchanged. The result scale is $\Delta_0$ `weight_scale` for the first
     term's scale $\Delta_0$; a term with another scale $\Delta_k$ carries the
     ratio $\Delta_0/\Delta_k$ in its weights. A 2-D `weights` inserts the
@@ -273,11 +273,13 @@ defvar KeySwitchOptions = (ins
   DefaultValuedAttr<StrAttr, "\"nearest\"">:$moddown_rounding,
   DefaultValuedAttr<StrAttr, "\"exact\"">:$basis_conversion);
 
-def CKKS_RelinearizeOp : CKKS_InferOp<"relinearize"> {
+def CKKS_RelinearizeOp : CKKS_Op<"relinearize"> {
   let summary = "Key-switch the $s^2$ component of a CT3 to a CT2 in `output_domain`";
   let description = [{
-    With `rescale`, the quotient also divides by the next Q group: the
-    result is at depth $d+1$ with $\Delta' = \Delta / \rho_d$.
+    Without `rescale`, the result keeps the source basis and scale. With
+    `rescale`, the quotient also divides by the primes the result basis
+    drops: the result type gives the basis $B'$ and
+    $\Delta' = \Delta / \rho$ for the rescale ratio $\rho = D/R$.
   }];
   let arguments = !con((ins CKKS_Ciphertext:$source, CKKS_Key:$key),
                        KeySwitchOptions,
@@ -314,7 +316,7 @@ def CKKS_SwitchKeyOp : CKKS_InferOp<"switch_key"> {
   let summary = "Hybrid key switch of a CT2 from the key's source secret to its destination secret";
   let description = [{
     For $c_0 + c_1 s_{src}$, the corrections $(d_0, d_1)$ of $c_1$ under
-    $s_{dst}$ give $(c_0 + d_0, d_1)$. Depth and scale are unchanged.
+    $s_{dst}$ give $(c_0 + d_0, d_1)$. Basis and scale are unchanged.
   }];
   let arguments = !con((ins CKKS_Ciphertext:$source, CKKS_Key:$key),
                        KeySwitchOptions);
@@ -330,7 +332,7 @@ def CKKS_ConjugateOp : CKKS_InferOp<"conjugate"> {
   let assemblyFormat = "$source `,` $key attr-dict `:` type($source) `,` type($key) `->` type($result)";
 }
 
-def CKKS_RotationSumOp : CKKS_InferOp<"rotation_sum", [AttrSizedOperandSegments]> {
+def CKKS_RotationSumOp : CKKS_Op<"rotation_sum", [AttrSizedOperandSegments]> {
   let summary = "$\\sum_t \\mathrm{torch.roll}(z_t, s_t)$ with one rounded quotient of the summed key products";
   let description = [{
     Term $t$ rotates `sources[t]` by `steps[t]`; a zero step adds the source
@@ -339,8 +341,9 @@ def CKKS_RotationSumOp : CKKS_InferOp<"rotation_sum", [AttrSizedOperandSegments]
     residues. With key products $v$ over QP and unrotated components $a$
     over Q, the result is $\lfloor (v + P a + h) / P \rfloor$ over Q in
     coefficient/standard residues. With `rescale`, the same quotient also
-    divides by the next Q group: depth $d \to d+1$ and
-    $\Delta' = \Delta / \rho_d$, rounded with `moddown_rounding`.
+    divides by the primes the result basis drops, so that
+    $\Delta' = \Delta / \rho$, rounded with `moddown_rounding`; the result
+    type gives the basis and scale.
   }];
   let arguments = (ins Variadic<CKKS_Ciphertext>:$sources, Variadic<CKKS_Key>:$keys,
                        DenseI64ArrayAttr:$steps,
@@ -365,10 +368,13 @@ def CKKS_StackBatchOp : CKKS_InferOp<"stack_batch"> {
   let assemblyFormat = "`(` $sources `)` attr-dict `:` `(` type($sources) `)` `->` type($result)";
 }
 
-def CKKS_RescaleOp : CKKS_InferOp<"rescale"> {
-  let summary = "Divide by the dropped primes: depth $d \\to d+1$, $\\Delta' = \\Delta / (D/R)$";
+def CKKS_RescaleOp : CKKS_Op<"rescale"> {
+  let summary = "Move to the result basis $B'$ and divide by $D/R$: $\\Delta' = \\Delta R / D$";
   let description = [{
-    `rounding` selects the nearest or floor quotient, as in Eager.
+    $D$ is the product of the source primes outside $B'$ and $R$ the
+    product of the primes of $B'$ outside the source basis; the result type
+    gives $B'$ and $\Delta'$. `rounding` selects the nearest or floor
+    quotient, as in Eager.
   }];
   let arguments = (ins CKKS_Ciphertext:$source,
                        DefaultValuedAttr<StrAttr, "\"nearest\"">:$rounding);
@@ -376,59 +382,46 @@ def CKKS_RescaleOp : CKKS_InferOp<"rescale"> {
   let assemblyFormat = "$source attr-dict `:` type($source) `->` type($result)";
 }
 
-def CKKS_ModSwitchOp : CKKS_InferOp<"mod_switch"> {
-  let summary = "Move to `target_depth`: a row selection when the target basis is a subbasis, otherwise a scaled rescale to the target's default scale";
-  let arguments = (ins CKKS_Ciphertext:$source, I64Attr:$target_depth);
+def CKKS_ModSwitchOp : CKKS_Op<"mod_switch"> {
+  let summary = "Move to the result basis: a row selection when it is a subbasis of the source, otherwise a scaled rescale to the result scale";
+  let arguments = (ins CKKS_Ciphertext:$source);
   let results = (outs CKKS_Ciphertext:$result);
   let assemblyFormat = "$source attr-dict `:` type($source) `->` type($result)";
   let hasFolder = 1;
 }
 
-def CKKS_ModulusRaiseOp : CKKS_InferOp<"modulus_raise"> {
-  let summary = "Centered extension of a coefficient CT2 to the Q basis of `target_depth`";
+def CKKS_ModulusRaiseOp : CKKS_Op<"modulus_raise"> {
+  let summary = "Centered extension of a coefficient CT2 to the result basis";
   let description = [{
     Each component's residues modulo the source product $q$ are lifted to
     the representative in $[-(q-1)/2, (q-1)/2]$ and reduced modulo the
     target primes; the decryption phase gains $q \cdot I$ for an integer
     polynomial $I$. The actual scale is unchanged; the result is a
-    coefficient/standard CT2 at depth `target_depth`.
+    coefficient/standard CT2 on the basis of its type.
   }];
-  let arguments = (ins CKKS_Ciphertext:$source, I64Attr:$target_depth);
+  let arguments = (ins CKKS_Ciphertext:$source);
   let results = (outs CKKS_Ciphertext:$result);
   let assemblyFormat = "$source attr-dict `:` type($source) `->` type($result)";
 }
 
-def CKKS_EncapsulatedModulusRaiseOp : CKKS_InferOp<"encapsulated_modulus_raise"> {
-  let summary = "Switch to the intermediate secret $t$, center-raise, and switch back to $s$ at `target_depth`";
+def CKKS_EncapsulatedModulusRaiseOp : CKKS_Op<"encapsulated_modulus_raise"> {
+  let summary = "Switch to the intermediate secret $t$, center-raise, and switch back to $s$ on the result basis";
   let description = [{
     `low_key` encodes $P_\mathrm{low} E_j s$ under $t$ over the source Q
     primes and `low_p_moduli`; `return_key` encodes $D t$ under $s$ with
     $D = g P_\mathrm{return}$ for guard prime $g$ = `return_prime` over
     [$g$, full Q, `return_p_moduli`]. After the low switch the centered
     components $c_i$ give $(c_0, 0) + \operatorname{Round}(c_1 H / D)$. The
-    actual scale is unchanged; the result is a coefficient/standard CT2 at
-    depth `target_depth`.
+    actual scale is unchanged; the result is a coefficient/standard CT2 on
+    the basis of its type.
   }];
   let arguments = (ins CKKS_Ciphertext:$source, CKKS_Key:$low_key,
-                       CKKS_Key:$return_key, I64Attr:$target_depth,
+                       CKKS_Key:$return_key,
                        DenseI64ArrayAttr:$low_p_moduli, I64Attr:$return_prime,
                        DenseI64ArrayAttr:$return_p_moduli,
                        DefaultValuedAttr<StrAttr, "\"nearest\"">:$moddown_rounding);
   let results = (outs CKKS_Ciphertext:$result);
   let assemblyFormat = "$source `,` $low_key `,` $return_key attr-dict `:` type($source) `,` type($low_key) `,` type($return_key) `->` type($result)";
-}
-
-def CKKS_ConvertChainOp : CKKS_Op<"convert_chain"> {
-  let summary = "Read a ciphertext under another modulus chain whose active moduli are the same";
-  let description = [{
-    The residues are unchanged: the source's Q moduli at its depth equal the
-    result chain's Q moduli at the result depth, in order. Actual scale,
-    domain, residue form, components, basis and batch shape are kept.
-  }];
-  let arguments = (ins CKKS_Ciphertext:$source);
-  let results = (outs CKKS_Ciphertext:$result);
-  let assemblyFormat = "$source attr-dict `:` type($source) `->` type($result)";
-  let hasVerifier = 1;
 }
 
 def CKKS_BootstrapOp : CKKS_Op<"bootstrap", [DeclareOpInterfaceMethods<SymbolUserOpInterface>]> {
@@ -437,9 +430,9 @@ def CKKS_BootstrapOp : CKKS_Op<"bootstrap", [DeclareOpInterfaceMethods<SymbolUse
     `callee` is a private `func.func` from the source ciphertext type to the
     result type that holds the captured algorithm: modulus raising,
     CoeffsToSlots, EvalMod and SlotsToCoeffs over its prepared materials.
-    The result depth, scale and basis are those of the callee result, so the
-    depth transition $d_\mathrm{in} \to d_\mathrm{out}$ with
-    $d_\mathrm{out} < d_\mathrm{in}$ is the callee's. Operations that
+    The result basis and scale are those of the callee result, so the
+    basis transition $B_\mathrm{in} \to B_\mathrm{out}$, which restores
+    primes, is the callee's. Operations that
     bootstrap one prepared plan at one input type share the callee; Backend
     lowering replaces each with a `func.call` of it.
   }];
@@ -485,6 +478,21 @@ def CKKS_TensorCallOp : Op<CKKS_Dialect, "tensor_call"> {
                        StrAttr:$descriptor);
   let results = (outs Variadic<AnyType>:$results);
   let assemblyFormat = "$target `(` $inputs `)` attr-dict `:` functional-type($inputs, $results)";
+}
+
+def CKKS_FromTensorsOp : CKKS_Op<"from_tensors"> {
+  let summary = "Form a ciphertext or plaintext from its storage Tensors";
+  let description = [{
+    The result is the value of the result type whose storage Tensors are the
+    operands, used without copying: `data` of a ciphertext or plaintext, or
+    `data` followed by `implicit_data` of a compressed plaintext. Its prime
+    rows are those of the result's depth and modulus basis. Capture records
+    this operation for values that a function forms from Tensors computed
+    from its arguments, so the value follows the arguments of each call.
+  }];
+  let arguments = (ins Variadic<AnyRankedTensor>:$tensors);
+  let results = (outs CKKS_AnyValue:$result);
+  let assemblyFormat = "`(` $tensors `)` attr-dict `:` functional-type($tensors, $result)";
 }
 
 #endif // FHELIUM_DIALECT_CKKS_OPS

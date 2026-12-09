@@ -55,7 +55,7 @@ A compiled function represents one rank. `fhelium_dist.all_reduce_add_ciphertext
 r = \sum_k v_k \bmod q_i,
 \]
 
-which is CKKS addition of the partials; depth, actual scale, domain, and residue form are those of the operand. With the attribute `root`, a group rank, only that rank's result holds the sum and other ranks receive zeros. The group is a material of type `!fhelium_dist.group` bound to the `ProcessGroup` that the source passes to the collective, or to the default group. `fhelium_memory.transfer` copies a value's payload to a device and memory space.
+which is CKKS addition of the partials; level, actual scale, domain, and residue form are those of the operand. With the attribute `root`, a group rank, only that rank's result holds the sum and other ranks receive zeros. The group is a material of type `!fhelium_dist.group` bound to the `ProcessGroup` that the source passes to the collective, or to the default group. `fhelium_memory.transfer` copies a value's payload to a device and memory space.
 
 Capture records `all_reduce_ciphertext` and `reduce_ciphertext` as this operation; for `reduce_ciphertext`, the destination global rank becomes the group rank `root`. The result replaces the reduced ciphertext, as the Eager collective updates its argument in place. `broadcast_ciphertext` is not captured. Python control flow that reads the rank runs at capture time, so each rank captures its own local arithmetic around the same collectives. FHElium does not verify that ranks issue matching collective sequences; a mismatch deadlocks in the process group as it does in Eager.
 
@@ -108,7 +108,7 @@ Whole-value collectives transmit one complete typed object per logical position:
 - scatter distributes a source sequence of complete ciphertext values;
 - gather and all-gather reconstruct complete values in process-group order.
 
-These are transport operations. They preserve payload bits and value metadata; they do not add ciphertexts, concatenate RNS rows, align depths, or change scale.
+These are transport operations. They preserve payload bits and value metadata; they do not add ciphertexts, concatenate RNS rows, align levels, or change scale.
 
 Receiver allocation follows descriptor device type. A CUDA-described tensor requires a CUDA rank-local device; CPU-described tensors remain CPU tensors. The transfer layer does not silently change the sender's declared device type.
 
@@ -126,7 +126,7 @@ Ciphertext reduce and all-reduce use the same transfer preparation. Their modula
 
 The interface uses `slice_limbs` to select data and its existing `prime_ids`, then reuses typed-value transport. It does not choose a balancing strategy or establish cryptographic provenance. Source-local results remain storage-sharing views; remote results occupy receive storage. `scatter_ciphertexts` transports an already prepared sequence without performing structural slicing.
 
-`gather_ciphertext_limbs` concatenates intervals in group-rank order. It requires matching depth, scale, domain, basis, residue form, component and batch axes, and adjacent prime intervals. The application supplies rows encoded under compatible parameters and keys, including every row required by the next operation. Gather performs no modular addition; ordinary whole-value gather returns separate values rather than concatenating their limbs.
+`gather_ciphertext_limbs` concatenates intervals in group-rank order. It requires matching level, scale, domain, basis, residue form, component and batch axes, and adjacent prime intervals. The application supplies rows encoded under compatible parameters and keys, including every row required by the next operation. Gather performs no modular addition; ordinary whole-value gather returns separate values rather than concatenating their limbs.
 
 ## Ciphertext reductions
 

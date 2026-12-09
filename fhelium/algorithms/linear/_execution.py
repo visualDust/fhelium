@@ -36,12 +36,12 @@ def _rotate_bound_path(
 ) -> Ciphertext:
     r"""Apply the selected primitive sequence for $\operatorname{Rot}_r(c)$.
 
-    Every switch preserves the Q basis, actual scale and depth. The prepared
+    Every switch preserves the Q basis and actual scale. The prepared
     path can use different stored key layouts for its independent switches.
     A zero rotation returns an owning clone.
     """
     normalized = RotationKey.normalize_step(
-        step, ring_dimension=engine.config.N
+        step, ring_dimension=engine.parameters.ring.N
     )
     if normalized == 0:
         return ciphertext.clone()
@@ -79,7 +79,7 @@ def _encode_diagonal(
     transform: LinearTransform,
     offset: int,
     giant: int,
-    depth: int,
+    basis: tuple[int, ...],
     scale: float,
     diagonal: np.ndarray,
 ) -> Plaintext | CompressedPlaintext:
@@ -88,7 +88,7 @@ def _encode_diagonal(
     `diagonal` has CPU axes `[slot]`. After rolling by `-giant`, encoding and
     preparation produce an unbatched tensor with axes `[limb, ntt_index]`,
     engine integral dtype/device, NTT domain, Montgomery residues, Q basis,
-    `prime_ids` for `depth`, and the supplied actual ``scale``. The cached plaintext
+    `prime_ids` equal to ``basis``, and the supplied actual ``scale``. The cached plaintext
     may be returned by identity; callers must treat it as immutable. The input
     NumPy array is not mutated. With ``compress``, a diagonal whose smallest
     power-of-two slot period $u$ is below the slot count is prepared from one
@@ -99,7 +99,7 @@ def _encode_diagonal(
     call that sees the transform through another object reads the same entry.
     """
 
-    cache_key = (device, stage, offset, giant, depth, scale)
+    cache_key = (device, stage, offset, giant, basis, scale)
     plaintext = _cached_constant(cache, cache_key, prepare=prepare_materials)
     if plaintext is not None:
         return plaintext
@@ -118,7 +118,7 @@ def _encode_diagonal(
             torch.as_tensor(
                 values[:period], dtype=torch.complex128, device=device
             ),
-            depth=depth,
+            basis=basis,
             scale=scale,
             device=device,
         )
@@ -126,7 +126,7 @@ def _encode_diagonal(
         plaintext = engine.prepare_plaintext_for_multiplication(
             engine.encode(
                 torch.as_tensor(values, dtype=torch.complex128, device=device),
-                depth=depth,
+                basis=basis,
                 scale=scale,
                 device=device,
             ),
@@ -158,8 +158,8 @@ def _apply_linear_transform(
     r"""Evaluate ordered maps $L_{m-1}\circ\cdots\circ L_0$.
 
     Each stage removes its Q group with product $M_d$. The supplied
-    arithmetic owner chooses plaintext scale $M_d s_{d+1}/\Delta_{in}$,
-    so the resulting actual scale is $s_{d+1}$.
+    arithmetic owner chooses plaintext scale $M_d s_{d-1}/\Delta_{in}$,
+    so the resulting actual scale is $s_{d-1}$.
     Coefficient-domain output keeps two components and the input batch axes;
     its prime rows are the suffix after the dropped group.
     """
@@ -196,7 +196,9 @@ def _apply_linear_transform(
             compress=compress_diagonals,
             prepare_materials=prepare_materials,
             stage=stage,
-            scale=arithmetic.plaintext_scale(result.scale, result.depth),
+            scale=arithmetic.plaintext_scale(
+                result.scale, arithmetic.level(result)
+            ),
             **kwargs,
         )
 
@@ -210,20 +212,37 @@ def _apply_linear_transform(
 
     for index, transform in enumerate(stages):
         stage = (index, transform.name)
-        binding = (*stage, result.depth)
+        binding = (*stage, arithmetic.level(result))
         if prepare_materials:
             assert evaluation_keys is not None
             stage_paths: dict[int, tuple[RotationKey, ...]] = {}
-            for depth, offsets, kind in _stage_rotation_uses(
-                evaluator, transform, result.depth
+            for level, offsets, kind in _stage_rotation_uses(
+                evaluator, transform, arithmetic.level(result)
             ):
                 selected = _select_rotation_paths(
-                    engine, evaluation_keys, depth, offsets, kind, result.device
+                    engine, evaluation_keys, level, offsets, kind, result.device
                 )
                 if selected is None:
-                    raise ValueError(
-                        f"Missing compatible rotation paths for stage {transform.name!r} at depth {depth}: {offsets}"
-                    )
+                    from fhelium.eager._engine import _DECLARING_KEYS
+
+                    if _DECLARING_KEYS.get() is not None:
+                        selected = {
+                            step: (
+                                engine._evaluation_key(
+                                    RotationKey,
+                                    step,
+                                    engine.parameters.chain[
+                                        -1 if level is None else level
+                                    ],
+                                    result.device,
+                                ),
+                            )
+                            for step in offsets
+                        }
+                    else:
+                        raise ValueError(
+                            f"Missing compatible rotation paths for stage {transform.name!r} at level {level}: {offsets}"
+                        )
                 stage_paths.update(selected)
             key_bindings[binding] = stage_paths
         else:

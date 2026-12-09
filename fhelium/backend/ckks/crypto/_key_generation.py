@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from typing import NotRequired, TypeAlias, TypedDict, cast
@@ -9,7 +10,7 @@ from typing import NotRequired, TypeAlias, TypedDict, cast
 
 import torch
 
-from fhelium.config import CkksConfig
+from fhelium.config import CkksParameters
 from fhelium.values import (
     ConjugationKey,
     KeySwitchKey,
@@ -53,7 +54,7 @@ _KeySwitchArguments: TypeAlias = tuple[
     torch.Tensor | None,
     torch.Tensor | None,
 ]
-"""Native key-generation arguments after the secret-key operands: positional ring tables, seed, CDT table, NTT backend, Q rows, digit sizes, P rows, and optional uniform/error samples."""
+"""Native key-generation arguments after the secret-key operands: positional ring tables, seed, CDT table, NTT backend, Q row indices, digit sizes, P row indices, and optional uniform/error samples. Row indices address the resource tables and secret-key tensors, while key metadata carries pool prime ids."""
 
 
 class _KeySwitchKeyLayout(TypedDict):
@@ -69,20 +70,28 @@ class _KeySwitchKeyLayout(TypedDict):
 
 
 def key_switch_key_layout(
-    config: CkksConfig,
+    parameters: CkksParameters,
     rns_layout: RnsLayout,
     *,
-    source_depth: int = 0,
+    source_basis: Sequence[int] | None = None,
     digit_prime_ids: tuple[tuple[int, ...], ...] | None = None,
     p_prime_ids: tuple[int, ...] | None = None,
 ) -> _KeySwitchKeyLayout:
-    """Return the prime rows, digit partition and state of a key-switch key generated at ``source_depth``.
+    """Return the prime rows, digit partition and state of a key-switch key generated for the Q basis ``source_basis`` (the first chain basis when omitted).
 
-    The rows are the Q basis of ``source_depth`` followed by the auxiliary rows ``p_prime_ids`` (by default the configured P basis). Omitted ``digit_prime_ids`` partitions the Q rows into consecutive digits whose products are below the auxiliary product.
+    Omitting both layout arguments uses ``parameters.key_layout(source_basis)``. With a supplied P, omitted digits use consecutive greedy runs below its product; supplied digits with omitted P use the spare primes of the pool.
     """
-    active_q = rns_layout.prime_ids(source_depth)
+    active_q = (
+        parameters.chain[-1] if source_basis is None else tuple(source_basis)
+    )
+    if p_prime_ids is None and digit_prime_ids is None:
+        default = parameters.key_layout(active_q)
+        p_prime_ids, digit_prime_ids = (
+            default.auxiliary_ids,
+            default.digit_prime_ids,
+        )
     selected_p = (
-        rns_layout.chain.p_prime_ids
+        parameters.spare_prime_ids
         if p_prime_ids is None
         else validate_prime_ids(
             p_prime_ids,
@@ -90,17 +99,17 @@ def key_switch_key_layout(
             require_increasing=False,
         )
     )
-    if any(i >= config.total_num_primes for i in selected_p) or set(
+    if any(i >= len(parameters.primes) for i in selected_p) or set(
         selected_p
     ).intersection(active_q):
         raise ValueError(
-            "Key auxiliary rows must be catalog primes outside the source Q basis"
+            "Key auxiliary rows must be pool primes outside the source Q basis"
         )
-    p_moduli = tuple(config.moduli[i] for i in selected_p)
+    p_moduli = tuple(parameters.primes[i] for i in selected_p)
     if digit_prime_ids is None:
         digit_prime_ids = _partition_q_digits(
             active_q,
-            tuple(config.q_moduli[i] for i in active_q),
+            parameters.moduli_of(active_q),
             p_moduli,
         )
     elif (
@@ -121,7 +130,7 @@ def key_switch_key_layout(
 class KeyGenerationResource:
     """Bind context, arithmetic, and random resources for one key device."""
 
-    config: CkksConfig
+    parameters: CkksParameters
     rng: RandomStream
     rns_context: RnsContext
     ntt_context: NttContext
@@ -130,7 +139,7 @@ class KeyGenerationResource:
     )
 
     def __post_init__(self) -> None:
-        if self.rns_context.config != self.config:
+        if self.rns_context.parameters != self.parameters:
             raise ValueError(
                 "Key-generation RNS context differs from its CKKS configuration"
             )
@@ -147,27 +156,30 @@ class KeyGenerationResource:
     def create(
         cls,
         *,
-        config: CkksConfig,
+        parameters: CkksParameters,
         rng: RandomStream,
         rns_context: RnsContext,
         ntt_context: NttContext,
     ) -> KeyGenerationResource:
         """Bind key-generation resources on one concrete context device."""
 
-        return cls(config, rng, rns_context, ntt_context)
+        return cls(parameters, rng, rns_context, ntt_context)
 
-    def for_config(
-        self, config: CkksConfig, *, dtype: torch.dtype | None = None
+    def for_parameters(
+        self, parameters: CkksParameters, *, dtype: torch.dtype | None = None
     ) -> KeyGenerationResource:
         """Prepare another modulus basis on this device and random stream."""
-        if config.N != self.config.N:
+        if parameters.ring.N != self.parameters.ring.N:
             raise ValueError(
                 "Key basis conversion requires the same ring degree"
             )
-        rns = RnsContext(config, device=self.device, dtype=dtype)
+        rns = RnsContext(parameters, device=self.device, dtype=dtype)
         ntt = NttContext(rns, ntt_backend=self.ntt_context.ntt_backend_name)
         return KeyGenerationResource.create(
-            config=config, rng=self.rng, rns_context=rns, ntt_context=ntt
+            parameters=parameters,
+            rng=self.rng,
+            rns_context=rns,
+            ntt_context=ntt,
         )
 
     @property
@@ -220,7 +232,9 @@ class KeyGenerationResource:
             factors = [*p_moduli, *([multiplier] if multiplier != 1 else [])]
             product = rns_ops.product_residues(
                 factors,
-                list(self.config.q_moduli),
+                list(
+                    self.parameters.moduli_of(self.parameters.chain.prime_ids)
+                ),
                 1,
                 True,
                 self.rns_context.dtype,
@@ -236,7 +250,7 @@ class CkksKeyGenerator:
     data is ``[limb, ntt_index]``; public keys are
     ``[key_component, limb, ntt_index]``; key-switch keys are
     ``[key_digit, key_component, limb, ntt_index]``. Returned keys are always
-    NTT/Montgomery/lazy at depth zero in the stated Q or QP basis and own their
+    NTT/Montgomery/lazy at the full-chain basis in the stated Q or QP basis and own their
     payload storage. Local ``digit_index`` is resolved to stable
     ``key_digit_index`` before key tensor indexing. Generated key-switching
     keys carry a seed; ``expand_keys`` selects whether they also hold the
@@ -247,28 +261,26 @@ class CkksKeyGenerator:
         self.expand_keys = expand_keys
 
     @staticmethod
-    def _prime_ids(tensor: torch.Tensor, *, limb_axis: int) -> tuple[int, ...]:
-        return tuple(range(tensor.size(limb_axis)))
-
-    @staticmethod
     def _require_ntt_montgomery_secret_key(
         resources: KeyGenerationResource,
         secret_key: SecretKey,
         *,
         operation: str,
     ) -> None:
-        if secret_key.data.size(-1) != resources.config.N:
+        if secret_key.data.size(-1) != resources.parameters.ring.N:
             raise ValueError(
                 "SecretKey polynomial degree does not match key generator: "
-                f"{secret_key.data.size(-1)} != {resources.config.N}"
+                f"{secret_key.data.size(-1)} != {resources.parameters.ring.N}"
             )
         if secret_key.data.device != resources.device:
             raise ValueError(
                 "SecretKey device does not match key generator: "
                 f"{secret_key.data.device} != {resources.device}"
             )
-        expected_prime_ids = resources.rns_context.rns_layout.prime_ids(
-            0, include_p=secret_key.modulus_basis == "QP"
+        expected_prime_ids = (
+            resources.rns_context.rns_layout.qp_prime_ids
+            if secret_key.modulus_basis == "QP"
+            else resources.rns_context.rns_layout.q_prime_ids
         )
         if secret_key.prime_ids != expected_prime_ids:
             raise ValueError(
@@ -326,7 +338,7 @@ class CkksKeyGenerator:
             resources, secret_key, operation="Secret-key basis conversion"
         )
         if (
-            resources.config.N != target.config.N
+            resources.parameters.ring.N != target.parameters.ring.N
             or resources.device != target.device
         ):
             raise ValueError(
@@ -341,14 +353,14 @@ class CkksKeyGenerator:
         work_source = resources.rns_context
         if work_source.dtype != work_dtype:
             work_source = RnsContext(
-                resources.config, device=resources.device, dtype=work_dtype
+                resources.parameters, device=resources.device, dtype=work_dtype
             )
         work_target = target.rns_context
         if work_target.dtype != work_dtype:
             work_target = RnsContext(
-                target.config, device=target.device, dtype=work_dtype
+                target.parameters, device=target.device, dtype=work_dtype
             )
-        target_ids = target.rns_context.rns_layout.prime_ids(0, include_p=True)
+        target_ids = target.rns_context.rns_layout.qp_prime_ids
         tables = {
             **resources.tables(secret_key.prime_ids, "source"),
             **target.tables(target_ids, "target"),
@@ -361,7 +373,11 @@ class CkksKeyGenerator:
             table_slots("secret_conversion", tables),
             resources.ntt_backend,
         )
-        return SecretKey(data=data, prime_ids=target_ids)
+        return SecretKey(
+            data=data,
+            prime_ids=target_ids,
+            distribution=secret_key.distribution,
+        )
 
     def prepare_secret_key(
         self,
@@ -378,7 +394,7 @@ class CkksKeyGenerator:
         """
         if modulus_basis not in ("Q", "QP"):
             raise ValueError(f"Unsupported modulus_basis: {modulus_basis!r}")
-        if coefficients.shape != (resources.config.N,):
+        if coefficients.shape != (resources.parameters.ring.N,):
             raise ValueError("Secret coefficients must have shape [N]")
         if coefficients.dtype not in (torch.int32, torch.int64):
             raise TypeError("Secret coefficients must use int32 or int64")
@@ -386,11 +402,12 @@ class CkksKeyGenerator:
             raise ValueError(
                 "Secret coefficients and resources must share a device"
             )
-        tables = resources.tables(
-            resources.rns_context.rns_layout.prime_ids(
-                0, include_p=modulus_basis == "QP"
-            )
+        key_rows = (
+            resources.rns_context.rns_layout.qp_prime_ids
+            if modulus_basis == "QP"
+            else resources.rns_context.rns_layout.q_prime_ids
         )
+        tables = resources.tables(key_rows)
         data = ckks_ops.prepare_secret_key(
             coefficients,
             table_slots("ring", tables),
@@ -398,7 +415,7 @@ class CkksKeyGenerator:
         )
         return SecretKey(
             data=data,
-            prime_ids=self._prime_ids(data, limb_axis=0),
+            prime_ids=key_rows,
             polynomial_domain="ntt",
             modulus_basis=modulus_basis,
             residue_representation="montgomery",
@@ -411,7 +428,7 @@ class CkksKeyGenerator:
         modulus_basis: ModulusBasis = "QP",
         hamming_weight: int | None = None,
     ) -> SecretKey:
-        r"""Sample ternary s and return its depth-zero NTT/Montgomery RNS.
+        r"""Sample ternary s and return its full-chain NTT/Montgomery RNS.
 
         With no weight, coefficients are independent uniform {-1,0,1}. A
         supplied h selects an h-element support by the smallest 127-bit
@@ -421,16 +438,17 @@ class CkksKeyGenerator:
         """
         if modulus_basis not in ("Q", "QP"):
             raise ValueError(f"Unsupported modulus_basis: {modulus_basis!r}")
-        n = resources.config.N
+        n = resources.parameters.ring.N
         if hamming_weight is not None and (
             not isinstance(hamming_weight, int) or not 0 <= hamming_weight <= n
         ):
             raise ValueError("hamming_weight must be an integer in [0, N]")
-        tables = resources.tables(
-            resources.rns_context.rns_layout.prime_ids(
-                0, include_p=modulus_basis == "QP"
-            )
+        key_rows = (
+            resources.rns_context.rns_layout.qp_prime_ids
+            if modulus_basis == "QP"
+            else resources.rns_context.rns_layout.q_prime_ids
         )
+        tables = resources.tables(key_rows)
         data = ckks_ops.create_secret_key(
             n,
             table_slots("ring", tables),
@@ -441,10 +459,18 @@ class CkksKeyGenerator:
         advance_(resources.rng.seed)
         return SecretKey(
             data=data,
-            prime_ids=self._prime_ids(data, limb_axis=0),
+            prime_ids=key_rows,
             polynomial_domain="ntt",
             modulus_basis=modulus_basis,
             residue_representation="montgomery",
+            distribution={
+                "name": (
+                    "uniform_ternary"
+                    if hamming_weight is None
+                    else "sparse_ternary"
+                ),
+                "hamming_weight": hamming_weight,
+            },
         )
 
     def create_public_key(
@@ -460,7 +486,7 @@ class CkksKeyGenerator:
         r"""Generate ``(k_0,k_1)`` satisfying $k_0+k_1s=e$ modulo the basis.
 
         Output is integral ``[key_component=2, limb, ntt_index]`` in
-        depth-zero NTT/Montgomery form with Q or QP rows. ``secret_key``
+        full-chain NTT/Montgomery form with Q or QP rows. ``secret_key``
         and optional sampled uniform/error coefficients are read-only and
         never alias the returned stacked tensor. When error coefficients are
         omitted, the generator samples its configured discrete Gaussian.
@@ -486,10 +512,10 @@ class CkksKeyGenerator:
                 operation="Public-key generation",
             )
         if error_coefficients is not None:
-            if error_coefficients.shape != (resources.config.N,):
+            if error_coefficients.shape != (resources.parameters.ring.N,):
                 raise ValueError(
                     "Public-key error coefficients must have shape "
-                    f"[{resources.config.N}]"
+                    f"[{resources.parameters.ring.N}]"
                 )
             if error_coefficients.dtype != resources.rns_context.dtype:
                 raise TypeError(
@@ -499,8 +525,10 @@ class CkksKeyGenerator:
                 raise ValueError(
                     "Public-key error coefficients are on another device"
                 )
-        key_rows = resources.rns_context.rns_layout.prime_ids(
-            0, include_p=include_p
+        key_rows = (
+            resources.rns_context.rns_layout.qp_prime_ids
+            if include_p
+            else resources.rns_context.rns_layout.q_prime_ids
         )
         seed: dict[str, object] = {}
         if uniform_seed is not None:
@@ -510,12 +538,12 @@ class CkksKeyGenerator:
                 )
             rows = seed_rows(uniform_seed.to(resources.device), 1)
             spec = SeedSpec(
-                moduli=tuple(resources.config.moduli[i] for i in key_rows)
+                moduli=tuple(resources.parameters.primes[i] for i in key_rows)
             )
             uniform_component = expand_seed_rows(
                 rows,
                 spec.moduli,
-                resources.config.N,
+                resources.parameters.ring.N,
                 resources.rns_context.dtype,
                 spec.rounds,
             )[0]
@@ -536,7 +564,7 @@ class CkksKeyGenerator:
         )
         return PublicKey(
             data=public_key_data,
-            prime_ids=self._prime_ids(public_key_data, limb_axis=1),
+            prime_ids=key_rows,
             polynomial_domain="ntt",
             modulus_basis=modulus_basis,
             residue_representation="montgomery",
@@ -547,7 +575,7 @@ class CkksKeyGenerator:
         self,
         resources: KeyGenerationResource,
         *,
-        source_depth: int,
+        source_basis: Sequence[int] | None,
         digit_prime_ids: tuple[tuple[int, ...], ...] | None,
         p_prime_ids: tuple[int, ...] | None,
         source_multiplier: int,
@@ -560,26 +588,27 @@ class CkksKeyGenerator:
         A ``uniform_seed`` ``[5]`` becomes the digits' uniform components on the key rows and the seed of the returned layout.
         """
         metadata = key_switch_key_layout(
-            resources.config,
+            resources.parameters,
             resources.rns_context.rns_layout,
-            source_depth=source_depth,
+            source_basis=source_basis,
             digit_prime_ids=digit_prime_ids,
             p_prime_ids=p_prime_ids,
         )
         digit_prime_ids = metadata["digit_prime_ids"]
-        active_q = resources.rns_context.rns_layout.prime_ids(source_depth)
-        selected_p = metadata["prime_ids"][len(active_q) :]
-        p_moduli = tuple(resources.config.moduli[i] for i in selected_p)
+        active_q_count = sum(map(len, digit_prime_ids))
+        selected_p = metadata["prime_ids"][active_q_count:]
+        active_q = tuple(metadata["prime_ids"][:active_q_count])
+        p_moduli = tuple(resources.parameters.primes[i] for i in selected_p)
         if (
             error_coefficients_by_key_digit is not None
             and error_coefficients_by_key_digit.shape
-            != (len(digit_prime_ids), resources.config.N)
+            != (len(digit_prime_ids), resources.parameters.ring.N)
         ):
             raise ValueError(
                 "Key-switch error coefficients must have shape "
-                f"[{len(digit_prime_ids)}, {resources.config.N}]"
+                f"[{len(digit_prime_ids)}, {resources.parameters.ring.N}]"
             )
-        all_rows = resources.rns_context.rns_layout.prime_ids(0, include_p=True)
+        all_rows = resources.rns_context.rns_layout.qp_prime_ids
         if uniform_seed is not None:
             if uniform_component_by_key_digit is not None:
                 raise ValueError(
@@ -590,17 +619,21 @@ class CkksKeyGenerator:
                 uniform_seed.to(resources.device), len(digit_prime_ids)
             )
             spec = SeedSpec(
-                moduli=tuple(resources.config.moduli[i] for i in key_rows)
+                moduli=tuple(resources.parameters.primes[i] for i in key_rows)
             )
             expanded = expand_seed_rows(
                 rows,
                 spec.moduli,
-                resources.config.N,
+                resources.parameters.ring.N,
                 resources.rns_context.dtype,
                 spec.rounds,
             )
             uniform_component_by_key_digit = expanded.new_zeros(
-                (len(digit_prime_ids), len(all_rows), resources.config.N)
+                (
+                    len(digit_prime_ids),
+                    len(all_rows),
+                    resources.parameters.ring.N,
+                )
             )
             uniform_component_by_key_digit.index_copy_(
                 1,
@@ -623,9 +656,9 @@ class CkksKeyGenerator:
             resources.rng.seed,
             resources.rng.cdt_table,
             resources.ntt_backend,
-            list(active_q),
+            [all_rows.index(i) for i in active_q],
             [len(rows) for rows in digit_prime_ids],
-            list(selected_p),
+            [all_rows.index(i) for i in selected_p],
             uniform_component_by_key_digit,
             error_coefficients_by_key_digit,
         )
@@ -638,6 +671,8 @@ class CkksKeyGenerator:
         result: tuple[torch.Tensor, torch.Tensor | None, list[int], int],
         arguments: _KeySwitchArguments,
         metadata: _KeySwitchKeyLayout,
+        *,
+        distribution: dict[str, str | int | None] | None,
         **extra: object,
     ) -> KeySwitchKey:
         """Wrap a native key, advance the stream, and compact it unless expanded."""
@@ -655,7 +690,7 @@ class CkksKeyGenerator:
                 "seed": seed,
                 "seed_spec": SeedSpec(moduli=tuple(moduli), rounds=rounds),
             }
-        key = cls(data=data, **metadata, **extra)
+        key = cls(data=data, distribution=distribution, **metadata, **extra)
         return key if self.expand_keys or seed is None else key.compact()
 
     def create_key_switch_key(
@@ -667,7 +702,7 @@ class CkksKeyGenerator:
         uniform_component_by_key_digit: torch.Tensor | None = None,
         digit_prime_ids: tuple[tuple[int, ...], ...] | None = None,
         p_prime_ids: tuple[int, ...] | None = None,
-        source_depth: int = 0,
+        source_basis: Sequence[int] | None = None,
         source_multiplier: int = 1,
         error_coefficients_by_key_digit: torch.Tensor | None = None,
         uniform_seed: torch.Tensor | None = None,
@@ -684,7 +719,7 @@ class CkksKeyGenerator:
         Execution must use the same digit partition and source relation.
         Output is integral
         ``[key_digit, key_component=2, QP_limb, ntt_index]`` in
-        NTT/Montgomery lazy form and source-depth Q followed by the selected P.
+        NTT/Montgomery lazy form and the source Q basis followed by the selected P.
         Omitted p_prime_ids preserves the original auxiliary basis. Supplied
         auxiliary IDs select distinct catalog primes outside active Q; all
         planes are newly sampled for that P relation.
@@ -704,7 +739,7 @@ class CkksKeyGenerator:
         )
         arguments, metadata = self._key_switch_layout(
             resources,
-            source_depth=source_depth,
+            source_basis=source_basis,
             digit_prime_ids=digit_prime_ids,
             p_prime_ids=p_prime_ids,
             source_multiplier=source_multiplier,
@@ -715,7 +750,14 @@ class CkksKeyGenerator:
         result = ckks_ops.create_key_switch_key(
             source_secret_key.data, destination_secret_key.data, *arguments
         )
-        return self._key(KeySwitchKey, resources, result, arguments, metadata)
+        return self._key(
+            KeySwitchKey,
+            resources,
+            result,
+            arguments,
+            metadata,
+            distribution=destination_secret_key.distribution,
+        )
 
     def create_encapsulation_keys(
         self,
@@ -723,7 +765,7 @@ class CkksKeyGenerator:
         source_secret_key: SecretKey,
         intermediate_secret_key: SecretKey,
         *,
-        source_depth: int,
+        source_basis: tuple[int, ...],
         low_p_moduli: tuple[int, ...],
         return_prime: int,
         return_p_moduli: tuple[int, ...],
@@ -735,20 +777,20 @@ class CkksKeyGenerator:
         supplied by the caller; this factory samples only public-key randomness
         and error on the shared CSPRNG. It returns ordinary KeySwitchKey values.
         """
-        from fhelium.backend.ckks.tables import encapsulation_configs
+        from fhelium.backend.ckks.tables import encapsulation_parameters
 
-        low_config, return_config = encapsulation_configs(
-            resources.config,
-            source_depth,
+        low_parameters, return_parameters = encapsulation_parameters(
+            resources.parameters,
+            source_basis,
             low_p_moduli,
             return_prime,
             return_p_moduli,
         )
-        low = resources.for_config(
-            low_config, dtype=resources.rns_context.dtype
+        low = resources.for_parameters(
+            low_parameters, dtype=resources.rns_context.dtype
         )
-        high = resources.for_config(
-            return_config, dtype=resources.rns_context.dtype
+        high = resources.for_parameters(
+            return_parameters, dtype=resources.rns_context.dtype
         )
         low_source = self.convert_secret_key(resources, low, source_secret_key)
         low_intermediate = self.convert_secret_key(
@@ -765,7 +807,7 @@ class CkksKeyGenerator:
             high,
             high_intermediate,
             high_source,
-            digit_prime_ids=(tuple(range(return_config.num_q_primes)),),
+            digit_prime_ids=(return_parameters.chain[-1],),
             source_multiplier=return_prime,
         )
         return low_key, return_key
@@ -775,7 +817,7 @@ class CkksKeyGenerator:
         resources: KeyGenerationResource,
         secret_key: SecretKey,
         *,
-        source_depth: int = 0,
+        source_basis: Sequence[int] | None = None,
         digit_prime_ids: tuple[tuple[int, ...], ...] | None = None,
         p_prime_ids: tuple[int, ...] | None = None,
         uniform_component_by_key_digit: torch.Tensor | None = None,
@@ -794,7 +836,7 @@ class CkksKeyGenerator:
         )
         arguments, metadata = self._key_switch_layout(
             resources,
-            source_depth=source_depth,
+            source_basis=source_basis,
             digit_prime_ids=digit_prime_ids,
             p_prime_ids=p_prime_ids,
             source_multiplier=1,
@@ -808,7 +850,12 @@ class CkksKeyGenerator:
         return cast(
             RelinearizationKey,
             self._key(
-                RelinearizationKey, resources, result, arguments, metadata
+                RelinearizationKey,
+                resources,
+                result,
+                arguments,
+                metadata,
+                distribution=secret_key.distribution,
             ),
         )
 
@@ -819,7 +866,7 @@ class CkksKeyGenerator:
         *,
         uniform_component_by_key_digit: torch.Tensor | None = None,
         secret_key: SecretKey,
-        source_depth: int = 0,
+        source_basis: Sequence[int] | None = None,
         digit_prime_ids: tuple[tuple[int, ...], ...] | None = None,
         p_prime_ids: tuple[int, ...] | None = None,
         uniform_seed: torch.Tensor | None = None,
@@ -839,11 +886,11 @@ class CkksKeyGenerator:
         )
         rotation_step = RotationKey.normalize_step(
             rotation_step,
-            ring_dimension=resources.config.N,
+            ring_dimension=resources.parameters.ring.N,
         )
         arguments, metadata = self._key_switch_layout(
             resources,
-            source_depth=source_depth,
+            source_basis=source_basis,
             digit_prime_ids=digit_prime_ids,
             p_prime_ids=p_prime_ids,
             source_multiplier=1,
@@ -853,7 +900,7 @@ class CkksKeyGenerator:
         )
         result = ckks_ops.create_galois_key(
             secret_key.data,
-            rotation_galois_element(resources.config.N, rotation_step),
+            rotation_galois_element(resources.parameters.ring.N, rotation_step),
             *arguments,
         )
         return cast(
@@ -865,6 +912,7 @@ class CkksKeyGenerator:
                 arguments,
                 metadata,
                 rotation_step=rotation_step,
+                distribution=secret_key.distribution,
             ),
         )
 
@@ -873,7 +921,7 @@ class CkksKeyGenerator:
         resources: KeyGenerationResource,
         secret_key: SecretKey,
         *,
-        source_depth: int = 0,
+        source_basis: Sequence[int] | None = None,
         digit_prime_ids: tuple[tuple[int, ...], ...] | None = None,
         p_prime_ids: tuple[int, ...] | None = None,
         uniform_component_by_key_digit: torch.Tensor | None = None,
@@ -892,7 +940,7 @@ class CkksKeyGenerator:
         )
         arguments, metadata = self._key_switch_layout(
             resources,
-            source_depth=source_depth,
+            source_basis=source_basis,
             digit_prime_ids=digit_prime_ids,
             p_prime_ids=p_prime_ids,
             source_multiplier=1,
@@ -901,9 +949,16 @@ class CkksKeyGenerator:
             uniform_seed=uniform_seed,
         )
         result = ckks_ops.create_galois_key(
-            secret_key.data, 2 * resources.config.N - 1, *arguments
+            secret_key.data, 2 * resources.parameters.ring.N - 1, *arguments
         )
         return cast(
             ConjugationKey,
-            self._key(ConjugationKey, resources, result, arguments, metadata),
+            self._key(
+                ConjugationKey,
+                resources,
+                result,
+                arguments,
+                metadata,
+                distribution=secret_key.distribution,
+            ),
         )

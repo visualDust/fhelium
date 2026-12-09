@@ -8,6 +8,8 @@
 #include <fhelium/ntt_tables.h>
 #include <fhelium/rns.h>
 
+#include "../common/backend_dispatch.h"
+
 #include <string>
 
 namespace fhelium::detail_operations {
@@ -17,7 +19,11 @@ NttPolicy ntt_policy(std::string_view name) {
     return {NttFamily::kIndexed};
   }
   if (name == "radix2_compact" || name == "radix2_compact_shoup32") {
+#if defined(FHELIUM_WITH_CUDA)
+    return {NttFamily::kCompact, ntt::gpu::forward_compact_writeback};
+#else
     return {NttFamily::kCompact};
+#endif
   }
   if (name == "radix4_compact" || name == "radix8_compact" ||
       name == "radix16_compact") {
@@ -159,7 +165,8 @@ bool uses_tiled_modup(const at::Tensor& source,
   const auto tile_bytes = (width * columns + width + width * width + 4 * width +
                            (width + 8) * destinations) *
                           static_cast<int64_t>(source.element_size());
-  return source.is_cuda() && width > 1 && tile_bytes <= 48 * 1024;
+  return fhelium::detail::on_gpu(source) && width > 1 &&
+         tile_bytes <= 48 * 1024;
 #else
   (void)source;
   (void)qp_parameters;

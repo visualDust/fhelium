@@ -1,0 +1,284 @@
+{
+ "format": "fhelium-cost-table-1",
+ "target": {
+  "backend": "cuda",
+  "architecture": "sm_120",
+  "name": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+  "power_limit_watts": 300.0
+ },
+ "build": {
+  "cuda_runtime": "cuda-13.2",
+  "fhelium_version": "0.60.1",
+  "native_schema_hash": "96ef19209517444e59db2da8b4ec9fcf6e5f1f74b38d89b127b35a66c5883fcb",
+  "torch_abi": "2.15.0-cxx11abi1",
+  "triton_version": "3.9.0"
+ },
+ "kernel_families": {
+  "add_ntt_galois_automorphism_kernel": {
+   "compute": 1.0,
+   "memory": 1.122,
+   "inflight_bytes": 2.828,
+   "floor_seconds": 1.995e-06
+  },
+  "at::native::_scatter_gather_elementwise_kernel": {
+   "compute": 1.0,
+   "memory": 1.0,
+   "inflight_bytes": 2.0,
+   "floor_seconds": 0.0
+  },
+  "at::native::elementwise_kernel": {
+   "compute": 1.0,
+   "memory": 1.0,
+   "inflight_bytes": 2.0,
+   "floor_seconds": 0.0
+  },
+  "at::native::indexSelectSmallIndex": {
+   "compute": 1.0,
+   "memory": 1.0,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 3.981e-06
+  },
+  "at::native::index_elementwise_kernel": {
+   "compute": 1.0,
+   "memory": 1.0,
+   "inflight_bytes": 2.828,
+   "floor_seconds": 0.0
+  },
+  "coefficient_galois_automorphism_kernel": {
+   "compute": 1.0,
+   "memory": 1.122,
+   "inflight_bytes": 2.0,
+   "floor_seconds": 3.981e-06
+  },
+  "collective.all_gather": {
+   "overhead_seconds": 2.134e-05,
+   "efficiency": 0.6103,
+   "rate_limit": null
+  },
+  "collective.broadcast": {
+   "overhead_seconds": 2.966e-05,
+   "efficiency": 0.7913,
+   "rate_limit": null
+  },
+  "collective.gather": {
+   "overhead_seconds": 2.013e-05,
+   "efficiency": 0.8226,
+   "rate_limit": null
+  },
+  "collective.reduce_scatter": {
+   "overhead_seconds": 1.893e-05,
+   "efficiency": 0.5735,
+   "rate_limit": null
+  },
+  "crt_basis_extend_kernel/normalized_crt": {
+   "compute": 2.5119,
+   "memory": 1.0,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 6.31e-06
+  },
+  "fhelium::ntt::compact::compact_ntt_pass_kernel/column": {
+   "compute": 2.2387,
+   "memory": 1.122,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 3.981e-06
+  },
+  "fhelium::ntt::compact::compact_ntt_pass_kernel/column/shoup32": {
+   "compute": 1.0,
+   "memory": 2.5119,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 3.981e-06
+  },
+  "fhelium::ntt::compact::compact_ntt_pass_kernel/contiguous": {
+   "compute": 1.9953,
+   "memory": 1.0,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 5.012e-06
+  },
+  "fhelium::ntt::compact::compact_ntt_pass_kernel/contiguous/shoup32": {
+   "compute": 1.0,
+   "memory": 1.5849,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 3.981e-06
+  },
+  "fhelium::rns::weighted_sums::weighted_sums_kernel/paired": {
+   "compute": 1.0,
+   "memory": 1.122,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 2.512e-05
+  },
+  "fhelium::rns::weighted_sums::write_table_kernel": {
+   "compute": 1.0,
+   "memory": 1.0,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 1.259e-06
+  },
+  "fhelium_endpoint": {
+   "compute": 0.7943,
+   "memory": 1.0,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 3.981e-06
+  },
+  "forward_ntt_indexed_stage_kernel": {
+   "compute": 1.0,
+   "memory": 1.4125,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 2.512e-06
+  },
+  "forward_ntt_power_of_two_radix_digit_kernel": {
+   "compute": 1.0,
+   "memory": 1.0,
+   "inflight_bytes": 2.828,
+   "floor_seconds": 2.512e-06
+  },
+  "forward_ntt_power_of_two_radix_smem_tail_kernel": {
+   "compute": 1.0,
+   "memory": 3.9811,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 3.981e-06
+  },
+  "forward_ntt_radix16_smem_two_digit_tail_kernel": {
+   "compute": 3.1623,
+   "memory": 1.0,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 6.31e-06
+  },
+  "fused_scalar_kernel": {
+   "compute": 1.0,
+   "memory": 1.0,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 6.31e-06
+  },
+  "inverse_ntt_indexed_stage_kernel": {
+   "compute": 1.0,
+   "memory": 1.4125,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 2.512e-06
+  },
+  "inverse_ntt_normalize_to_standard_kernel": {
+   "compute": 1.0,
+   "memory": 1.0,
+   "inflight_bytes": 2.0,
+   "floor_seconds": 1.995e-06
+  },
+  "inverse_ntt_power_of_two_radix_digit_kernel": {
+   "compute": 1.0,
+   "memory": 1.0,
+   "inflight_bytes": 2.828,
+   "floor_seconds": 2.512e-06
+  },
+  "inverse_ntt_power_of_two_radix_smem_prefix_kernel": {
+   "compute": 1.0,
+   "memory": 1.0,
+   "inflight_bytes": 0.7071,
+   "floor_seconds": 3.981e-06
+  },
+  "inverse_ntt_radix16_smem_two_digit_prefix_kernel": {
+   "compute": 1.0,
+   "memory": 1.0,
+   "inflight_bytes": 1.0,
+   "floor_seconds": 6.31e-06
+  },
+  "keyswitch_accumulate_digit_products_kernel": {
+   "compute": 1.0,
+   "memory": 1.0,
+   "inflight_bytes": 2.0,
+   "floor_seconds": 1.995e-06
+  },
+  "keyswitch_accumulate_products_kernel": {
+   "compute": 1.0,
+   "memory": 1.0,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 3.981e-06
+  },
+  "keyswitch_accumulate_seeded_digit_products_kernel/seeded": {
+   "compute": 1.413,
+   "memory": 1.122,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 7.943e-06
+  },
+  "keyswitch_accumulate_seeded_products_kernel/seeded": {
+   "compute": 1.585,
+   "memory": 1.413,
+   "inflight_bytes": 2.828,
+   "floor_seconds": 1e-05
+  },
+  "keyswitch_moddown_prepare_p_basis_kernel/floor": {
+   "compute": 19.9526,
+   "memory": 1.0,
+   "inflight_bytes": 0.7071,
+   "floor_seconds": 0.0
+  },
+  "keyswitch_moddown_prepare_p_basis_kernel/nearest": {
+   "compute": 12.5893,
+   "memory": 1.0,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 6.31e-06
+  },
+  "keyswitch_moddown_qp_to_q_kernel/floor": {
+   "compute": 2.2387,
+   "memory": 1.0,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 7.943e-06
+  },
+  "keyswitch_moddown_qp_to_q_kernel/nearest": {
+   "compute": 1.9953,
+   "memory": 1.0,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 1.259e-05
+  },
+  "mixed_radix_basis_extend_to_montgomery_kernel": {
+   "compute": 7.0795,
+   "memory": 1.0,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 0.0
+  },
+  "modup_tiled_kernel/modup_tiled<128>": {
+   "compute": 1.9953,
+   "memory": 1.0,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 1e-05
+  },
+  "ntt_to_montgomery_inplace_kernel": {
+   "compute": 1.0,
+   "memory": 1.0,
+   "inflight_bytes": 2.828,
+   "floor_seconds": 2.512e-06
+  },
+  "rns_binary_kernel": {
+   "compute": 1.0,
+   "memory": 1.122,
+   "inflight_bytes": 2.0,
+   "floor_seconds": 3.981e-06
+  },
+  "rns_moddown_rescale_numerator_kernel": {
+   "compute": 1.0,
+   "memory": 1.5849,
+   "inflight_bytes": 16.0,
+   "floor_seconds": 0.0
+  },
+  "rns_montgomery_mul_row_scalars_standard_kernel": {
+   "compute": 1.0,
+   "memory": 1.122,
+   "inflight_bytes": 2.0,
+   "floor_seconds": 3.162e-06
+  },
+  "rns_standard_binary_kernel": {
+   "compute": 1.0,
+   "memory": 1.0,
+   "inflight_bytes": 2.0,
+   "floor_seconds": 3.162e-06
+  }
+ },
+ "operation_uncertainty": {
+  "key_layout": 0.06702622510329918,
+  "basis_conversion_coefficient": 0.03916254348779129,
+  "basis_conversion_ntt": 0.023013487738949116
+ },
+ "operation_uncertainty_statistic": "90th percentile absolute relative-difference prediction error, linear interpolation; 10 key-layout, 3 coefficient-output and 4 NTT-output basis-conversion validation pairs",
+ "collective_transports": {
+  "topologies": {
+   "NODE": "p2p"
+  },
+  "rate_limits": {}
+ }
+}

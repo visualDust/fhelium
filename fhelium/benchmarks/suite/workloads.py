@@ -10,7 +10,7 @@ from typing import cast
 import numpy as np
 import torch
 
-from fhelium.config import CkksConfig
+from fhelium.config import CkksParameters
 from fhelium.backend.ntt.context import NttContext
 from fhelium.eager import Engine
 from fhelium.values import (
@@ -38,18 +38,20 @@ class PreparedWorkload:
     expected: torch.Tensor
     key_bytes: int
     input_scale: float | None
-    output_depth: int
+    output_level: int
     output_domain: str | None = None
 
 
 class WorkloadInputs:
     """One configuration's Engine, secret and reusable evaluation keys."""
 
-    def __init__(self, config: CkksConfig, device: torch.device) -> None:
-        self.config = config
+    def __init__(
+        self, parameters: CkksParameters, device: torch.device
+    ) -> None:
+        self.parameters = parameters
         self.device = device
         self.engine = Engine(
-            config,
+            parameters,
             rng_seed=SEED,
             rng_nonce=0,
             allow_automatic_key_generation=False,
@@ -121,11 +123,11 @@ class WorkloadInputs:
                 )
             return self.ntt(cell)
         rns = self.engine.rns_context(self.device)
-        basis = rns.basis_parameters(cell.depth)
+        basis = rns.basis_parameters(self.parameters.chain[cell.level])
         multiply = cell.workload == "rns_multiply"
         lhs, rhs, expected = rns_operands(
             basis.moduli,
-            1 << self.config.logN,
+            1 << self.parameters.ring.logN,
             cell.batch,
             rns.montgomery_parameters.R,
             multiply=multiply,
@@ -140,7 +142,7 @@ class WorkloadInputs:
             expected,
             0,
             None,
-            cell.depth,
+            cell.level,
             "coefficient",
         )
 
@@ -151,9 +153,9 @@ class WorkloadInputs:
         context = self._ntt_contexts[cell.plan]
         if self._analytic_ntt_rows is None:
             self._analytic_ntt_rows = analytic_ntt_rows(
-                self.config, rns.montgomery_parameters.R
+                self.parameters, rns.montgomery_parameters.R
             )
-        basis = rns.basis_parameters(cell.depth)
+        basis = rns.basis_parameters(self.parameters.chain[cell.level])
         rows = list(basis.prime_ids)
         coefficients, transformed = ntt_operands(
             basis.moduli,
@@ -182,7 +184,7 @@ class WorkloadInputs:
             expected,
             0,
             None,
-            cell.depth,
+            cell.level,
             "ntt" if forward else "coefficient",
         )
 
@@ -201,7 +203,10 @@ class WorkloadInputs:
             0.08 * torch.sin(index[None, :] * 0.017 + members * 0.13) + 0.02
         )
         source = e.encrypt_message(
-            message, self.public, depth=cell.depth, device=self.device
+            message,
+            self.public,
+            basis=self.parameters.chain[cell.level],
+            device=self.device,
         )
         return PreparedWorkload(
             lambda: e.switch_key(source, key, output_domain="ntt"),
@@ -211,7 +216,7 @@ class WorkloadInputs:
             message,
             key.data.numel() * key.data.element_size(),
             source.scale,
-            cell.depth,
+            cell.level,
         )
 
     def operation(self, cell: SuiteCell) -> PreparedWorkload:
@@ -222,13 +227,16 @@ class WorkloadInputs:
             0.08 * torch.sin(index[None, :] * 0.017 + members * 0.13) + 0.02
         )
         source = e.encrypt_message(
-            message, self.public, depth=cell.depth, device=self.device
+            message,
+            self.public,
+            basis=self.parameters.chain[cell.level],
+            device=self.device,
         )
         ntt = e.coefficient_domain_to_ntt_domain(source)
         expected = message
         steps: list[int] = []
         use_relin = False
-        output_depth = cell.depth
+        output_level = cell.level
         input_scale = source.scale
         if cell.workload == "rotate":
             steps = [1]
@@ -262,12 +270,16 @@ class WorkloadInputs:
                 e.multiply(ntt, ntt), self.relin, output_domain="ntt"
             )
             input_scale = product.scale
-            evaluate = lambda: e.rescale_to_next_depth(product)
+            evaluate = lambda: e.rescale(product)
             expected = message.square()
-            output_depth += 1
+            output_level += 1
         elif cell.workload == "multiply_plaintext":
             plaintext = e.prepare_plaintext_for_multiplication(
-                e.encode(message, depth=cell.depth, device=self.device)
+                e.encode(
+                    message,
+                    basis=self.parameters.chain[cell.level],
+                    device=self.device,
+                )
             )
             evaluate = lambda: e.multiply_plaintext(ntt, plaintext)
             expected = message.square()
@@ -281,7 +293,7 @@ class WorkloadInputs:
             other = e.encrypt_message(
                 other_message,
                 self.public,
-                depth=cell.depth,
+                basis=self.parameters.chain[cell.level],
                 device=self.device,
                 output_domain="ntt",
             )
@@ -296,7 +308,9 @@ class WorkloadInputs:
             plains = tuple(
                 e.prepare_plaintext_for_multiplication(
                     e.encode(
-                        message * factor, depth=cell.depth, device=self.device
+                        message * factor,
+                        basis=self.parameters.chain[cell.level],
+                        device=self.device,
                     )
                 )
                 for factor in factors
@@ -305,13 +319,13 @@ class WorkloadInputs:
                 (ntt,) * len(plains), plains
             )
             expected = message.square() * sum(factors)
-        elif cell.workload in ("multiply_coefficient", "advance_depth"):
+        elif cell.workload in ("multiply_coefficient", "consume_level"):
             if cell.workload == "multiply_coefficient":
                 evaluate = lambda: e.multiply_constant(ntt, -0.3)
                 expected = message * -0.3
             else:
                 evaluate = lambda: e.multiply_constant(ntt, 1.0)
-            output_depth += 1
+            output_level += 1
         else:
             raise ValueError(f"Unknown suite operation {cell.workload}")
         return PreparedWorkload(
@@ -320,7 +334,7 @@ class WorkloadInputs:
             expected,
             self.key_bytes(steps, relin=use_relin),
             input_scale,
-            output_depth,
+            output_level,
         )
 
     def polynomial(self, cell: SuiteCell) -> PreparedWorkload:
@@ -331,7 +345,10 @@ class WorkloadInputs:
             [torch.roll(grid, shifts=i * 17) for i in range(cell.batch)]
         )
         source = e.encrypt_message(
-            message, self.public, depth=cell.depth, device=self.device
+            message,
+            self.public,
+            basis=self.parameters.chain[cell.level],
+            device=self.device,
         )
         key = self.relin
         coordinates = message.numpy().astype(np.longdouble)
@@ -347,7 +364,7 @@ class WorkloadInputs:
             expected,
             self.key_bytes([], relin=True),
             source.scale,
-            cell.depth + evaluator.required_depths(POLYNOMIAL),
+            cell.level + evaluator.consumed_levels(POLYNOMIAL),
         )
 
     def matrix(self, cell: SuiteCell) -> PreparedWorkload:
@@ -380,7 +397,10 @@ class WorkloadInputs:
             .reshape(cell.batch, ciphertext_groups, slots)
         )
         source = e.encrypt_message(
-            packed, self.public, depth=cell.depth, device=self.device
+            packed,
+            self.public,
+            basis=self.parameters.chain[cell.level],
+            device=self.device,
         )
         ntt = e.coefficient_domain_to_ntt_domain(source)
         steps = sorted(set(range(1, baby)) | set(range(baby, size, baby)))
@@ -398,7 +418,11 @@ class WorkloadInputs:
             if cell.workload == "matrix_ptct":
                 plaintexts.append(
                     e.prepare_plaintext_for_multiplication(
-                        e.encode(values, depth=cell.depth, device=self.device)
+                        e.encode(
+                            values,
+                            basis=self.parameters.chain[cell.level],
+                            device=self.device,
+                        )
                     )
                 )
             else:
@@ -406,7 +430,7 @@ class WorkloadInputs:
                     e.encrypt_message(
                         values,
                         self.public,
-                        depth=cell.depth,
+                        basis=self.parameters.chain[cell.level],
                         device=self.device,
                         output_domain="ntt",
                     )
@@ -441,7 +465,7 @@ class WorkloadInputs:
                     inner = e.relinearize(
                         inner, self.relin, output_domain="ntt"
                     )
-                inner = e.rescale_to_next_depth(inner)
+                inner = e.rescale(inner)
                 part = (
                     inner
                     if giant == 0
@@ -471,5 +495,5 @@ class WorkloadInputs:
             left @ right,
             self.key_bytes(steps, relin=cell.workload == "matrix_ctct"),
             source.scale,
-            cell.depth + 1,
+            cell.level + 1,
         )

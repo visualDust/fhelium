@@ -10,7 +10,7 @@ Run on one process or one process per GPU:
 
 The program evaluates ``(a + b)^2`` in two limb-local stages:
 
-1. scatter depth-0 limb fragments, add locally, and reconstruct ``a + b``;
+1. scatter full-chain limb fragments, add locally, and reconstruct ``a + b``;
 2. rank 0 prepares NTT form and scatters its limbs; ranks multiply locally;
    rank 0 reconstructs, relinearizes, and rescales the full result.
 
@@ -52,7 +52,7 @@ def main() -> None:
     parser.add_argument(
         "--preset",
         type=parse_preset,
-        default=fh.Preset.slots32768_scale40_depth34,
+        default=fh.Preset.slots32768_scale40_levels34,
     )
     args = parser.parse_args()
     dist.init()
@@ -69,7 +69,7 @@ def main() -> None:
         message_b = torch.linspace(
             0.006, -0.004, 32, dtype=torch.float64, device=device
         )
-        addition_ranges = _limb_ranges(engine.config.num_q_primes)
+        addition_ranges = _limb_ranges(len(engine.parameters.chain[-1]))
 
         if dist.get_rank() == 0:
             secret_key = engine.create_secret_key(device=device)
@@ -100,7 +100,7 @@ def main() -> None:
 
         # This schedule gathers and prepares NTT form on rank 0. NTT is also
         # row-local, so another schedule could keep these shards distributed.
-        multiplication_ranges = _limb_ranges(engine.config.num_q_primes)
+        multiplication_ranges = _limb_ranges(len(engine.parameters.chain[-1]))
         if dist.get_rank() == 0:
             assert full_sum is not None
             prepared_sum = engine.coefficient_domain_to_ntt_domain(full_sum)
@@ -129,7 +129,7 @@ def main() -> None:
             assert secret_key is not None
             assert relinearization_key is not None
             assert full_triplet is not None
-            result = engine.rescale_to_next_depth(
+            result = engine.rescale(
                 engine.relinearize(full_triplet, relinearization_key)
             )
             decoded = engine.decrypt_message(

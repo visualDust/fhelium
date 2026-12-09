@@ -27,6 +27,7 @@ from typing import Any, cast
 import torch
 
 from fhelium._version import __version__
+from fhelium.scope import registered
 from fhelium.values import (
     Ciphertext,
     CompressedPlaintext,
@@ -85,7 +86,6 @@ _METADATA = {
     "dtype",
     "device",
     "requires_grad",
-    "depth",
     "scale",
     "prime_ids",
     "digit_prime_ids",
@@ -98,15 +98,16 @@ _METADATA = {
     "batch_shape",
     "component_count",
     "unique_count",
-    "config",
+    "parameters",
     "num_slots",
-    "max_depth",
+    "ring",
+    "primes",
+    "chain",
+    "bases",
     "scales",
+    "spare_prime_ids",
     "N",
     "logN",
-    "q_bases",
-    "q_moduli",
-    "p_moduli",
 }
 _TENSOR_METHODS = {
     "size",
@@ -657,14 +658,14 @@ class _Scan:
                 ],
             ]
         from fhelium.eager import Engine
-        from fhelium.config import CkksConfig
+        from fhelium.config import CkksParameters
 
         if type(value) is Engine:
             # Evaluation keys that the function reaches through the Engine
             # are located by the material guard, which compares their layouts.
             return ["engine", engine_identity(value)]
-        if type(value) is CkksConfig:
-            return ["config", value.dumps()]
+        if type(value) is CkksParameters:
+            return ["parameters", value.dumps()]
         distributed = _distributed_function(value)
         if distributed is not None:
             return distributed(self)
@@ -740,6 +741,10 @@ class _Scan:
             "members": members,
             "bound": receiver is not _NO_RECEIVER,
         }
+        # A scope registered for the code names its captured operations.
+        scope = registered(code)
+        if scope is not None:
+            entry["scope"] = scope
         return ["function", entry]
 
 
@@ -823,7 +828,7 @@ def _callable_root(function: Any) -> Any:
 
 def _instance(value: object) -> bool:
     """Whether ``value`` is a user object whose attributes are read statically."""
-    from fhelium.config import CkksConfig
+    from fhelium.config import CkksParameters
     from fhelium.eager import Engine
 
     from ._callable import CompiledCallable
@@ -832,7 +837,7 @@ def _instance(value: object) -> bool:
     return (
         kind.__module__ != "builtins"
         and kind not in _LEAVES
-        and kind not in (Engine, CkksConfig, CompiledCallable)
+        and kind not in (Engine, CkksParameters, CompiledCallable)
         and not isinstance(value, (types.ModuleType, torch.Tensor))
         and not _python_function(value)
         and isinstance(getattr(value, "__dict__", None), dict)
@@ -913,7 +918,7 @@ def _leaf_layout(value: object) -> object:
 
 
 _VALUE_FIELDS = (
-    "depth",
+    "prime_ids",
     "scale",
     "polynomial_domain",
     "residue_representation",
@@ -949,7 +954,7 @@ def engine_identity(engine: Any) -> dict[str, object]:
     if any(name in vars(engine) for name in _engine_methods()):
         raise CacheIneligible("Engine operation overrides are not cached")
     return {
-        "config": engine.config.dumps(),
+        "parameters": engine.parameters.dumps(),
         "dtype": str(engine.dtype),
         "ntt_backend": engine._ntt_backend,
         "automatic_keys": engine.allow_automatic_key_generation,

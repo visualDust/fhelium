@@ -736,7 +736,7 @@
     },
     {
       "source": "/tutorial/explicit-scale-management",
-      "destination": "/tutorial/depth-and-scale",
+      "destination": "/tutorial/level-and-scale",
       "permanent": true
     },
     {
@@ -761,7 +761,7 @@
     },
     {
       "source": "/tutorial/modulus-chain-depth",
-      "destination": "/tutorial/depth-and-scale",
+      "destination": "/tutorial/level-and-scale",
       "permanent": true
     },
     {

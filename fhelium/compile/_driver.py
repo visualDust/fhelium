@@ -13,6 +13,9 @@ from .mlir._pipeline import Pipeline
 if TYPE_CHECKING:
     from fhelium.backend import OperationBackend
     from fhelium.eager import Engine
+    from .target import Target
+
+    from ._requirement import Requirement
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -26,11 +29,13 @@ def compile(
     backend: OperationBackend | None = None,
     pipeline: Pipeline | Callable[[CallSignature], Pipeline] | None = None,
     lowering: Pipeline | Callable[[CallSignature], Pipeline] | None = None,
-    on_miss: Literal["compile", "error"] = "compile",
+    on_miss: Literal["eager", "compile", "error"] | None = None,
     material_names: Mapping[str, object] | None = None,
     cache: bool | str | os.PathLike[str] = True,
     graph: Literal["auto"] | bool = "auto",
     inline: bool = False,
+    target: Target | str | None = None,
+    requirement: Requirement | None = None,
 ) -> CompiledCallable[_P, _R]: ...
 
 
@@ -42,11 +47,13 @@ def compile(
     backend: OperationBackend | None = None,
     pipeline: Pipeline | Callable[[CallSignature], Pipeline] | None = None,
     lowering: Pipeline | Callable[[CallSignature], Pipeline] | None = None,
-    on_miss: Literal["compile", "error"] = "compile",
+    on_miss: Literal["eager", "compile", "error"] | None = None,
     material_names: Mapping[str, object] | None = None,
     cache: bool | str | os.PathLike[str] = True,
     graph: Literal["auto"] | bool = "auto",
     inline: bool = False,
+    target: Target | str | None = None,
+    requirement: Requirement | None = None,
 ) -> Callable[[Callable[_P, _R]], CompiledCallable[_P, _R]]: ...
 
 
@@ -57,11 +64,13 @@ def compile(
     backend: OperationBackend | None = None,
     pipeline: Pipeline | Callable[[CallSignature], Pipeline] | None = None,
     lowering: Pipeline | Callable[[CallSignature], Pipeline] | None = None,
-    on_miss: Literal["compile", "error"] = "compile",
+    on_miss: Literal["eager", "compile", "error"] | None = None,
     material_names: Mapping[str, object] | None = None,
     cache: bool | str | os.PathLike[str] = True,
     graph: Literal["auto"] | bool = "auto",
     inline: bool = False,
+    target: Target | str | None = None,
+    requirement: Requirement | None = None,
 ) -> (
     CompiledCallable[_P, _R]
     | Callable[[Callable[_P, _R]], CompiledCallable[_P, _R]]
@@ -83,6 +92,8 @@ def compile(
             cache=cache,
             graph=graph,
             inline=inline,
+            target=target,
+            requirement=requirement,
         )
 
     return wrap if source is None else wrap(source)

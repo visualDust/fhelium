@@ -47,11 +47,11 @@ add_prepared_plaintext_residue(scalar_t ciphertext_value,
 
 // Add one operation-ready coefficient-domain plaintext to a ciphertext
 // component; the plaintext rows repeat along broadcast batch axes.
-template <typename scalar_t>
+template <typename scalar_t, typename offsets_t>
 __global__ void ckks_add_prepared_plaintext_component_kernel(
-    RnsRowsAccessor32<scalar_t> out,
-    const RnsRowsAccessor32<scalar_t> ciphertext,
-    const RnsRowsAccessor32<scalar_t> plaintext,
+    RnsRowsAccessor32<scalar_t, offsets_t> out,
+    const RnsRowsAccessor32<scalar_t, offsets_t> ciphertext,
+    const RnsRowsAccessor32<scalar_t, offsets_t> plaintext,
     const HipTensorAccessor32<scalar_t, 2> params) {
   const int row = blockIdx.x;
   const int coefficient = blockIdx.y * blockDim.x + threadIdx.x;
@@ -65,11 +65,11 @@ __global__ void ckks_add_prepared_plaintext_component_kernel(
       row);
 }
 
-template <typename scalar_t, RepetitionLayout layout>
+template <typename scalar_t, RepetitionLayout layout, typename offsets_t>
 __global__ void ckks_add_compressed_plaintext_component_kernel(
-    RnsRowsAccessor32<scalar_t> out,
-    const RnsRowsAccessor32<scalar_t> ciphertext,
-    const RnsRowsAccessor32<scalar_t> compressed_plaintext,
+    RnsRowsAccessor32<scalar_t, offsets_t> out,
+    const RnsRowsAccessor32<scalar_t, offsets_t> ciphertext,
+    const RnsRowsAccessor32<scalar_t, offsets_t> compressed_plaintext,
     const HipTensorAccessor32<scalar_t, 2> params,
     int unique_mask,
     int repeat_shift) {
@@ -87,12 +87,12 @@ __global__ void ckks_add_compressed_plaintext_component_kernel(
       row);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename offsets_t>
 __global__ void ckks_add_strided_plaintext_component_kernel(
-    RnsRowsAccessor32<scalar_t> out,
-    const RnsRowsAccessor32<scalar_t> ciphertext,
-    const RnsRowsAccessor32<scalar_t> strided_plaintext,
-    const RnsRowsAccessor32<scalar_t> implicit_plaintext,
+    RnsRowsAccessor32<scalar_t, offsets_t> out,
+    const RnsRowsAccessor32<scalar_t, offsets_t> ciphertext,
+    const RnsRowsAccessor32<scalar_t, offsets_t> strided_plaintext,
+    const RnsRowsAccessor32<scalar_t, offsets_t> implicit_plaintext,
     const HipTensorAccessor32<scalar_t, 2> params,
     int support_mask,
     int support_shift) {
@@ -121,12 +121,16 @@ void launch_ckks_add_prepared_plaintext_component_hip(
   dim3 grid(ciphertext.size(1),
             (ciphertext.size(2) + kHipBlockSize - 1) / kHipBlockSize,
             ciphertext.size(0));
-  ckks_add_prepared_plaintext_component_kernel<scalar_t>
-      <<<grid, kHipBlockSize, 0, stream>>>(
-          FHELIUM_RNS_ROWS32(out, scalar_t),
-          FHELIUM_RNS_ROWS32(ciphertext, scalar_t),
-          FHELIUM_RNS_ROWS32(plaintext, scalar_t),
-          FHELIUM_HIP_ACCESSOR32(params, scalar_t, 2));
+  dispatch_rns_rows32<scalar_t>(
+      [&](auto out_view, auto ciphertext_view, auto plaintext_view) {
+        ckks_add_prepared_plaintext_component_kernel<scalar_t>
+            <<<grid, kHipBlockSize, 0, stream>>>(
+                out_view,
+                ciphertext_view,
+                plaintext_view,
+                FHELIUM_HIP_ACCESSOR32(params, scalar_t, 2));
+      },
+      out, ciphertext, plaintext);
 }
 
 void validate_add_prepared_plaintext(const RnsRows& ciphertext,
@@ -185,14 +189,18 @@ void launch_ckks_add_compressed_plaintext_component_hip(
   const int unique_mask = compressed_plaintext.size(2) - 1;
   const int repeat_shift =
       compressed_repeat_shift(ciphertext.size(2), compressed_plaintext.size(2));
-  ckks_add_compressed_plaintext_component_kernel<scalar_t, layout>
-      <<<grid, kHipBlockSize, 0, stream>>>(
-          FHELIUM_RNS_ROWS32(out, scalar_t),
-          FHELIUM_RNS_ROWS32(ciphertext, scalar_t),
-          FHELIUM_RNS_ROWS32(compressed_plaintext, scalar_t),
-          FHELIUM_HIP_ACCESSOR32(params, scalar_t, 2),
-          unique_mask,
-          repeat_shift);
+  dispatch_rns_rows32<scalar_t>(
+      [&](auto out_view, auto ciphertext_view, auto compressed_plaintext_view) {
+        ckks_add_compressed_plaintext_component_kernel<scalar_t, layout>
+            <<<grid, kHipBlockSize, 0, stream>>>(
+                out_view,
+                ciphertext_view,
+                compressed_plaintext_view,
+                FHELIUM_HIP_ACCESSOR32(params, scalar_t, 2),
+                unique_mask,
+                repeat_shift);
+      },
+      out, ciphertext, compressed_plaintext);
 }
 
 template <RepetitionLayout layout>
@@ -272,15 +280,22 @@ void launch_ckks_add_strided_plaintext_component_hip(
   const int support_mask = support_stride - 1;
   const int support_shift =
       compressed_repeat_shift(ciphertext.size(2), strided_plaintext.size(2));
-  ckks_add_strided_plaintext_component_kernel<scalar_t>
-      <<<grid, kHipBlockSize, 0, stream>>>(
-          FHELIUM_RNS_ROWS32(out, scalar_t),
-          FHELIUM_RNS_ROWS32(ciphertext, scalar_t),
-          FHELIUM_RNS_ROWS32(strided_plaintext, scalar_t),
-          FHELIUM_RNS_ROWS32(implicit_plaintext, scalar_t),
-          FHELIUM_HIP_ACCESSOR32(params, scalar_t, 2),
-          support_mask,
-          support_shift);
+  dispatch_rns_rows32<scalar_t>(
+      [&](auto out_view,
+          auto ciphertext_view,
+          auto strided_plaintext_view,
+          auto implicit_plaintext_view) {
+        ckks_add_strided_plaintext_component_kernel<scalar_t>
+            <<<grid, kHipBlockSize, 0, stream>>>(
+                out_view,
+                ciphertext_view,
+                strided_plaintext_view,
+                implicit_plaintext_view,
+                FHELIUM_HIP_ACCESSOR32(params, scalar_t, 2),
+                support_mask,
+                support_shift);
+      },
+      out, ciphertext, strided_plaintext, implicit_plaintext);
 }
 
 void ckks_add_strided_plaintext_component_out_hip(

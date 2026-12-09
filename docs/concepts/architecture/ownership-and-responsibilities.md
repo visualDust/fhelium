@@ -108,7 +108,7 @@ A useful ownership test asks whether the behavior remains correct for every mode
 
 ## Lifetime is separate from meaning
 
-A value preserves its cryptographic meaning when it moves among pageable CPU, pinned CPU, and CUDA storage. Interchangeability additionally requires matching parameter provenance, depths, scales, prime IDs, and key identities.
+A value preserves its cryptographic meaning when it moves among pageable CPU, pinned CPU, and CUDA storage. Interchangeability additionally requires matching parameter provenance, levels, scales, prime IDs, and key identities.
 
 ```mermaid
 graph LR

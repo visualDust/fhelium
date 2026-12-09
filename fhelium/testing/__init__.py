@@ -108,12 +108,12 @@ class ShadowRecord:
 
     ``max_error`` is the error of the decrypted result against the
     operation applied to the references of its operands; an operand without
-    a reference contributes its decryption. ``depth`` and ``scale`` are
-    those of the result after its pending steps.
+    a reference contributes its decryption. ``prime_ids`` (the Q basis) and
+    ``scale`` are those of the result after its pending steps.
     """
 
     operation: str
-    depth: int
+    prime_ids: tuple[int, ...]
     scale: float
     max_error: float
     precision_bits: float
@@ -132,7 +132,7 @@ def _record(
     _RECORDS.append(
         ShadowRecord(
             operation,
-            result.depth,
+            result.prime_ids,
             result.scale,
             error.max_error,
             error.precision_bits,

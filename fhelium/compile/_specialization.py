@@ -17,7 +17,6 @@ from fhelium.values import (
 )
 
 _STATE_FIELDS = (
-    "depth",
     "scale",
     "prime_ids",
     "polynomial_domain",

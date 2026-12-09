@@ -45,7 +45,7 @@ import fhelium as fh
 import torch
 from fhelium.eager import Engine
 
-engine = Engine(fh.Preset.slots8192_scale40_depth7)
+engine = Engine(fh.Preset.slots8192_scale40_levels7)
 message = torch.linspace(-0.1, 0.1, engine.num_slots, dtype=torch.float64, device="cuda:0")
 ciphertext = engine.encrypt_message(message)        # on cuda:0
 plaintext = engine.encode(message.cpu())            # on cpu
@@ -94,7 +94,7 @@ cpu_slots = engine.decode(
 )
 ```
 
-Without `device`, encrypt, decrypt, and decode inherit placement from their materialized plaintext or ciphertext. Movement preserves depth, scale, prime IDs, polynomial domain, modulus basis, residue representation, and component count.
+Without `device`, encrypt, decrypt, and decode inherit placement from their materialized plaintext or ciphertext. Movement preserves level, scale, prime IDs, polynomial domain, modulus basis, residue representation, and component count.
 
 Key placement is governed separately. By default, Engine does not copy key material between devices. A key required by an operation must already be on the operation device:
 

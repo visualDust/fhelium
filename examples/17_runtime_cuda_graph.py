@@ -29,8 +29,8 @@ def main() -> None:
     if device.type != "cuda":
         parser.error("CUDA Graph segments require a CUDA device")
 
-    config = fh.CkksConfig.parse(fh.Preset.slots8192_scale40_depth7)
-    engine = Engine(config, rng_seed=17)
+    parameters = fh.CkksParameters.parse(fh.Preset.slots8192_scale40_levels7)
+    engine = Engine(parameters, rng_seed=17)
     secret_key = engine.create_secret_key(device=device)
     public_key = engine.create_public_key(secret_key, device=device)
     relinearization_key = engine.create_relinearization_key(
@@ -63,9 +63,7 @@ def main() -> None:
         products = engine.sum_plaintext_products(
             engine.coefficient_domain_to_ntt_domain(rotated), diagonals
         )
-        return engine.rescale_to_next_depth(
-            engine.ntt_domain_to_coefficient_domain(products)
-        )
+        return engine.rescale(engine.ntt_domain_to_coefficient_domain(products))
 
     def square(y: Ciphertext) -> Ciphertext:
         ntt = engine.coefficient_domain_to_ntt_domain(y)
@@ -90,6 +88,10 @@ def main() -> None:
     for graph in ("auto", True, False):
         first = fc.compile(matvec, graph=graph)
         second = fc.compile(square, graph=graph)
+        # The first call compiles both functions in the background.
+        second(first(inputs[0]))
+        first.wait()
+        second.wait()
         timing, _ = time_ms(
             lambda: second(first(inputs[0])),
             warmup=3,

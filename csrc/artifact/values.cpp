@@ -15,7 +15,7 @@ namespace {
 
 constexpr const char* kFormat = "fhelium-value";
 constexpr int64_t kFileSchemaVersion = 2;
-constexpr int64_t kValueSchemaVersion = 6;
+constexpr int64_t kValueSchemaVersion = 7;
 
 constexpr std::array<std::pair<c10::ScalarType, const char*>, 15> kTorchNames =
     {{

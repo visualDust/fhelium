@@ -1,4 +1,5 @@
 #include "compact_ntt_cuda.h"
+#include "../../common/cuda/device_guard.h"
 
 #include <ATen/MemoryOverlap.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -16,7 +17,8 @@ template <typename Function>
 void dispatch(const torch::Tensor& tensor,
               const char* name,
               Function&& function) {
-  const c10::cuda::CUDAGuard guard(tensor.device());
+  const c10::cuda::OptionalCUDAGuard guard(
+      fhelium::gpu::cuda_device(tensor.device()));
   const auto stream = at::cuda::getCurrentCUDAStream(tensor.device().index());
   if (tensor.scalar_type() == at::kInt) {
     function(int32_t{}, stream.stream());

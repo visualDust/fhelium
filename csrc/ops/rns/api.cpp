@@ -1045,7 +1045,7 @@ namespace {
 // memory, which admits up to 768 source rows; other inputs use the portable
 // sum.
 bool crt_kernel_applies(const at::Tensor& source, const at::Tensor& matrix) {
-  return source.is_cuda() && source.scalar_type() == at::kInt &&
+  return fhelium::detail::on_gpu(source) && source.scalar_type() == at::kInt &&
          matrix.size(0) * 16 * source.element_size() <= 48 * 1024;
 }
 

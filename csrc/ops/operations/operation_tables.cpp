@@ -563,9 +563,9 @@ RescaleTables build_rescale_tables(const RnsBasis& basis,
     tables.restore = context.on_device(rns::product_residues(
         R, context.moduli(source), 1, true, context.dtype));
   }
+  tables.product_inverse = context.on_device(rns::product_residues(
+      D, context.moduli(target), -1, true, context.dtype));
   if (ntt_input) {
-    tables.product_inverse = context.on_device(rns::product_residues(
-        D, context.moduli(target), -1, true, context.dtype));
     if (ntt != nullptr) {
       tables.dropped_inverse = select_ntt_tables(basis, *ntt, dropped, true);
       tables.target_forward = select_ntt_tables(basis, *ntt, target, false);

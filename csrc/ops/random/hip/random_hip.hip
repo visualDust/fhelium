@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "../../common/hip/kernel_support.hpp"
+#include "../../common/backend_dispatch.h"
+#include "../../common/launch.h"
 #include "../backends.h"
 #include "../random_core.h"
 

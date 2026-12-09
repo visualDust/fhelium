@@ -9,6 +9,7 @@
 #include <c10/core/Event.h>
 #include <c10/core/impl/DeviceGuardImplInterface.h>
 #include <c10/util/Exception.h>
+#include <fhelium/describe.h>
 
 #include <algorithm>
 #include <array>
@@ -26,6 +27,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "describe_capture.h"
 #include "graph_capture.h"
 #include "kernel_loader.h"
 
@@ -33,6 +35,46 @@
 #include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 
 namespace fhelium::exec {
+
+namespace detail {
+namespace {
+thread_local std::vector<int64_t> step_records;
+thread_local int64_t step_depth = 0;
+thread_local bool step_restart = true;
+}  // namespace
+
+void note_step(int64_t depth, int64_t step, int64_t pc) {
+  const auto n = step_records.size();
+  const auto first = captured_nodes();
+  if (!step_restart && step_records[n - 3] == depth &&
+      step_records[n - 2] == step) {
+    // The launches of a record belong to its last instruction.
+    if (step_records[n - 4] == first) {
+      step_records[n - 1] = pc;
+      return;
+    }
+  }
+  step_restart = false;
+  step_records.insert(step_records.end(), {first, depth, step, pc});
+}
+
+void restart_steps() { step_restart = true; }
+
+void end_steps() {
+  // Records that the run left without launches describe no work.
+  const auto first = captured_nodes();
+  while (!step_records.empty() &&
+         step_records[step_records.size() - 4] == first)
+    step_records.resize(step_records.size() - 4);
+  step_restart = true;
+}
+
+std::vector<int64_t> take_steps() {
+  step_depth = 0;
+  step_restart = true;
+  return std::exchange(step_records, {});
+}
+}  // namespace detail
 
 #if !defined(FHELIUM_WITH_CUDA) && !defined(FHELIUM_WITH_HIP)
 namespace detail {
@@ -130,6 +172,8 @@ struct BufferInfo {
   std::optional<c10::Device> device;
   int64_t arena_offset = -1;   // byte offset of a placed arena buffer
   int64_t output_offset = -1;  // byte offset of a placed output buffer
+  // Planned instruction range of a placed arena buffer (-1 when unknown).
+  int64_t planned_first = -1, planned_last = -1;
   // A segment reads this buffer, or a view of it, at its run-time address.
   bool in_place = false;
 
@@ -482,6 +526,7 @@ struct SegmentState {
   double decision_replay_seconds = std::numeric_limits<double>::quiet_NaN();
   // Captured variants, least recently replayed first.
   std::vector<SegmentVariant> variants;
+  bool warned_variants = false;
   // Keys seen once without a variant; a key captures on its second run.
   std::vector<std::vector<const void*>> seen;
   // Facts of the latest capture and, when profiling, of the latest direct
@@ -492,9 +537,6 @@ struct SegmentState {
   Interval direct;
   Interval replayed;
 };
-
-// Variants kept per segment and keys remembered without one.
-constexpr size_t kSegmentVariants = 4;
 
 // Orders reuse of Runner-owned device memory when consecutive runs use
 // different streams.
@@ -774,6 +816,9 @@ struct Program {
   std::vector<int64_t> output_buffers;
 
   std::vector<Instruction> code;
+  // (first instruction, program step) at each Runner::step; empty for a
+  // schedule without steps.
+  std::vector<std::pair<size_t, int64_t>> steps;
   std::vector<CallSpec> calls;
   std::vector<LaunchSpec> launches;
   std::vector<std::unique_ptr<KernelEntry>> kernels;
@@ -831,6 +876,7 @@ struct Program {
   // run returns.
   mutable bool direct_until_return = false;
   mutable int64_t captures = 0;
+  mutable int64_t graph_nodes = 0;
   mutable int64_t replays = 0;
   mutable int64_t staged_copies = 0;
   mutable int64_t detached_outputs = 0;
@@ -917,6 +963,8 @@ struct Program {
   // Moves the returned ranges that the caller still references to new memory
   // and forgets all of them.
   void detach(std::vector<c10::intrusive_ptr<c10::StorageImpl>>& ranges) const;
+  // Detaches the returned outputs here and in the shared Arena.
+  void detach_outputs() const;
   // Before a top-level run: detaches returned outputs and follows the shared
   // Arena, here and in callees.
   void prepare_run();
@@ -958,6 +1006,8 @@ struct Program {
     return storage != nullptr &&
            (retained.count(storage) != 0 || bound_storages.count(storage) != 0);
   }
+  // Notes the program step of instruction `pc` in the active description.
+  void note_step(size_t pc) const;
   // Stream ordering of top-level runs.
   void begin_run() const;
   void end_run() const;
@@ -1104,6 +1154,16 @@ void Program::build_stack(CallSpec& spec) {
   }
 }
 
+namespace {
+
+// Whether this thread records launches on meta Tensors (fhelium/describe.h).
+bool recording() {
+  const auto* columns = fhelium::describe::active();
+  return columns != nullptr && columns->record;
+}
+
+}  // namespace
+
 void Program::run_call(const CallSpec& spec, Frame& frame) const {
   torch::jit::Stack stack = spec.stack;
   for (const auto& [position, buffer] : spec.buffers)
@@ -1134,7 +1194,25 @@ void Program::run_call(const CallSpec& spec, Frame& frame) const {
       stack[position] = frame.ints[id];
     }
   }
-  spec.handle->callBoxed(stack);
+  // A recording runs on meta Tensors: device Tensors that the call reads,
+  // such as link-time constants, enter as their meta views
+  // (fhelium_describe::record_input), and native operators' device
+  // implementations note their launches without executing them.
+  if (recording()) {
+    static const auto record_input =
+        c10::Dispatcher::singleton()
+            .findSchemaOrThrow("fhelium_describe::record_input", "")
+            .typed<at::Tensor(const at::Tensor&)>();
+    for (auto& value : stack)
+      if (value.isTensor() && value.toTensor().defined() &&
+          !value.toTensor().is_meta())
+        value = record_input.call(value.toTensor());
+  }
+  if (recording() && spec.handle->schema().name().rfind("fhelium", 0) == 0)
+    spec.handle->redispatchBoxed(c10::DispatchKeySet(c10::DispatchKey::CUDA),
+                                 &stack);
+  else
+    spec.handle->callBoxed(stack);
   if (spec.unpack) {
     // Tensor list returns contribute each of their Tensors in order.
     size_t next = 0;
@@ -1239,9 +1317,10 @@ void Program::run_launch(const LaunchSpec& spec, Frame& frame) const {
   for (int k = 0; k < 2; ++k) {
     uintptr_t address = 0;
     if (sizes[k] > 0) {
-      scratch[k] =
-          at::empty({programs * record.num_ctas * sizes[k]},
-                    at::TensorOptions().dtype(at::kByte).device(device));
+      scratch[k] = at::empty(
+          {programs * record.num_ctas * sizes[k]},
+          at::TensorOptions().dtype(at::kByte).device(
+              recording() ? c10::Device(c10::DeviceType::Meta) : device));
       address = reinterpret_cast<uintptr_t>(scratch[k].data_ptr());
     }
     std::memcpy(&values[count + k], &address, sizeof(address));
@@ -1249,6 +1328,38 @@ void Program::run_launch(const LaunchSpec& spec, Frame& frame) const {
   }
   const auto stream =
       c10::impl::getDeviceGuardImpl(c10::DeviceType::CUDA)->getStream(device);
+  // A description records the bytes of each buffer parameter in parameter
+  // order; which of them the kernel reads or writes follows from its source.
+  if (auto* columns = fhelium::describe::active(); columns && programs > 0) {
+    const void* function = entry.loaded.get();
+    columns->names.emplace(function, record.name);
+    fhelium::describe::note(
+        *columns,
+        function,
+        {spec.grid[0],
+         spec.grid[1],
+         spec.grid[2],
+         record.num_warps * record.warp_size,
+         1,
+         1,
+         record.shared},
+        [&](auto& work) {
+          fhelium::describe::Operands operands;
+          for (size_t i = 0; i < count; ++i) {
+            const auto& parameter = spec.parameters[i];
+            if (parameter.kind != ArgumentKind::buffer) continue;
+            const auto& value = tensor(frame, parameter.id);
+            if (value.defined())
+              operands.push_back(value);
+            else
+              operands.push_back({});
+          }
+          work.add(fhelium::work::generated(
+                       static_cast<int64_t>(operands.size()), operands.bytes()),
+                   operands);
+        });
+  }
+  if (recording()) return;
   entry.loaded->launch(
       spec.device, spec.grid, pointers.data(), stream.native_handle());
 }
@@ -1356,6 +1467,11 @@ void Program::detach(
   ranges.clear();
 }
 
+void Program::detach_outputs() const {
+  detach(returned);
+  if (shared_arena) detach(shared_arena->state_->returned);
+}
+
 void Program::prepare_run() {
   // Python call specs have no callee.
   for (auto& call : schedules)
@@ -1376,8 +1492,23 @@ void Program::prepare_run() {
   detach(returned);
 }
 
+void Program::note_step(size_t pc) const {
+  const auto next = std::upper_bound(
+      steps.begin(), steps.end(), pc, [](size_t value, const auto& entry) {
+        return value < entry.first;
+      });
+  detail::note_step(detail::step_depth,
+                    next == steps.begin() ? -1 : std::prev(next)->second,
+                    static_cast<int64_t>(pc));
+}
+
 void Program::begin_run() const {
   direct_until_return = false;
+  // A launch description executes no work, so runs need no ordering.
+  if (fhelium::describe::active() != nullptr) {
+    detail::restart_steps();
+    return;
+  }
   if (shared_arena && shared_arena->state_->fence.event) {
     auto& fence = shared_arena->state_->fence;
     const auto current = device_stream(fence.device);
@@ -1392,6 +1523,10 @@ void Program::begin_run() const {
 }
 
 void Program::end_run() const {
+  if (fhelium::describe::active() != nullptr) {
+    detail::end_steps();
+    return;
+  }
   for (auto& fence : fences) {
     const auto current = device_stream(fence.device);
     fence.event->record(current);
@@ -1409,10 +1544,10 @@ void Program::drop_graphs() const {
   for (auto& state : segment_states) {
     // The keys stay known, so that each captures again on its next run.
     for (auto& variant : state.variants)
-      if (state.seen.size() < kSegmentVariants)
-        state.seen.push_back(std::move(variant.key));
+      state.seen.push_back(std::move(variant.key));
     state.variants.clear();
   }
+  graph_nodes = 0;
   reset_retained();
   direct_until_return = true;
 }
@@ -1641,9 +1776,11 @@ void Program::timed(Interval& interval, int64_t device, Body&& body) const {
 }
 
 void Program::release_variants(SegmentState& state) const {
-  for (const auto& variant : state.variants)
+  for (const auto& variant : state.variants) {
+    graph_nodes -= variant.graph->nodes;
     for (const auto& [source, target] : variant.copies)
       retained.erase(storage_of(target));
+  }
   state.variants.clear();
   state.seen.clear();
 }
@@ -1707,8 +1844,7 @@ void Program::run_segment(size_t index, Frame& frame) const {
   if (!state.warmed || direct_until_return) {
     // The first execution loads lazily initialized state outside a capture.
     direct();
-    if (!state.warmed && state.seen.size() < kSegmentVariants)
-      state.seen.push_back(std::move(key));
+    if (!state.warmed) state.seen.push_back(std::move(key));
     state.warmed = true;
     return;
   }
@@ -1730,28 +1866,31 @@ void Program::run_segment(size_t index, Frame& frame) const {
   }
   const auto seen = std::find(state.seen.begin(), state.seen.end(), key);
   if (seen == state.seen.end()) {
-    if (state.seen.size() == kSegmentVariants)
-      state.seen.erase(state.seen.begin());
     state.seen.push_back(std::move(key));
     direct();
     return;
   }
-  state.seen.erase(seen);
-  if (adaptive && variants.size() == kSegmentVariants) {
-    // Under auto, a segment whose in-place addresses outgrow its variants
-    // runs directly from then on instead of capturing again.
-    state.choice = SegmentChoice::direct;
-    release_variants(state);
+  if (adaptive && state.choice == SegmentChoice::measuring &&
+      !variants.empty()) {
+    // Measure one combination before spending memory on the other graphs.
     direct();
     return;
   }
+  state.seen.erase(seen);
   SegmentVariant variant;
   variant.key = std::move(key);
   capture(spec, state, variant, frame, device);
+  graph_nodes += variant.graph->nodes;
   variants.push_back(std::move(variant));
-  // The least recently replayed variant leaves after the capture, so that the
-  // pool keeps a graph.
-  if (variants.size() > kSegmentVariants) variants.erase(variants.begin());
+  if (variants.size() == 2 && !state.warned_variants) {
+    state.warned_variants = true;
+    TORCH_WARN(
+        "CUDA Graph segment ",
+        index,
+        " captured a second variant because material or parameter addresses "
+        "changed. Each variant retains device memory. Keep changing data in "
+        "fixed buffers and update their contents with copy_.");
+  }
   timed(state.replayed, device, [&] { replay(spec, variants.back(), frame); });
 }
 
@@ -1759,8 +1898,12 @@ size_t Program::execute(Frame& frame,
                         size_t pc,
                         size_t end,
                         bool capturing) const {
+  const bool describing =
+      !steps.empty() && fhelium::describe::active() != nullptr;
   while (pc < end) {
     const auto& instruction = code[pc];
+    if (describing) [[unlikely]]
+      note_step(pc);
     switch (instruction.code) {
       case Code::call_op:
         run_call(calls[instruction.index], frame);
@@ -1778,7 +1921,13 @@ size_t Program::execute(Frame& frame,
       case Code::alloc: {
         const auto& buffer = buffers[instruction.a];
         frame.buffers[instruction.a] =
-            at::empty_strided(*buffer.sizes,
+            recording() ? at::empty_strided(*buffer.sizes,
+                                            *buffer.strides,
+                                            at::TensorOptions()
+                                                .dtype(*buffer.dtype)
+                                                .device(c10::DeviceType::Meta))
+                        : at::empty_strided(
+                              *buffer.sizes,
                               *buffer.strides,
                               at::TensorOptions()
                                   .dtype(*buffer.dtype)
@@ -1813,7 +1962,9 @@ size_t Program::execute(Frame& frame,
         for (const auto id : spec.floats) floats.push_back(frame.floats[id]);
         auto inner =
             callee.enter(std::move(inputs), std::move(ints), std::move(floats));
+        if (describing) ++detail::step_depth;
         callee.execute(inner, 0, callee.code.size(), capturing);
+        if (describing) --detail::step_depth;
         callee.join_tasks(inner);
         for (size_t i = 0; i < spec.results.size(); ++i)
           frame.buffers[spec.results[i]] =
@@ -1919,8 +2070,10 @@ size_t Program::execute(Frame& frame,
         pc = static_cast<size_t>(instruction.index);
         continue;
       case Code::segment_begin:
+        // A launch description captures the whole run itself.
         if (capturing || !graphs || !detail::graph_capture_available() ||
-            !capturable(segments[instruction.index]))
+            !capturable(segments[instruction.index]) ||
+            fhelium::describe::active() != nullptr)
           break;
         run_segment(static_cast<size_t>(instruction.index), frame);
         pc = segments[instruction.index].end + 1;
@@ -2011,6 +2164,14 @@ void Program::run_collective(const CollectiveSpec& spec, Frame& frame) const {
   auto& output = const_cast<at::Tensor&>(tensor(frame, spec.outputs[0]));
   auto input = tensor(frame, spec.inputs[0]);
   if (!input.is_contiguous()) input = input.contiguous();
+  if (recording()) {
+    // A recording runs on meta Tensors: the collective of one rank is the
+    // copy of its input, and the peer transfers of larger groups are no
+    // local launches.
+    if (group.value->getSize() == 1 && !output.is_same(input))
+      output.view({-1}).copy_(input.view({-1}));
+    return;
+  }
   c10::intrusive_ptr<c10d::Work> work;
   switch (spec.kind) {
     case Collective::all_gather: {
@@ -2419,6 +2580,12 @@ void Runner::alloc(int64_t target) {
       target,
       " has no static layout to allocate");
   p.code.push_back({Code::alloc, -1, target});
+}
+
+void Runner::step(int64_t step) {
+  auto& p = *program_;
+  p.check_building();
+  p.steps.emplace_back(p.code.size(), step);
 }
 
 void Runner::copy(int64_t target, int64_t source, bool non_blocking) {
@@ -2882,6 +3049,44 @@ void Runner::place(int64_t buffer, int64_t offset) {
   info.arena_offset = offset;
 }
 
+void Runner::plan_lifetime(int64_t buffer, int64_t first, int64_t last) {
+  auto& p = *program_;
+  p.check_building();
+  p.check_buffer(buffer);
+  p.buffers[buffer].planned_first = first;
+  p.buffers[buffer].planned_last = last;
+}
+
+int64_t Runner::instructions() const {
+  return static_cast<int64_t>(program_->code.size());
+}
+
+std::vector<std::vector<int64_t>> Runner::collectives() const {
+  const auto& p = *program_;
+  const auto bytes = [&](int64_t id) -> int64_t {
+    const auto& info = p.buffers[id];
+    if (!info.sizes || !info.dtype) return -1;
+    int64_t count = 1;
+    for (const auto size : *info.sizes) count *= size;
+    return count * static_cast<int64_t>(c10::elementSize(*info.dtype));
+  };
+  std::vector<std::vector<int64_t>> rows;
+  for (size_t pc = 0; pc < p.code.size(); ++pc) {
+    if (p.code[pc].code != Code::collective) continue;
+    const auto& spec = p.collectives[p.code[pc].index];
+    const auto& group = p.groups[spec.group];
+    rows.push_back({static_cast<int64_t>(pc),
+                    static_cast<int64_t>(spec.kind),
+                    bytes(spec.inputs[0]),
+                    bytes(spec.outputs[0]),
+                    spec.options.empty() ? -1 : spec.options[0],
+                    group.bound ? group.value->getSize() : group.size,
+                    group.bound ? group.value->getRank() : -1,
+                    spec.group});
+  }
+  return rows;
+}
+
 int64_t Runner::arena_bytes() const { return program_->arena_requirement; }
 
 void Runner::read_in_place(std::vector<int64_t> buffers) {
@@ -2931,6 +3136,8 @@ int64_t Runner::output_bytes() const {
   return total;
 }
 
+void Runner::detach_outputs() { program_->detach_outputs(); }
+
 void Runner::share_arena(c10::intrusive_ptr<Arena> arena) {
   program_->check_building();
   TORCH_CHECK_VALUE(arena, "share_arena requires an Arena");
@@ -2949,6 +3156,171 @@ void Runner::graphs(const std::string& mode) {
 void Runner::profile_segments(bool enable) {
   program_->check_building();
   program_->profile = enable;
+}
+
+std::vector<std::vector<int64_t>> Runner::lifetimes() const {
+  const auto& p = *program_;
+  static const char* classes[] = {
+      "input", "output", "arena", "material", "state", "internal", "pinned"};
+  const auto count = p.buffers.size();
+  std::vector<int64_t> root(count), first(count, -1), last(count, -1);
+  for (size_t b = 0; b < count; ++b) root[b] = static_cast<int64_t>(b);
+  const auto touch = [&](int64_t buffer, size_t pc) {
+    if (buffer < 0) return;
+    const auto r = root[buffer];
+    if (first[r] < 0) first[r] = static_cast<int64_t>(pc);
+    last[r] = static_cast<int64_t>(pc);
+  };
+  // A view buffer shares the storage of its source.
+  const auto alias = [&](int64_t target, int64_t source, size_t pc) {
+    touch(source, pc);
+    if (p.buffers[target].storage == "view")
+      root[target] = root[source];
+    else
+      touch(target, pc);
+  };
+  std::vector<std::pair<size_t, size_t>> loops;
+  std::vector<std::pair<size_t, int64_t>> calls;  // pc, schedule
+  for (size_t pc = 0; pc < p.code.size(); ++pc) {
+    const auto& instruction = p.code[pc];
+    switch (instruction.code) {
+      case Code::call_op: {
+        const auto& call = p.calls[instruction.index];
+        for (const auto& argument : call.arguments) {
+          if (argument.kind == ArgumentKind::buffer)
+            touch(argument.value.toInt(), pc);
+          if (argument.kind == ArgumentKind::buffer_list)
+            for (const auto id : argument.ids) touch(id, pc);
+        }
+        for (const auto id : call.results) touch(id, pc);
+        break;
+      }
+      case Code::launch:
+        for (const auto& parameter : p.launches[instruction.index].parameters)
+          if (parameter.kind == ArgumentKind::buffer) touch(parameter.id, pc);
+        break;
+      case Code::view:
+      case Code::assign:
+        alias(instruction.a, instruction.b, pc);
+        break;
+      case Code::alloc:
+      case Code::zero:
+      case Code::record_stream:
+        touch(instruction.a, pc);
+        break;
+      case Code::copy:
+        touch(instruction.a, pc);
+        touch(instruction.b, pc);
+        break;
+      case Code::call:
+        calls.push_back({pc, instruction.index});
+        [[fallthrough]];
+      case Code::python_call: {
+        const auto& call = p.schedules[instruction.index];
+        for (const auto id : call.buffers) touch(id, pc);
+        for (const auto id : call.results) touch(id, pc);
+        break;
+      }
+      case Code::collective: {
+        const auto& collective = p.collectives[instruction.index];
+        for (const auto id : collective.inputs) touch(id, pc);
+        for (const auto id : collective.outputs) touch(id, pc);
+        break;
+      }
+      case Code::for_next:
+        loops.push_back({static_cast<size_t>(instruction.index) - 1, pc});
+        break;
+      default:
+        break;
+    }
+  }
+  // A buffer that a loop uses after its definition before the loop lives
+  // until the loop ends.
+  for (size_t b = 0; b < count; ++b) {
+    if (first[b] < 0) continue;
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (const auto& [begin, end] : loops)
+        if (first[b] < static_cast<int64_t>(begin) &&
+            static_cast<int64_t>(begin) <= last[b] &&
+            last[b] < static_cast<int64_t>(end)) {
+          last[b] = static_cast<int64_t>(end);
+          changed = true;
+        }
+    }
+  }
+  // Other buffers that the schedule allocates, or that operator calls
+  // return, hold storage from their allocation to their release or the end.
+  std::vector<int64_t> allocated(count, -1), released(count, -1);
+  for (size_t pc = 0; pc < p.code.size(); ++pc) {
+    const auto& instruction = p.code[pc];
+    if (instruction.code == Code::alloc && allocated[instruction.a] < 0)
+      allocated[instruction.a] = static_cast<int64_t>(pc);
+    if (instruction.code == Code::release)
+      released[instruction.a] = static_cast<int64_t>(pc);
+  }
+  const auto end = static_cast<int64_t>(p.code.size()) - 1;
+  std::vector<std::vector<int64_t>> rows;
+  for (size_t b = 0; b < count; ++b) {
+    const auto& info = p.buffers[b];
+    if (root[b] != static_cast<int64_t>(b) || info.storage == "view") continue;
+    const auto input =
+        std::find(p.input_buffers.begin(), p.input_buffers.end(), int64_t(b));
+    const auto output =
+        std::find(p.output_buffers.begin(), p.output_buffers.end(), int64_t(b));
+    const bool held = input != p.input_buffers.end() ||
+                      info.storage == "material" || info.storage == "state";
+    if (first[b] < 0 && !held) continue;
+    int64_t kind = 0;
+    while (info.storage != classes[kind]) ++kind;
+    int64_t bytes = -1, address = 0;
+    if (p.is_bound[b] && p.bound[b].defined() && info.storage != "arena") {
+      bytes = static_cast<int64_t>(p.bound[b].storage().nbytes());
+      address = reinterpret_cast<int64_t>(p.bound[b].storage().data());
+    } else if (info.sizes && info.strides && info.dtype) {
+      int64_t extent = 1;
+      for (size_t d = 0; d < info.sizes->size(); ++d) {
+        if ((*info.sizes)[d] == 0) extent = 0;
+        if (extent) extent += ((*info.sizes)[d] - 1) * (*info.strides)[d];
+      }
+      bytes = extent * static_cast<int64_t>(c10::elementSize(*info.dtype));
+    }
+    const int64_t offset =
+        info.arena_offset >= 0
+            ? info.arena_offset + (p.shared_arena ? p.arena_base : 0)
+            : info.output_offset;
+    int64_t planned_first = info.planned_first;
+    int64_t planned_last = info.planned_last;
+    if (!held && info.storage != "arena" && first[b] >= 0) {
+      planned_first = allocated[b] >= 0 ? allocated[b] : first[b];
+      planned_last = released[b] >= 0 ? released[b] : end;
+    }
+    rows.push_back(
+        {static_cast<int64_t>(b),
+         kind,
+         info.device ? (info.device->is_cpu() ? -1 : info.device->index()) : -1,
+         bytes,
+         offset,
+         0,
+         input == p.input_buffers.end() ? -1 : input - p.input_buffers.begin(),
+         output == p.output_buffers.end() ? -1
+                                          : output - p.output_buffers.begin(),
+         first[b],
+         last[b],
+         planned_first,
+         planned_last,
+         -1,
+         address});
+  }
+  for (const auto& [pc, index] : calls) {
+    for (auto row : p.schedules[index].callee->lifetimes()) {
+      row[5] += 1;
+      row[12] = static_cast<int64_t>(pc);
+      rows.push_back(std::move(row));
+    }
+  }
+  return rows;
 }
 
 std::vector<std::vector<double>> Runner::segment_stats() const {
@@ -3028,7 +3400,8 @@ std::vector<int64_t> Runner::graph_stats() const {
           p.detached_outputs,
           graphs,
           pool_bytes,
-          p.live_out_copies};
+          p.live_out_copies,
+          p.graph_nodes};
 }
 
 void Program::collect_bound_storages() {

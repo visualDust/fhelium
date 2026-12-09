@@ -164,7 +164,7 @@ For every persisted value category, test the repository's operational semantics 
 6. Delete the replacement by reference and assert the logical name is absent.
 7. Reopen the store from the same root and verify the remaining inventory.
 
-A tensor byte comparison alone does not prove that depth, scale, prime IDs, polynomial domain, modulus basis, residue representation, or key relation was reconstructed correctly. The store does not record CKKS parameter provenance; verify it through application-owned metadata before use.
+A tensor byte comparison alone does not prove that level, scale, prime IDs, polynomial domain, modulus basis, residue representation, or key relation was reconstructed correctly. The store does not record CKKS parameter provenance; verify it through application-owned metadata before use.
 
 ## Verify the outcome
 

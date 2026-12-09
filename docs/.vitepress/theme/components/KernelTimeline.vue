@@ -10,36 +10,36 @@ const { isDark } = useData()
 const VIEW_WIDTH = 1000
 const VIEW_HEIGHT = 46
 
+const startUs = computed(() => (props.chart.startMs ?? 0) * 1000)
+
 const maximumWindowUs = computed(() =>
-  Math.max(...props.chart.rows.map(row => row.windowMs * 1000), 1),
+  Math.max(...props.chart.rows.map(row => row.windowMs * 1000), startUs.value + 1),
 )
 
 const ticks = computed(() => {
+  const start = startUs.value / 1000
   const maximum = maximumWindowUs.value / 1000
-  const step = maximum > 12 ? 2 : 1
+  const step = maximum - start > 12 ? 2 : 1
   const values: number[] = []
-  for (let value = 0; value <= Math.floor(maximum); value += step) values.push(value)
+  for (let value = Math.ceil(start); value <= Math.floor(maximum); value += step) values.push(value)
   return values
 })
 
 function scale(value: number): number {
-  return (value / maximumWindowUs.value) * VIEW_WIDTH
+  return ((value - startUs.value) / (maximumWindowUs.value - startUs.value)) * VIEW_WIDTH
+}
+
+function visible(row: KernelTimelineRow): KernelRow[] {
+  return row.kernels.filter(kernel => kernel[1] + kernel[2] > startUs.value)
 }
 
 function barWidth(durationUs: number): number {
-  return Math.max(0.6, scale(durationUs))
+  return Math.max(0.6, scale(startUs.value + durationUs))
 }
 
 function color(family: number): string {
   const entry = props.chart.families[family]
   return isDark.value ? entry.dark : entry.light
-}
-
-function milliseconds(value: number): string {
-  return value.toLocaleString('en-US', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })
 }
 
 function kernelTitle(row: KernelTimelineRow, kernel: KernelRow): string {
@@ -55,8 +55,6 @@ function kernelTitle(row: KernelTimelineRow, kernel: KernelRow): string {
           <i class="legend-dot" :style="{ background: color(index) }" />{{ family.label }}
         </span>
       </div>
-      <div class="chart-units">
-      </div>
     </div>
 
     <p class="timeline-context">{{ chart.context }}</p>
@@ -70,10 +68,10 @@ function kernelTitle(row: KernelTimelineRow, kernel: KernelRow): string {
             :viewBox="`0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`"
             preserveAspectRatio="none"
             role="img"
-            :aria-label="`${row.label}: ${milliseconds(row.medianMs)} milliseconds median per call`"
+            :aria-label="row.label"
           >
             <rect
-              v-for="(kernel, index) in row.kernels"
+              v-for="(kernel, index) in visible(row)"
               :key="index"
               :x="scale(kernel[1])"
               y="6"
@@ -85,17 +83,13 @@ function kernelTitle(row: KernelTimelineRow, kernel: KernelRow): string {
             </rect>
           </svg>
         </div>
-        <div class="timeline-stats">
-          <strong>{{ milliseconds(row.medianMs) }} ms</strong>
-          <small>median per call</small>
-          <small>{{ milliseconds(row.busyMs) }} ms GPU busy</small>
-        </div>
+        <strong class="timeline-time">{{ row.medianMs.toFixed(2) }} ms</strong>
       </div>
       <div class="timeline-axis" aria-hidden="true">
         <span
           v-for="tick in ticks"
           :key="tick"
-          :style="{ left: `${(tick * 1000 / maximumWindowUs) * 100}%` }"
+          :style="{ left: `${(scale(tick * 1000) / VIEW_WIDTH) * 100}%` }"
         >
           {{ tick }}
         </span>
@@ -105,16 +99,6 @@ function kernelTitle(row: KernelTimelineRow, kernel: KernelRow): string {
 </template>
 
 <style scoped>
-.kernel-timeline {
-  margin: 20px 0 30px;
-  padding: 14px;
-  border: 1px solid color-mix(in srgb, var(--fhe-c-border) 72%, var(--fhe-c-divider));
-  border-radius: 12px;
-  background:
-    radial-gradient(circle at 84% 0%, color-mix(in srgb, var(--fhe-c-brand) 6%, transparent), transparent 36%),
-    var(--fhe-c-surface);
-  box-shadow: 0 2px 4px color-mix(in srgb, var(--fhe-c-text-1) 4%, transparent), 0 22px 54px color-mix(in srgb, var(--fhe-c-text-1) 9%, transparent);
-}
 
 .chart-toolbar {
   display: flex;
@@ -127,14 +111,13 @@ function kernelTitle(row: KernelTimelineRow, kernel: KernelRow): string {
 }
 .chart-legend { display: flex; flex-wrap: wrap; gap: 8px 16px; color: var(--vp-c-text-2); font-size: 11px; }
 .chart-legend span { display: inline-flex; align-items: center; gap: 6px; }
-.chart-units { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--vp-c-text-3); font-size: 10px; }
 .legend-dot { width: 8px; height: 8px; border-radius: 2px; }
 
 .timeline-context { margin: 0 0 10px; padding: 0 4px; color: var(--vp-c-text-3); font-size: 10px; }
 
 .timeline-rows {
   display: grid;
-  grid-template-columns: 74px minmax(0, 1fr) 132px;
+  grid-template-columns: 74px minmax(0, 1fr) 64px;
   gap: 6px 12px;
   align-items: center;
 }
@@ -148,8 +131,8 @@ function kernelTitle(row: KernelTimelineRow, kernel: KernelRow): string {
   overflow: hidden;
 }
 .timeline-track svg { display: block; width: 100%; height: 46px; }
-.timeline-stats { display: flex; flex-direction: column; gap: 1px; color: var(--vp-c-text-3); font-size: 10px; }
-.timeline-stats strong { color: var(--vp-c-text-1); font-size: 12px; font-weight: 600; }
+
+.timeline-time { color: var(--vp-c-text-1); font-size: 12px; font-weight: 600; }
 
 .timeline-axis { grid-column: 2; position: relative; height: 14px; margin-top: 2px; }
 .timeline-axis span {
@@ -163,7 +146,6 @@ function kernelTitle(row: KernelTimelineRow, kernel: KernelRow): string {
 .timeline-axis span:first-child { transform: none; }
 
 @media (max-width: 720px) {
-  .timeline-rows { grid-template-columns: 60px minmax(0, 1fr); }
-  .timeline-stats { grid-column: 2; flex-direction: row; flex-wrap: wrap; gap: 4px 12px; }
+  .timeline-rows { grid-template-columns: 60px minmax(0, 1fr) 56px; }
 }
 </style>

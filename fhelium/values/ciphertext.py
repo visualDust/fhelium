@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from copy import copy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Self
@@ -18,7 +20,6 @@ from fhelium.values.keys import SeedSpec
 from fhelium.values.tensor_resident import TensorResident
 from fhelium.values._validation import (
     validate_integral_tensor,
-    validate_nonnegative_depth,
     validate_prime_ids,
 )
 
@@ -35,15 +36,15 @@ class Ciphertext(TensorResident):
     u(X)=\sum_{j=0}^{d-1}c_j(X)s(X)^j.
     $$
 
-    Limb row $i$ is modulo the parameter prime ``prime_ids[i]``. The
+    Limb row $i$ is modulo the pool prime ``prime_ids[i]``. The
     final extent indexes coefficients in
     $R=\mathbb{Z}[X]/(X^N+1)$ or NTT evaluations according to
-    ``polynomial_domain``. ``modulus_basis`` selects $Q_\ell$ or $Q_\ell P$;
+    ``polynomial_domain``. ``modulus_basis`` selects the Q basis $Q_B$ or $Q_BP$; a QP value's ``prime_ids`` list the Q basis followed by the spare pool rows $P$, the primes outside every chain basis;
     valid operation states pair coefficient domain with standard residues and
     NTT domain with Montgomery residues. ``scale`` is the positive finite
     actual scale $\Delta(c)$.
 
-    Every member of ``batch_shape`` shares the same depth, scale, component
+    Every member of ``batch_shape`` shares the same scale, component
     count, domain, basis, residue form, and ordered ``prime_ids``.
     Direct construction retains the input dtype, device, and storage; engine
     operations additionally require the engine's configured integral dtype,
@@ -65,7 +66,7 @@ class Ciphertext(TensorResident):
     slot-vector operation through that Engine and leave relinearization,
     rescaling and scale alignment to FHElium
     (:mod:`fhelium.eager._operators`). A result of these operators can hold
-    an unapplied rescale; it reports the depth, scale and ``prime_ids`` it has
+    an unapplied rescale; it reports the scale and ``prime_ids`` it has
     once applied, and access to its other fields applies the rescale in place.
     """
 
@@ -88,7 +89,6 @@ class Ciphertext(TensorResident):
         _uniform_seed = None
 
     data: torch.Tensor
-    depth: int
     scale: float
     prime_ids: tuple[int, ...]
     polynomial_domain: PolynomialDomain = "coefficient"
@@ -97,12 +97,11 @@ class Ciphertext(TensorResident):
 
     def __post_init__(self) -> None:
         self.scale = coerce_scale(self.scale, value_name="Ciphertext")
-        self.depth = validate_nonnegative_depth(
-            self.depth, value_name="Ciphertext"
-        )
         self.data = validate_integral_tensor(self.data, value_name="Ciphertext")
         self.prime_ids = validate_prime_ids(
-            self.prime_ids, value_name="Ciphertext"
+            self.prime_ids,
+            value_name="Ciphertext",
+            require_increasing=self.modulus_basis == "Q",
         )
         if self.data.ndim < 3:
             raise ValueError(
@@ -257,7 +256,7 @@ class Ciphertext(TensorResident):
             raise AttributeError(
                 f"{type(self).__name__!r} object has no attribute {name!r}"
             )
-        if name in ("depth", "scale", "prime_ids"):
+        if name in ("scale", "prime_ids"):
             return getattr(pending, name)
         from fhelium.eager._operators import materialize
 
@@ -401,7 +400,6 @@ class Ciphertext(TensorResident):
 
         result = Ciphertext(
             data=data,
-            depth=self.depth,
             scale=self.scale,
             prime_ids=self.prime_ids,
             polynomial_domain=self.polynomial_domain,
@@ -416,7 +414,6 @@ class Ciphertext(TensorResident):
         cls,
         *,
         data: torch.Tensor,
-        depth: int,
         scale: float,
         prime_ids: tuple[int, ...],
         polynomial_domain: PolynomialDomain,
@@ -430,7 +427,6 @@ class Ciphertext(TensorResident):
         if engine is not None:
             result._engine = engine
         result.data = data
-        result.depth = depth
         result.scale = scale
         result.prime_ids = prime_ids
         result.polynomial_domain = polynomial_domain
@@ -453,7 +449,7 @@ class Ciphertext(TensorResident):
         """Return a storage-sharing RNS row interval and its prime IDs.
 
         ``[start, stop)`` indexes stored limb positions, not global prime IDs.
-        Component and batch axes, depth, scale, and representation state are
+        Component and batch axes, scale, prime ids, and representation state are
         preserved; the result represents part of the same basis, not a rescaled
         value. In-place arithmetic also modifies the corresponding source rows.
         """
@@ -489,7 +485,6 @@ class Ciphertext(TensorResident):
             # Values traced by fhelium.compile record their own stacking.
             return type(first).stack_batch(values)
         metadata = (
-            "depth",
             "scale",
             "prime_ids",
             "polynomial_domain",
@@ -522,7 +517,7 @@ class Ciphertext(TensorResident):
 
         ``[start, stop)`` must be a nonempty interval within the selected axis.
         ``dim`` indexes ``batch_shape`` and accepts negative dimensions. The
-        axis is retained even for a one-item interval. Depth, scale, prime IDs,
+        axis is retained even for a one-item interval. Scale, prime IDs,
         and polynomial and residue representations are preserved. Mutations
         through the returned view also update the corresponding source data.
         """
@@ -585,7 +580,6 @@ class Ciphertext(TensorResident):
         """
 
         self.data = other.data
-        self.depth = other.depth
         self.scale = other.scale
         self.prime_ids = other.prime_ids
         self.polynomial_domain = other.polynomial_domain
@@ -594,9 +588,16 @@ class Ciphertext(TensorResident):
         return self
 
     def __str__(self) -> str:
+        position = ""
+        if self._engine is not None:
+            chain = self._engine.parameters.chain
+            basis = self._engine._q_basis(self)
+            if basis in chain:
+                position = f"level={chain.level(basis)}, "
         return (
             "Ciphertext("
-            f"depth={self.depth}, scale={self.scale}, polynomial_domain={self.polynomial_domain!r}, "
+            f"{position}"
+            f"rows={len(self.prime_ids)}, log2_scale={math.log2(self.scale):.6g}, scale={self.scale}, polynomial_domain={self.polynomial_domain!r}, "
             f"modulus_basis={self.modulus_basis!r}, components={self.component_count}, "
             f"batch_shape={tuple(self.batch_shape)}, "
             f"prime_ids={self.prime_ids}, shape={tuple(self.data.shape)})"

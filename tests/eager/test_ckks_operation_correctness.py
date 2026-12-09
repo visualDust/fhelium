@@ -18,14 +18,15 @@ from collections.abc import Iterator
 import pytest
 import torch
 
+from fhelium import Ring, assemble_chain
 from fhelium import (
     Ciphertext,
-    CkksConfig,
+    CkksParameters,
     Plaintext,
     Preset,
 )
 from fhelium.eager import Engine
-from fhelium.errors import MaximumDepthError, ScaleMismatchError, StateError
+from fhelium.errors import ChainEndError, ScaleMismatchError, StateError
 
 
 _CODEC_ATOL = 1e-5
@@ -53,7 +54,7 @@ def device(request: pytest.FixtureRequest) -> Iterator[str]:
 
 @pytest.fixture(scope="module")
 def _device_engine(device: str) -> Engine:
-    return Engine(Preset.slots8192_scale40_depth7)
+    return Engine(Preset.slots8192_scale40_levels7)
 
 
 @pytest.fixture
@@ -145,7 +146,19 @@ def _assert_decryption_error_distribution(
         f"{operation} returned nonfinite data"
     )
 
-    noise_unit = engine.config.N / engine.config.scale_at(ciphertext.depth)
+    noise_unit = (
+        engine.parameters.ring.N
+        / engine.parameters.chain.scales[
+            (
+                -1
+                - (
+                    len(engine.parameters.chain)
+                    - 1
+                    - engine.parameters.chain.level(ciphertext.prime_ids)
+                )
+            )
+        ]
+    )
     p99_error = float(torch.quantile(error, 0.99))
     rms_error = float(torch.sqrt(torch.mean(error.square())))
     assert rms_error < 6.0 * noise_unit, (
@@ -161,7 +174,7 @@ def _assert_decryption_error_distribution(
 def test_cpu_complete_ckks_engine_surface() -> None:
     """Exercise every Example 1 dependency and the remaining key switches."""
 
-    engine = Engine(Preset.slots8192_scale40_depth7)
+    engine = Engine(Preset.slots8192_scale40_levels7)
     message = _message(engine)
     other = _other_message(engine)
     source = engine.encrypt_message(message)
@@ -179,7 +192,7 @@ def test_cpu_complete_ckks_engine_surface() -> None:
         engine.coefficient_domain_to_ntt_domain(source),
         engine.coefficient_domain_to_ntt_domain(rhs),
     )
-    product = engine.rescale_to_next_depth(engine.relinearize(triplet))
+    product = engine.rescale(engine.relinearize(triplet))
     _assert_decrypts_to(
         engine,
         product,
@@ -198,7 +211,7 @@ def test_cpu_complete_ckks_engine_surface() -> None:
     )
 
     prepared = engine.prepare_plaintext_for_addition(
-        engine.encode(other, depth=source.depth)
+        engine.encode(other, basis=source.prime_ids)
     )
     _assert_decrypts_to(
         engine,
@@ -257,13 +270,13 @@ def _assert_same_rns_value_modulo_primes(
 @pytest.mark.parametrize(
     ("preset", "cuda_ntt_backend"),
     [
-        (Preset.slots8192_scale30_depth9, "radix2_indexed"),
-        (Preset.slots16384_scale30_depth22, "radix2_indexed"),
-        (Preset.slots32768_scale30_depth46, None),
-        (Preset.slots65536_scale30_depth100, "radix2_indexed"),
-        (Preset.slots8192_scale40_depth7, "radix2_indexed"),
-        (Preset.slots16384_scale40_depth16, None),
-        (Preset.slots32768_scale40_depth34, "radix2_indexed"),
+        (Preset.slots8192_scale30_levels9, "radix2_indexed"),
+        (Preset.slots16384_scale30_levels22, "radix2_indexed"),
+        (Preset.slots32768_scale30_levels46, None),
+        (Preset.slots65536_scale30_levels100, "radix2_indexed"),
+        (Preset.slots8192_scale40_levels7, "radix2_indexed"),
+        (Preset.slots16384_scale40_levels16, None),
+        (Preset.slots32768_scale40_levels34, "radix2_indexed"),
         ("suffix-int64", None),
     ],
     ids=[
@@ -277,25 +290,29 @@ def _assert_same_rns_value_modulo_primes(
         "default-compact-suffix-int64-p2",
     ],
 )
-def test_seeded_cpu_cuda_operation_matrix_is_correct_at_multiple_depths(
+def test_seeded_cpu_cuda_operation_matrix_is_correct_at_multiple_consumed_levels(
     preset: Preset | str,
     cuda_ntt_backend: str | None,
 ) -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
 
-    config = (
-        CkksConfig.catalog_suffix_chain(
-            logN=15, scale_bits=40, depth=16, p_count=2
+    parameters = (
+        assemble_chain(
+            ring=Ring(logN=15),
+            rescales=(40,) * 16,
+            terminal=40,
+            auxiliary=(2, 60),
+            scale=2.0**40,
         )
         if preset == "suffix-int64"
-        else CkksConfig.parse(preset)
+        else CkksParameters.parse(preset)
     )
     name = preset if isinstance(preset, str) else preset.value
 
-    cpu = Engine(config, rng_seed=0x12345678, rng_nonce=7)
+    cpu = Engine(parameters, rng_seed=0x12345678, rng_nonce=7)
     cuda = Engine(
-        config,
+        parameters,
         ntt_backend=cuda_ntt_backend,
         allow_automatic_key_generation=False,
     )
@@ -306,19 +323,24 @@ def test_seeded_cpu_cuda_operation_matrix_is_correct_at_multiple_depths(
             cpu_value.data,
             cuda_value.data,
             prime_ids=cpu_value.prime_ids,
-            moduli=tuple(config.moduli),
+            moduli=tuple(parameters.primes),
         )
 
     message = _message(cpu)
     # Consecutive Q primes are grouped while each digit product stays below P,
     # the layout for which the rotation noise bound below holds.
-    p_product = math.prod(config.p_moduli)
+    p_product = math.prod(parameters.moduli_of(parameters.spare_prime_ids))
     bounded_digits: list[tuple[int, ...]] = []
     digit: list[int] = []
-    for prime_id, modulus in enumerate(config.q_moduli):
+    for prime_id, modulus in enumerate(
+        parameters.moduli_of(parameters.chain[-1])
+    ):
         if (
             digit
-            and math.prod(config.q_moduli[i] for i in digit) * modulus
+            and math.prod(
+                parameters.moduli_of(parameters.chain[-1])[i] for i in digit
+            )
+            * modulus
             > p_product
         ):
             bounded_digits.append(tuple(digit))
@@ -334,27 +356,27 @@ def test_seeded_cpu_cuda_operation_matrix_is_correct_at_multiple_depths(
     cuda_rotation_key = cpu_rotation_key.to("cuda:0")
 
     # These product checks need Q capacity for an unrescaled squared scale.
-    # The terminal singleton basis is exercised by final-depth decryption.
-    depths = sorted(
+    # The terminal singleton basis is exercised by final-consumed_levels decryption.
+    consumed_levels = sorted(
         {
             0,
-            (config.max_depth - 1) // 2,
-            config.max_depth - 1,
+            ((len(parameters.chain) - 1) - 1) // 2,
+            (len(parameters.chain) - 1) - 1,
         }
     )
-    with pytest.raises(ValueError, match="depth must be in"):
-        cpu.encrypt_message(message, depth=config.max_depth + 1)
-    with pytest.raises(ValueError, match="depth must be in"):
-        cuda.encrypt_message(message, depth=config.max_depth + 1)
-    for depth in depths:
-        cpu_ciphertext = cpu.encrypt_message(message, depth=depth, device="cpu")
+    for consumed_levels in consumed_levels:
+        cpu_ciphertext = cpu.encrypt_message(
+            message,
+            basis=cpu.parameters.chain[-1 - (consumed_levels)],
+            device="cpu",
+        )
         cuda_ciphertext = cpu_ciphertext.to("cuda:0")
         _assert_decryption_error_distribution(
             cuda,
             cuda_ciphertext,
             message,
             p99_noise_factor=12.0,
-            operation=f"{name} encrypt at depth {depth}",
+            operation=f"{name} encrypt at consumed_levels {consumed_levels}",
         )
 
         cpu_ntt = cpu.coefficient_domain_to_ntt_domain(cpu_ciphertext)
@@ -373,7 +395,7 @@ def test_seeded_cpu_cuda_operation_matrix_is_correct_at_multiple_depths(
             cuda_relinearized,
             message * message,
             p99_noise_factor=0.5,
-            operation=f"{name} relinearize at depth {depth}",
+            operation=f"{name} relinearize at consumed_levels {consumed_levels}",
         )
 
         cpu_rotated = cpu.rotate_with_key(cpu_ciphertext, cpu_rotation_key)
@@ -384,19 +406,19 @@ def test_seeded_cpu_cuda_operation_matrix_is_correct_at_multiple_depths(
             cuda_rotated,
             torch.roll(message, shifts=1),
             p99_noise_factor=12.0,
-            operation=f"{name} rotate at depth {depth}",
+            operation=f"{name} rotate at consumed_levels {consumed_levels}",
         )
 
-        if depth + 1 < config.max_depth:
-            cpu_rescaled = cpu.rescale_to_next_depth(cpu_relinearized)
-            cuda_rescaled = cuda.rescale_to_next_depth(cuda_relinearized)
+        if consumed_levels + 1 < (len(parameters.chain) - 1):
+            cpu_rescaled = cpu.rescale(cpu_relinearized)
+            cuda_rescaled = cuda.rescale(cuda_relinearized)
             assert_value(cpu_rescaled, cuda_rescaled)
             _assert_decryption_error_distribution(
                 cuda,
                 cuda_rescaled,
                 message * message,
                 p99_noise_factor=1.25,
-                operation=f"{name} rescale at depth {depth}",
+                operation=f"{name} rescale at consumed_levels {consumed_levels}",
             )
 
     del cpu, cuda
@@ -410,7 +432,7 @@ def test_cuda_rns_parameters_are_isolated_between_engines(
 ) -> None:
     """Contexts with different rings and RNS bases remain independent."""
 
-    other_engine = Engine(Preset.slots16384_scale40_depth16)
+    other_engine = Engine(Preset.slots16384_scale40_levels16)
     try:
         other_engine.encrypt_message(_message(other_engine))
         message = _message(engine)
@@ -428,25 +450,37 @@ def test_cuda_rns_parameters_are_isolated_between_engines(
         torch.cuda.empty_cache()
 
 
-@pytest.mark.parametrize("depth", [0, 3, 6])
+@pytest.mark.parametrize("consumed_levels", [0, 3, 6])
 def test_codec_encrypt_decrypt_and_convenience_paths_are_correct(
     engine: Engine,
-    depth: int,
+    consumed_levels: int,
 ) -> None:
     """Cover encode/decode, lazy plaintext, encrypt/decrypt and encrypt_message."""
 
     message = _message(engine)
 
-    eager = engine.encode(message, depth=depth)
-    assert eager.is_integer_coefficients and eager.depth == depth
+    eager = engine.encode(
+        message, basis=engine.parameters.chain[-1 - (consumed_levels)]
+    )
+    assert (
+        eager.is_integer_coefficients
+        and (
+            len(engine.parameters.chain)
+            - 1
+            - engine.parameters.chain.level(eager.prime_ids)
+        )
+        == consumed_levels
+    )
     _assert_array_close(
         engine.decode(eager),
         message,
         atol=_CODEC_ATOL,
-        operation=f"encode/decode at depth {depth}",
+        operation=f"encode/decode at consumed_levels {consumed_levels}",
     )
 
-    lazy = engine.plaintext(message, depth=depth)
+    lazy = engine.plaintext(
+        message, basis=engine.parameters.chain[-1 - (consumed_levels)]
+    )
     assert lazy.is_slots
     encrypted = engine.encrypt(lazy, engine.public_key)
     # Consuming operations materialize the required encoded state without
@@ -457,7 +491,7 @@ def test_codec_encrypt_decrypt_and_convenience_paths_are_correct(
         encrypted,
         message,
         atol=_CODEC_ATOL,
-        operation=f"plaintext/encrypt/decrypt_message at depth {depth}",
+        operation=f"plaintext/encrypt/decrypt_message at consumed_levels {consumed_levels}",
     )
 
     decrypted_plaintext = engine.decrypt(encrypted, engine.secret_key)
@@ -469,18 +503,20 @@ def test_codec_encrypt_decrypt_and_convenience_paths_are_correct(
         engine.decode(decrypted_plaintext),
         message,
         atol=_CODEC_ATOL,
-        operation=f"decrypt/decode at depth {depth}",
+        operation=f"decrypt/decode at consumed_levels {consumed_levels}",
     )
 
     convenience = engine.encrypt_message(
-        message, engine.public_key, depth=depth
+        message,
+        engine.public_key,
+        basis=engine.parameters.chain[-1 - (consumed_levels)],
     )
     _assert_decrypts_to(
         engine,
         convenience,
         message,
         atol=_CODEC_ATOL,
-        operation=f"encrypt_message/decrypt_message at depth {depth}",
+        operation=f"encrypt_message/decrypt_message at consumed_levels {consumed_levels}",
     )
 
 
@@ -489,7 +525,7 @@ def test_coefficients_wider_than_scale_prime_use_exact_rns_lift() -> None:
     """An integer coefficient may exceed every active modulus."""
 
     with torch.device("cuda:0"):
-        engine = Engine(Preset.slots8192_scale40_depth7)
+        engine = Engine(Preset.slots8192_scale40_levels7)
         message = torch.full((32,), 2.0e8, dtype=torch.float64)
 
         convenience = engine.decrypt_message(
@@ -511,7 +547,7 @@ def test_coefficients_wider_than_scale_prime_use_exact_rns_lift() -> None:
         standard_rns = operation_ready_data.clone()
         engine.rns_context("cuda:0").from_montgomery_(standard_rns)
         active_moduli = torch.tensor(
-            engine.config.q_moduli,
+            engine.parameters.moduli_of(engine.parameters.chain[-1]),
             dtype=torch.int64,
             device=plaintext_data.device,
         ).view(-1, 1)
@@ -561,7 +597,7 @@ def test_ntt_and_coefficient_state_round_trips_are_correct(
     assert round_trip.limb_count == source.limb_count
     assert round_trip.prime_ids == source.prime_ids
     assert round_trip.modulus_basis == source.modulus_basis
-    assert round_trip.depth == source.depth
+    assert round_trip.prime_ids == source.prime_ids
     assert round_trip.scale == source.scale
     _assert_decrypts_to(
         engine,
@@ -668,7 +704,7 @@ def test_ciphertext_linear_arithmetic_and_encrypted_zero_are_correct(
     assert engine.negate_(inplace) is inplace
     for candidate in (negated, inplace):
         for row, prime_id in enumerate(candidate.prime_ids):
-            modulus = engine.config.moduli[prime_id]
+            modulus = engine.parameters.primes[prime_id]
             assert torch.all(candidate.data[..., row, :] >= 0)
             assert torch.all(candidate.data[..., row, :] < modulus)
     _assert_decrypts_to(
@@ -699,10 +735,10 @@ def test_plaintext_arithmetic_and_plaintext_zero_are_correct(
     factor_message = torch.full((engine.num_slots,), 1.5, dtype=torch.float64)
     source = engine.encrypt_message(message)
     addend = engine.prepare_plaintext_for_addition(
-        engine.encode(addend_message, depth=source.depth)
+        engine.encode(addend_message, basis=source.prime_ids)
     )
     factor = engine.prepare_plaintext_for_multiplication(
-        engine.encode(factor_message, depth=source.depth)
+        engine.encode(factor_message, basis=source.prime_ids)
     )
 
     added = engine.add_plaintext(source, addend)
@@ -734,10 +770,10 @@ def test_plaintext_arithmetic_and_plaintext_zero_are_correct(
 
     source_ntt = engine.coefficient_domain_to_ntt_domain(source)
     multiplied = engine.multiply_plaintext(source_ntt, factor)
-    assert multiplied.depth == source.depth
+    assert multiplied.prime_ids == source.prime_ids
     assert multiplied.polynomial_domain == "ntt"
     assert multiplied.residue_representation == "montgomery"
-    multiplied = engine.rescale_to_next_depth(
+    multiplied = engine.rescale(
         engine.ntt_domain_to_coefficient_domain(multiplied)
     )
     _assert_decrypts_to(
@@ -753,15 +789,15 @@ def test_plaintext_arithmetic_and_plaintext_zero_are_correct(
         engine.multiply_plaintext_(multiplied_inplace, factor)
         is multiplied_inplace
     )
-    assert multiplied_inplace.depth == source.depth
+    assert multiplied_inplace.prime_ids == source.prime_ids
     engine.ntt_domain_to_coefficient_domain_(multiplied_inplace)
-    engine.rescale_to_next_depth_(multiplied_inplace)
+    engine.rescale_(multiplied_inplace)
     _assert_decrypts_to(
         engine,
         multiplied_inplace,
         message * factor_message,
         atol=_MULTIPLICATION_ATOL,
-        operation="multiply_plaintext_ followed by explicit rescale_to_next_depth_",
+        operation="multiply_plaintext_ followed by explicit rescale_to_next_consumed_levels_",
     )
 
     encoded_zero = engine.zero_plaintext_like(addend)
@@ -776,7 +812,7 @@ def test_plaintext_arithmetic_and_plaintext_zero_are_correct(
         operation="zero_plaintext_like(RNS coefficient state)",
     )
     lazy_zero = engine.zero_plaintext_like(
-        engine.plaintext(addend_message, depth=source.depth)
+        engine.plaintext(addend_message, basis=source.prime_ids)
     )
     assert lazy_zero.is_slots
     _assert_array_close(
@@ -819,7 +855,7 @@ def test_multiply_and_relinearize_pipeline_is_correct(
         relinearized.is_coefficient_domain
         and relinearized.residue_representation == "standard"
     )
-    rescaled = engine.rescale_to_next_depth(relinearized)
+    rescaled = engine.rescale(relinearized)
     _assert_decrypts_to(
         engine,
         rescaled,
@@ -851,14 +887,12 @@ def test_plaintext_addition_at_product_scale_before_rescale(
     assert relinearized.scale > 2.0**79
     plaintext = engine.prepare_plaintext_for_addition(
         engine.encode(
-            addend, depth=relinearized.depth, scale=relinearized.scale
+            addend, basis=relinearized.prime_ids, scale=relinearized.scale
         )
     )
     _assert_decrypts_to(
         engine,
-        engine.rescale_to_next_depth(
-            engine.add_plaintext(relinearized, plaintext)
-        ),
+        engine.rescale(engine.add_plaintext(relinearized, plaintext)),
         left_message * right_message + addend,
         atol=_MULTIPLICATION_ATOL,
         operation="product-scale plaintext addition",
@@ -897,7 +931,7 @@ def test_multiply_matches_reference_component_convolution(
         right.data.data_ptr(),
     }
     assert actual.component_count == 3
-    assert actual.depth == left.depth
+    assert actual.prime_ids == left.prime_ids
     assert actual.scale == left.scale * right.scale
     assert actual.prime_ids == left.prime_ids
     assert actual.polynomial_domain == "ntt"
@@ -916,17 +950,23 @@ def test_multiply_rejects_coefficient_domain_inputs(engine: Engine) -> None:
 def test_additive_operations_reject_mismatched_operand_state(
     engine: Engine,
 ) -> None:
-    value = engine.encrypt_message(_message(engine), depth=1)
+    value = engine.encrypt_message(
+        _message(engine), basis=engine.parameters.chain[-2]
+    )
     rescaled = engine.reinterpret_at_scale(value, 2 * value.scale)
-    deeper = engine.mod_switch_to_depth(value, 2)
+    deeper = engine.mod_switch(value, engine.parameters.chain[-3])
     plaintext = engine.prepare_plaintext_for_addition(
-        engine.encode(_message(engine), depth=1, scale=2 * value.scale)
+        engine.encode(
+            _message(engine),
+            basis=engine.parameters.chain[-2],
+            scale=2 * value.scale,
+        )
     )
 
     for operation in (engine.add, engine.subtract):
         with pytest.raises(ScaleMismatchError):
             operation(value, rescaled)
-        with pytest.raises(StateError, match="depth"):
+        with pytest.raises(StateError, match="prime_ids"):
             operation(value, deeper)
     with pytest.raises(ScaleMismatchError):
         engine.add_plaintext(value, plaintext)
@@ -935,18 +975,21 @@ def test_additive_operations_reject_mismatched_operand_state(
 
 
 @pytest.mark.gpu
-def test_final_legal_depth_remains_decryptable() -> None:
-    """A short chain must support decryption at its last legal depth."""
+def test_final_legal_consumed_levels_remains_decryptable() -> None:
+    """A short chain must support decryption at its last legal consumed_levels."""
 
     with torch.device("cuda:0"):
-        base_config = CkksConfig.parse(Preset.slots8192_scale40_depth7)
+        base_parameters = CkksParameters.parse(Preset.slots8192_scale40_levels7)
         engine = Engine(
-            CkksConfig.catalog_suffix_chain(
-                logN=base_config.logN,
-                scale_bits=40,
-                depth=2,
-                p_count=1,
-                enforce_security_budget=False,
+            assemble_chain(
+                ring=Ring(
+                    logN=base_parameters.ring.logN,
+                    enforce_security_budget=False,
+                ),
+                rescales=(40,) * 2,
+                terminal=40,
+                auxiliary=(1, 60),
+                scale=2.0**40,
             ),
         )
         try:
@@ -957,32 +1000,42 @@ def test_final_legal_depth_remains_decryptable() -> None:
                 dtype=torch.float64,
             )
             first = engine.coefficient_domain_to_ntt_domain(
-                engine.encrypt_message(message, depth=0)
+                engine.encrypt_message(
+                    message, basis=engine.parameters.chain[-1]
+                )
             )
             second = engine.coefficient_domain_to_ntt_domain(
-                engine.encrypt_message(message, depth=0)
+                engine.encrypt_message(
+                    message, basis=engine.parameters.chain[-1]
+                )
             )
-            product = engine.rescale_to_next_depth(
+            product = engine.rescale(
                 engine.relinearize(engine.multiply(first, second))
             )
             product = engine.coefficient_domain_to_ntt_domain(product)
             third = engine.coefficient_domain_to_ntt_domain(
-                engine.encrypt_message(message, depth=1)
+                engine.encrypt_message(
+                    message, basis=engine.parameters.chain[-2]
+                )
             )
-            final_product = engine.rescale_to_next_depth(
+            final_product = engine.rescale(
                 engine.relinearize(engine.multiply(product, third))
             )
 
-            assert final_product.depth == engine.max_depth
+            assert (
+                len(engine.parameters.chain)
+                - 1
+                - engine.parameters.chain.level(final_product.prime_ids)
+            ) == (len(engine.parameters.chain) - 1)
             _assert_decrypts_to(
                 engine,
                 final_product,
                 message**3,
                 atol=_MULTIPLICATION_ATOL,
-                operation="decryption at final legal depth",
+                operation="decryption at final legal consumed_levels",
             )
-            with pytest.raises(MaximumDepthError):
-                engine.rescale_to_next_depth(final_product)
+            with pytest.raises(ChainEndError):
+                engine.rescale(final_product)
         finally:
             del engine
             gc.collect()
@@ -1004,11 +1057,11 @@ def test_explicit_key_switch_changes_key_without_changing_message(
     )
     key_data_ref = weakref.ref(switching_key.data)
 
-    for depth in (0, 3):
+    for consumed_levels in (0, 3):
         source = engine.encrypt_message(
             message,
             source_public_key,
-            depth=depth,
+            basis=engine.parameters.chain[-1 - (consumed_levels)],
         )
         switched = engine.switch_key(source, switching_key)
         _assert_decrypts_to(
@@ -1016,7 +1069,7 @@ def test_explicit_key_switch_changes_key_without_changing_message(
             switched,
             message,
             atol=_KEYSWITCH_ATOL,
-            operation=f"switch_key at depth {depth}",
+            operation=f"switch_key at consumed_levels {consumed_levels}",
             secret_key=destination_secret_key,
         )
 
@@ -1033,7 +1086,7 @@ def test_explicit_key_installation_drives_correct_operations() -> None:
 
     with torch.device("cuda:0"):
         engine = Engine(
-            Preset.slots8192_scale40_depth7,
+            Preset.slots8192_scale40_levels7,
             allow_automatic_key_generation=False,
         )
         try:
@@ -1066,7 +1119,7 @@ def test_explicit_key_installation_drives_correct_operations() -> None:
             )
 
             prepared = engine.coefficient_domain_to_ntt_domain(source)
-            squared = engine.rescale_to_next_depth(
+            squared = engine.rescale(
                 engine.relinearize(engine.multiply(prepared, prepared))
             )
             _assert_decrypts_to(
@@ -1171,7 +1224,7 @@ def test_rotation_variants_and_hoisting_are_correct(
     assert keyed_result[0] is not keyed_result[2]
     assert keyed_result[0].data.data_ptr() != keyed_result[2].data.data_ptr()
 
-    restricted = Engine(engine.config, allow_automatic_key_generation=False)
+    restricted = Engine(engine.parameters, allow_automatic_key_generation=False)
     restricted.keys.add(engine.rotation_key(3))
     mixed = restricted.rotate_many_by_steps(source, [3, 6, 3, 0])
     for index, (ciphertext, rotation_step) in enumerate(
@@ -1215,7 +1268,7 @@ def test_real_and_imaginary_parts_are_correct(engine: Engine) -> None:
     message = _message(engine)
     source = engine.encrypt_message(message)
     real = engine.real(source, engine.create_conjugation_key(engine.secret_key))
-    assert real.depth == source.depth
+    assert real.prime_ids == source.prime_ids
     _assert_decrypts_to(
         engine,
         real,
@@ -1231,7 +1284,7 @@ def test_real_and_imaginary_parts_are_correct(engine: Engine) -> None:
         (real, message.real, "real_imag real part"),
         (imaginary, message.imag, "real_imag imaginary part"),
     ):
-        assert value.depth == source.depth
+        assert value.prime_ids == source.prime_ids
         _assert_decrypts_to(
             engine,
             value,
@@ -1251,14 +1304,14 @@ def test_cuda_rotation_keys_on_a_chain_with_60_bit_primes() -> None:
         1099508121601,
         1152921504606748673,
     )
-    config = CkksConfig.suffix_chain(
+    parameters = CkksParameters.suffix_chain(
+        ring=Ring(logN=14),
+        groups=tuple((q,) for q in q_moduli),
+        auxiliary=(1152921504606683137,),
         scale=float(1 << 40),
-        logN=14,
-        q_depth_groups=tuple((q,) for q in q_moduli),
-        p_moduli=(1152921504606683137,),
     )
     with torch.device("cuda:0"):
-        engine = Engine(config, rng_seed=1)
+        engine = Engine(parameters, rng_seed=1)
         secret_key = engine.create_secret_key()
         message = torch.linspace(
             -0.5, 0.5, engine.num_slots, dtype=torch.float64
@@ -1268,7 +1321,10 @@ def test_cuda_rotation_keys_on_a_chain_with_60_bit_primes() -> None:
         )
         for step in (1, 2, 3, -2):
             rotated = engine.rotate_with_key(
-                ciphertext, engine.create_rotation_key(step, secret_key)
+                ciphertext,
+                engine.create_rotation_key(
+                    step, secret_key, p_prime_ids=(len(q_moduli),)
+                ),
             )
             decoded = engine.decrypt_message(
                 rotated, secret_key, is_real=True

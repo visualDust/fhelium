@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from operator import index
@@ -2224,7 +2224,7 @@ class ResidencyManager:
         return state
 
     @contextmanager
-    def _state_access(self) -> Iterator[None]:
+    def _state_access(self) -> Generator[None, None, None]:
         """Acquire state while excluding access during source callbacks.
 
         A timed acquisition loop is deliberate: a different thread may begin

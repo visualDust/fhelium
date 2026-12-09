@@ -6,8 +6,11 @@ from fhelium.config import (
     DEFAULT_CPU_NTT_BACKEND,
     DEFAULT_NTT_BACKEND,
     SUPPORTED_NTT_BACKENDS,
-    CkksConfig,
+    CkksParameters,
+    ModulusChain,
     Preset,
+    Ring,
+    assemble_chain,
     compatible_ntt_backends,
 )
 from fhelium.values import (
@@ -42,6 +45,7 @@ from fhelium.serialization import (
 )
 
 from . import errors, knobs
+from .scope import scope
 
 __all__ = [
     "__version__",
@@ -49,7 +53,7 @@ __all__ = [
     "DEFAULT_NTT_BACKEND",
     "SUPPORTED_NTT_BACKENDS",
     "Ciphertext",
-    "CkksConfig",
+    "CkksParameters",
     "CompressedPlaintext",
     "CompressedPlaintextLayout",
     "ConjugationKey",
@@ -59,6 +63,7 @@ __all__ = [
     "KeySwitchKey",
     "SeedSpec",
     "ModulusBasis",
+    "ModulusChain",
     "Plaintext",
     "PlaintextRepresentation",
     "PolynomialDomain",
@@ -66,11 +71,13 @@ __all__ = [
     "PublicKey",
     "RelinearizationKey",
     "ResidueRepresentation",
+    "Ring",
     "RotationKey",
     "RotationKeySet",
     "SecretKey",
     "TensorResident",
     "ValueFileMetadata",
+    "assemble_chain",
     "compatible_ntt_backends",
     "errors",
     "knobs",
@@ -79,4 +86,5 @@ __all__ = [
     "load_value",
     "loads",
     "save_value",
+    "scope",
 ]

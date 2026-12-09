@@ -13,10 +13,10 @@ import fhelium as fh
 from . import heir_options, translate
 
 
-def _config(args: argparse.Namespace):
-    if args.config_file:
-        return fh.CkksConfig.parse(
-            json.loads(Path(args.config_file).read_text())
+def _parameters(args: argparse.Namespace):
+    if args.parameters_file:
+        return fh.CkksParameters.parse(
+            json.loads(Path(args.parameters_file).read_text())
         )
     if args.preset:
         return fh.Preset(args.preset)
@@ -41,10 +41,10 @@ def main(argv: list[str] | None = None) -> int:
         sub = commands.add_parser(name)
         sub.add_argument(
             "--preset",
-            help="FHElium preset name, e.g. slots8192-scale40-depth7",
+            help="FHElium preset name, e.g. slots8192-scale40-levels7",
         )
         sub.add_argument(
-            "--config-file", help="JSON file of CkksConfig.dumps()"
+            "--parameters-file", help="JSON file of CkksParameters.dumps()"
         )
         sub.add_argument(
             "--bootstrap-profile",
@@ -80,16 +80,16 @@ def main(argv: list[str] | None = None) -> int:
                 help="leave the server function undecorated",
             )
     args = parser.parse_args(argv)
-    config = _config(args)
+    parameters = _parameters(args)
     plan = _plan(args)
     if args.command == "options":
-        if config is None:
-            parser.error("options requires --preset or --config-file")
+        if parameters is None:
+            parser.error("options requires --preset or --parameters-file")
         directory = Path(args.output_dir)
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / "fhelium-params.yaml"
         options = heir_options(
-            config,
+            parameters,
             plan,
             parameter_file=str(path),
             headroom_bits=args.headroom_bits,
@@ -99,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     text = translate(
         args.input,
-        config,
+        parameters,
         plan=plan,
         headroom_bits=args.headroom_bits,
         compile=not args.no_compile,

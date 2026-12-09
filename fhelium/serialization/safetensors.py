@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO, TypeVar, cast
 
 import torch
 
-from fhelium.config import CkksConfig
+from fhelium.config import CkksParameters
 from fhelium.errors import ParameterDigestMismatchError
 from fhelium.native.artifact import (
     decode_container,
@@ -56,14 +56,14 @@ class ValueFileMetadata:
 
 
 def _parameter_digest(
-    parameters: Engine | CkksConfig | None, value: TensorResident | None
+    parameters: Engine | CkksParameters | None, value: TensorResident | None
 ) -> str | None:
     """Digest of ``parameters``; a Ciphertext without them uses its Engine's."""
     if parameters is None and isinstance(value, Ciphertext):
         parameters = value._engine
     if parameters is None:
         return None
-    if isinstance(parameters, CkksConfig):
+    if isinstance(parameters, CkksParameters):
         return parameters.parameter_digest()
     return parameters.parameter_digest
 
@@ -72,7 +72,7 @@ def _encode(
     value: TensorResident,
     *,
     allow_secret: bool,
-    parameters: Engine | CkksConfig | None,
+    parameters: Engine | CkksParameters | None,
     compact: bool,
 ) -> tuple[dict[str, torch.Tensor], dict[str, str], ValueFileMetadata]:
     """Container tensors and metadata of one value, and its file metadata."""
@@ -126,11 +126,11 @@ def save_value(
     *,
     allow_secret: bool = False,
     overwrite: bool = False,
-    parameters: Engine | CkksConfig | None = None,
+    parameters: Engine | CkksParameters | None = None,
 ) -> ValueFileMetadata:
     """Save one value to a file path or a binary file object.
 
-    The file uses the versioned ValueEnvelope representation. A path is written atomically; a file object receives the bytes that :func:`dumps` returns, and ``overwrite`` applies to paths only. ``parameters`` records the :meth:`~fhelium.config.CkksConfig.parameter_digest` of an Engine or configuration; a Ciphertext produced by an Engine records that Engine's digest when ``parameters`` is omitted. Saving a secret key requires ``allow_secret=True``. The file stores plaintext key data; callers must protect the destination and apply any required encryption.
+    The file uses the versioned ValueEnvelope representation. A path is written atomically; a file object receives the bytes that :func:`dumps` returns, and ``overwrite`` applies to paths only. ``parameters`` records the :meth:`~fhelium.config.CkksParameters.parameter_digest` of an Engine or configuration; a Ciphertext produced by an Engine records that Engine's digest when ``parameters`` is omitted. Saving a secret key requires ``allow_secret=True``. The file stores plaintext key data; callers must protect the destination and apply any required encryption.
     """
 
     payload_tensors, safetensors_metadata, metadata = _encode(
@@ -149,7 +149,7 @@ def dumps(
     value: TensorResident,
     *,
     allow_secret: bool = False,
-    parameters: Engine | CkksConfig | None = None,
+    parameters: Engine | CkksParameters | None = None,
     compact: bool = True,
 ) -> bytes:
     """Return the bytes of the value file that :func:`save_value` writes for ``value``.
@@ -216,7 +216,7 @@ def load_value(
     *,
     device: torch.device | str = "cpu",
     expected_type: type[T] | None = None,
-    parameters: Engine | CkksConfig | None = None,
+    parameters: Engine | CkksParameters | None = None,
     check_parameters: bool = True,
 ) -> T:
     """Load one value from a caller-selected value-file path or binary file object.
@@ -264,7 +264,7 @@ def loads(
     *,
     device: torch.device | str = "cpu",
     expected_type: type[T] | None = None,
-    parameters: Engine | CkksConfig | None = None,
+    parameters: Engine | CkksParameters | None = None,
     check_parameters: bool = True,
 ) -> T:
     """Reconstruct one value from the bytes of a value file.
@@ -334,7 +334,7 @@ def load_tensors(
 def _check_value_metadata(
     metadata: ValueFileMetadata,
     expected_type: type | None,
-    parameters: Engine | CkksConfig | None,
+    parameters: Engine | CkksParameters | None,
     check_parameters: bool,
 ) -> None:
     if (

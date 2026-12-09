@@ -6,14 +6,14 @@ Install the agent skill with `npx skills add visualDust/fhelium --skill fhelium`
 
 ## Start
 
-- [Installation](https://fhelium.550w.host/tutorial/installation): install the wheel matching the PyTorch and CUDA build, check `fhelium version` and `fhelium cuda info`
+- [Installation](https://fhelium.550w.host/tutorial/installation): install the wheel matching the PyTorch and CUDA build, check `fhelium version` and `fhelium platform show`
 - [Basic CKKS workflow](https://fhelium.550w.host/tutorial/basic-ckks-workflow): create an Engine and keys, encrypt, evaluate, decrypt
 - [Tutorials](https://fhelium.550w.host/tutorial/): numbered tutorials, one per runnable example in `examples/`
 
 ## Programming
 
-- [Choose a preset and chain depth](https://fhelium.550w.host/how-to/choose-preset-and-depth): preset names, slot capacity, depth and scale schedule
-- [Depth and scale](https://fhelium.550w.host/tutorial/depth-and-scale): rescale, modulus switching, actual scales per depth
+- [Choose a preset and modulus chain](https://fhelium.550w.host/how-to/choose-preset-and-depth): preset names, slot capacity, basis and scale schedule
+- [Modulus chain and scale](https://fhelium.550w.host/tutorial/depth-and-scale): rescale, modulus switching, actual scales per chain basis
 - [Provision the minimum required keyset](https://fhelium.550w.host/how-to/provision-keyset): rotation, relinearization, and conjugation keys a computation needs
 - [Linear layer and polynomial activation](https://fhelium.550w.host/tutorial/linear-layer-and-polynomial): `fhelium.algorithms.linear` and `fhelium.algorithms.polynomial`
 - [Bootstrap a full-slot CKKS ciphertext](https://fhelium.550w.host/tutorial/composable-ckks-bootstrap): `fhelium.bootstrap` plans, keys, and refresh

@@ -1,6 +1,6 @@
 """Actual-scale expressions of translated values.
 
-FHElium records an actual scale $\\Delta$ on every value: a product has scale $\\Delta_a\\Delta_b$ and a rescale from depth $d$ divides by $\\rho_d=D_d/R_d$. Additive operations require bitwise-equal scales. Plaintext encoding scales and input encryption scales are free variables; an addition whose operands differ in a free variable fixes that variable so that the float64 evaluation, in FHElium's order of operations, yields equal scales. Variables that no addition constrains take their nominal value.
+FHElium records an actual scale $\\Delta$ on every value: a product has scale $\\Delta_a\\Delta_b$ and a rescale from level $d$ divides by $\\rho_d=D_d/R_d$. Additive operations require bitwise-equal scales. Plaintext encoding scales and input encryption scales are free variables; an addition whose operands differ in a free variable fixes that variable so that the float64 evaluation, in FHElium's order of operations, yields equal scales. Variables that no addition constrains take their nominal value.
 """
 
 from __future__ import annotations

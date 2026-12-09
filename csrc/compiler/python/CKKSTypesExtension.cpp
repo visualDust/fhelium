@@ -5,10 +5,12 @@
 #include "mlir/Bindings/Python/Nanobind.h"
 #include "mlir/Bindings/Python/NanobindAdaptors.h"
 
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
+#include <optional>
 #include <tuple>
 #include <vector>
 
@@ -17,48 +19,55 @@ using Integers = std::vector<int64_t>;
 
 NB_MODULE(_fhelium_ckks_types, m) {
   m.def(
+      "primes",
+      [](MlirContext context, const Integers& moduli, int64_t ringDimension) {
+        return fheliumPrimesGet(
+            context, moduli.size(), moduli.data(), ringDimension);
+      },
+      nb::arg("context"),
+      nb::arg("moduli"),
+      nb::arg("ring_dimension"));
+  m.def(
       "chain",
       [](MlirContext context,
-         const Integers& qModuli,
-         const Integers& pModuli,
          const Integers& basisOffsets,
          const Integers& basisIds,
          const std::vector<double>& scales,
          const std::vector<double>& divisors,
-         int64_t ringDimension) {
-        return fheliumChainGet(context,
-                               qModuli.size(),
-                               qModuli.data(),
-                               pModuli.size(),
-                               pModuli.data(),
-                               scales.size(),
-                               basisOffsets.data(),
-                               basisIds.size(),
-                               basisIds.data(),
-                               scales.data(),
-                               divisors.data(),
-                               ringDimension);
+         const std::optional<Integers>& auxiliaryOffsets,
+         const Integers& auxiliaryIds) {
+        return fheliumChainGet(
+            context,
+            scales.size(),
+            basisOffsets.data(),
+            basisIds.size(),
+            basisIds.data(),
+            scales.data(),
+            divisors.data(),
+            auxiliaryOffsets ? auxiliaryOffsets->data() : nullptr,
+            auxiliaryIds.size(),
+            auxiliaryIds.data());
       },
       nb::arg("context"),
-      nb::arg("q_moduli"),
-      nb::arg("p_moduli"),
       nb::arg("basis_offsets"),
       nb::arg("basis_ids"),
       nb::arg("scales"),
       nb::arg("rescale_divisors"),
-      nb::arg("ring_dimension"));
+      nb::arg("auxiliary_offsets") = nb::none(),
+      nb::arg("auxiliary_ids") = Integers{});
   m.def(
       "ciphertext_type",
-      [](MlirAttribute chain,
-         int64_t depth,
+      [](MlirContext context,
+         const Integers& primeIds,
          double scale,
          int32_t domain,
          int32_t residues,
          int64_t components,
          int32_t basis,
          const Integers& batch) {
-        return fheliumCiphertextTypeGet(chain,
-                                        depth,
+        return fheliumCiphertextTypeGet(context,
+                                        primeIds.size(),
+                                        primeIds.data(),
                                         scale,
                                         domain,
                                         residues,
@@ -67,8 +76,8 @@ NB_MODULE(_fhelium_ckks_types, m) {
                                         batch.size(),
                                         batch.data());
       },
-      nb::arg("chain"),
-      nb::arg("depth"),
+      nb::arg("context"),
+      nb::arg("prime_ids"),
       nb::arg("scale"),
       nb::arg("domain"),
       nb::arg("residues"),
@@ -77,16 +86,17 @@ NB_MODULE(_fhelium_ckks_types, m) {
       nb::arg("batch_shape"));
   m.def(
       "plaintext_type",
-      [](MlirAttribute chain,
-         int64_t depth,
+      [](MlirContext context,
+         const Integers& primeIds,
          double scale,
          int32_t encoding,
          int32_t domain,
          int32_t residues,
          int32_t basis,
          const Integers& batch) {
-        return fheliumPlaintextTypeGet(chain,
-                                       depth,
+        return fheliumPlaintextTypeGet(context,
+                                       primeIds.size(),
+                                       primeIds.data(),
                                        scale,
                                        encoding,
                                        domain,
@@ -95,8 +105,8 @@ NB_MODULE(_fhelium_ckks_types, m) {
                                        batch.size(),
                                        batch.data());
       },
-      nb::arg("chain"),
-      nb::arg("depth"),
+      nb::arg("context"),
+      nb::arg("prime_ids"),
       nb::arg("scale"),
       nb::arg("encoding"),
       nb::arg("domain"),
@@ -105,8 +115,8 @@ NB_MODULE(_fhelium_ckks_types, m) {
       nb::arg("batch_shape"));
   m.def(
       "compressed_plaintext_type",
-      [](MlirAttribute chain,
-         int64_t depth,
+      [](MlirContext context,
+         const Integers& primeIds,
          double scale,
          int32_t domain,
          int32_t residues,
@@ -114,8 +124,9 @@ NB_MODULE(_fhelium_ckks_types, m) {
          int64_t uniqueCount,
          int32_t basis,
          const Integers& batch) {
-        return fheliumCompressedPlaintextTypeGet(chain,
-                                                 depth,
+        return fheliumCompressedPlaintextTypeGet(context,
+                                                 primeIds.size(),
+                                                 primeIds.data(),
                                                  scale,
                                                  domain,
                                                  residues,
@@ -125,8 +136,8 @@ NB_MODULE(_fhelium_ckks_types, m) {
                                                  batch.size(),
                                                  batch.data());
       },
-      nb::arg("chain"),
-      nb::arg("depth"),
+      nb::arg("context"),
+      nb::arg("prime_ids"),
       nb::arg("scale"),
       nb::arg("domain"),
       nb::arg("residues"),
@@ -161,7 +172,7 @@ NB_MODULE(_fhelium_ckks_types, m) {
         FheliumValueState s = fheliumValueState(type);
         return std::make_tuple(
             s.kind,
-            s.depth,
+            Integers(s.primeIds, s.primeIds + s.primeCount),
             s.scale,
             s.domain,
             s.residues,
@@ -173,7 +184,7 @@ NB_MODULE(_fhelium_ckks_types, m) {
             s.uniqueCount);
       },
       nb::arg("type"),
-      "(kind, depth, scale, domain, residues, encoding, components, "
+      "(kind, prime_ids, scale, domain, residues, encoding, components, "
       "modulus_basis, batch_shape, layout, unique_count); kind 1 is a "
       "ciphertext, 2 a plaintext, 3 a compressed plaintext and 0 any other "
       "type.");

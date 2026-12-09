@@ -33,7 +33,7 @@ A `TensorSignature` records:
 - dtype and tensor layout;
 - `requires_grad`.
 
-A `ValueSignature` additionally records the serialization type and schema, normalized stored arithmetic metadata, and ordered tensor-leaf signatures. That metadata includes fields such as depth, scale, representation, domain, basis, `prime_ids`, and key specialization where present. It does not record CKKS parameter provenance.
+A `ValueSignature` additionally records the serialization type and schema, normalized stored arithmetic metadata, and ordered tensor-leaf signatures. That metadata includes fields such as level, scale, representation, domain, basis, `prime_ids`, and key specialization where present. It does not record CKKS parameter provenance.
 
 Signatures are device-independent. Compatible CPU and CUDA sources can feed the same fixed CUDA buffer, whose storage records the target device.
 
@@ -185,7 +185,7 @@ The application retains responsibility for:
 | Responsibility | Source |
 | --- | --- |
 | Tensor, value, and nested-tree signatures | `fhelium/runtime/signature.py` |
-| CPU and process-visible CUDA topology observation | `fhelium/runtime/topology.py` |
+| CPU and process-visible CUDA topology observation | `csrc/runtime/`, `fhelium/compile/target/` |
 | Host/CUDA capacity and availability snapshots | `fhelium/runtime/memory.py` |
 | Fixed storage, payload copying, and `CopyHandle` | `fhelium/runtime/buffer.py` |
 | Manual capture, replay, output lifetime, and statistics | `fhelium/runtime/cuda_graph.py` |

@@ -21,7 +21,7 @@ captured = fc.capture(rotated_square, engine, (x,))
 print(captured.to_text())
 ```
 
-The printed module defines the alias `#chain` for the modulus-chain attribute once and refers to it in every type. Each ciphertext type lists `depth`, `scale`, `domain`, `residues`, and `components`; each key material lists its role, `prime_ids`, and digit partition. Prime ids below the number of Q primes name Q primes, and the following ids name P primes.
+The printed module carries the prime pool and the modulus chain as the module attributes `fhelium_ckks.primes` and `fhelium_ckks.chain`. Each ciphertext type lists `prime_ids`, the ids of its Q basis in the prime pool, and `scale`, `domain`, `residues`, and `components`; each key material lists its role, `prime_ids`, and digit partition, where `prime_ids` covers the key's source basis followed by its auxiliary primes.
 
 ## 2. Read value state from types
 
@@ -32,10 +32,10 @@ for op in captured.function.entry_block.operations:
     for result in op.results:
         state = fm.value_state(result.type)
         if state.kind is not None:
-            print(op.name, state.depth, state.scale, state.polynomial_domain, state.component_count)
+            print(op.name, state.prime_ids, state.scale, state.polynomial_domain, state.component_count)
 ```
 
-`value_state` returns a `ValueState` with the kind, depth, actual scale, polynomial domain, residue representation, plaintext encoding, component count, modulus basis, batch shape, and compressed-plaintext layout of a type; `kind` is `None` for other types. Depth `-1` and scale `0` mark state that the assignment passes have not filled.
+`value_state` returns a `ValueState` with the kind, Q basis `prime_ids`, actual scale, polynomial domain, residue representation, plaintext encoding, component count, modulus basis, batch shape, and compressed-plaintext layout of a type; `kind` is `None` for other types. Empty `prime_ids` and scale `0` mark state that the assignment passes have not filled.
 
 ## 3. Compare stages
 
@@ -90,11 +90,11 @@ import torch
 from fhelium import Preset
 from fhelium.eager import Engine
 
-engine = Engine(Preset.slots8192_scale40_depth7, rng_seed=1)
+engine = Engine(Preset.slots8192_scale40_levels7, rng_seed=1)
 secret = engine.create_secret_key(device="cpu")
 public = engine.create_public_key(secret, device="cpu")
 relin = engine.create_relinearization_key(secret, device="cpu")
-rotation = engine.create_rotation_key(1, secret, source_depth=1, device="cpu")
+rotation = engine.create_rotation_key(1, secret, source_basis=engine.parameters.chain[-2], device="cpu")
 message = torch.linspace(-0.5, 0.5, engine.num_slots, dtype=torch.float64)
 x = engine.encrypt_message(message, public, device="cpu")
 weights = torch.full_like(message, 0.25)
@@ -102,20 +102,20 @@ weights = torch.full_like(message, 0.25)
 def body(x, weights):
     transformed = engine.coefficient_domain_to_ntt_domain(x)
     square = engine.multiply(transformed, transformed)
-    reduced = engine.rescale_to_next_depth(engine.relinearize(square, relin))
+    reduced = engine.rescale(engine.relinearize(square, relin))
     shifted = engine.rotate_with_key(reduced, rotation)
     total = engine.add(reduced, shifted)
     plain = engine.prepare_plaintext_for_multiplication(
-        engine.encode(weights, depth=total.depth)
+        engine.encode(weights, basis=total.prime_ids)
     )
     product = engine.multiply_plaintext(
         engine.coefficient_domain_to_ntt_domain(total), plain
     )
-    return engine.rescale_to_next_depth(product)
+    return engine.rescale(product)
 
 captured = fc.capture(body, engine, (x, weights))
 svg = captured.to_svg("captured.svg")
-compiled = fc.compile(body, engine=engine, cache=False)
+compiled = fc.compile(body, engine=engine, cache=False, on_miss="compile")
 compiled(x, weights)
 (specialization,) = compiled.specializations
 lowered = specialization.compiled.captured
@@ -128,7 +128,7 @@ Open the SVG in a browser to follow the square, relinearization, rescale, rotati
   <a :href="irFigure('captured')" target="_blank" rel="noopener">
     <img :src="irFigure('captured')" alt="Captured CKKS dataflow for a square, relinearization, rescale, rotation, addition and plaintext product" style="width: 100%; height: auto;">
   </a>
-  <figcaption>Captured module from the CPU example. Amber outlines identify key-switch operations; folder-shaped nodes bind keys and public inputs. State rows show depth, scale as a power of two, domain, residues and component count.</figcaption>
+  <figcaption>Captured module from the CPU example. Amber outlines identify key-switch operations; folder-shaped nodes bind keys and public inputs. State rows show the Q basis size, scale as a power of two, domain, residues and component count.</figcaption>
 </figure>
 
 <details>
@@ -162,7 +162,7 @@ Choose fields from the following table. With `fields=None`, display `name`, `opc
 | --- | --- |
 | `name` | Graph-local SSA result names |
 | `opcode` | Qualified MLIR operation name and key attributes, such as scalar or rotation step |
-| `state` | Compact depth, scale, domain, residue form and component count |
+| `state` | Compact Q basis size, scale, domain, residue form and component count |
 | `role` | Ciphertext, plaintext, compressed plaintext, key, table, tensor or public result roles |
 | `operands` | Ordered SSA operand names |
 | `result_types` | Complete MLIR result types |
@@ -292,4 +292,4 @@ Native operators invoked through operator calls also have source entries. Their 
 
 ## Verify the outcome
 
-The captured module's argument and result types match the depth and scale of the Eager inputs and outputs, and the interpreted result decrypts to the same message as Eager execution of the source. [Example 13](../tutorial/compose-and-execute-compile-pipeline.md) prints a captured module and the operation counts after the pipeline and after lowering.
+The captured module's argument and result types match the prime ids and scale of the Eager inputs and outputs, and the interpreted result decrypts to the same message as Eager execution of the source. [Example 13](../tutorial/compose-and-execute-compile-pipeline.md) prints a captured module and the operation counts after the pipeline and after lowering.

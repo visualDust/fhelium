@@ -56,9 +56,14 @@ def main() -> None:
     ):
         error = error_stats(engine.decrypt_message(ct), reference)
         rows.append(
-            [name, ct.depth, f"{ct.scale:.6e}", f"{error['max_abs']:.3e}"]
+            [
+                name,
+                engine.parameters.chain.level(ct.prime_ids),
+                f"{ct.scale:.6e}",
+                f"{error['max_abs']:.3e}",
+            ]
         )
-    print_table(["operation", "depth", "scale", "max abs error"], rows)
+    print_table(["operation", "level", "scale", "max abs error"], rows)
 
 
 if __name__ == "__main__":

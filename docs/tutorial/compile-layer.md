@@ -10,7 +10,7 @@ $$
 y=g\,(Wx)^2,
 $$
 
-with a plaintext matrix $W$, an encrypted vector $x$, and a Python `float` gain $g$. It uses `slots8192_scale40_depth7` ($N=16384$, 8192 slots, eight Q rows at depth 0, int64 residues). Key generation, encoding of $W$, encryption, and decryption stay outside the compiled function.
+with a plaintext matrix $W$, an encrypted vector $x$, and a Python `float` gain $g$. It uses `slots8192_scale40_levels7` ($N=16384$, 8192 slots, eight Q rows at level 0, int64 residues). Key generation, encoding of $W$, encryption, and decryption stay outside the compiled function.
 
 ## Run the example
 
@@ -19,7 +19,7 @@ python examples/12_compile_layer.py
 python examples/12_compile_layer.py --device cpu --size 8 --runs 5
 ```
 
-The default device is `cuda:0` when CUDA is available. The example prints the depth, scale, and clear-message error of each layer and gain, then the specialization counts, preparation seconds, steady call latency, cache status, and the CUDA Graph route of each specialization.
+The default device is `cuda:0` when CUDA is available. The example prints the level, scale, and clear-message error of each layer and gain, then the specialization counts, preparation seconds, steady call latency, cache status, and the CUDA Graph route of each specialization.
 
 ## A layer as a class
 
@@ -56,7 +56,7 @@ $$
 Wx=\sum_{k=0}^{n-1} d_{-k}\odot\operatorname{roll}(x,-k).
 $$
 
-`linear.plan(transform)` selects a baby-step/giant-step schedule, and `plan.required_rotation_offsets(transform)` lists the rotation keys it needs; the example creates them in one `EvaluationKeySet`. `linear.prepare` encodes the diagonals once for inputs with the depth, scale, and device of `like`; inside the compiled method, `linear.apply(..., prepared=...)` reads those plaintexts as materials and consumes one depth. The square activation relinearizes and rescales, and `multiply_constant` rescales once more, so the output is a two-component ciphertext at depth 3.
+`linear.plan(transform)` selects a baby-step/giant-step schedule, and `plan.required_rotation_offsets(transform)` lists the rotation keys it needs; the example creates them in one `EvaluationKeySet`. `linear.prepare` encodes the diagonals once for inputs with the level, scale, and device of `like`; inside the compiled method, `linear.apply(..., prepared=...)` reads those plaintexts as materials and consumes one level. The square activation relinearizes and rescales, and `multiply_constant` rescales once more, so the output is a two-component ciphertext at level 3.
 
 ## Methods, nested calls, and scalar arguments
 

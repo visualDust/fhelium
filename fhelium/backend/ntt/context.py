@@ -22,7 +22,7 @@ class NttContext:
     passed unchanged to native NTT executors. Transform methods preserve prime
     rows and operand storage unless the method is the functional
     :meth:`forward_to_montgomery` variant. Each transform identifies the rows of
-    ``[*batch, limb, N]`` operands as a complete Q or QP depth basis by their
+    ``[*batch, limb, N]`` operands as a complete Q or QP chain basis by their
     count, as consecutive rows from ``parameter_row_start``, or as arbitrary
     catalog rows ``prime_ids``.
     """
@@ -39,7 +39,7 @@ class NttContext:
             tuple[tuple[int, ...], bool], tuple[torch.Tensor, ...]
         ] = {}
         self.device = rns_context.device
-        self.config = rns_context.config
+        self.parameters = rns_context.parameters
         if ntt_backend is None:
             ntt_backend = (
                 DEFAULT_CPU_NTT_BACKEND
@@ -47,7 +47,9 @@ class NttContext:
                 else DEFAULT_NTT_BACKEND
             )
         self.ntt_policy = resolve_ntt_backend_policy(ntt_backend)
-        validate_ntt_backend_for_log_n(self.ntt_policy, self.config.logN)
+        validate_ntt_backend_for_log_n(
+            self.ntt_policy, self.parameters.ring.logN
+        )
         if (
             self.device.type == "cpu"
             and self.ntt_policy.name != DEFAULT_CPU_NTT_BACKEND
@@ -60,7 +62,7 @@ class NttContext:
         self.ntt_tables = prepare_ntt_tables(
             self.ntt_policy,
             rns_context.modulus_values,
-            self.config.logN,
+            self.parameters.ring.logN,
             rns_params=rns_context.rns_parameter_tensor,
         )
 
@@ -293,6 +295,6 @@ class NttContext:
     def __str__(self) -> str:
         return (
             f"NttContext(backend={self.ntt_backend_name!r}, "
-            f"logN={self.config.logN}, "
+            f"logN={self.parameters.ring.logN}, "
             f"device={self.device}, ntt_policy={self.ntt_policy})"
         )

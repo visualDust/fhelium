@@ -53,8 +53,8 @@ def crt_basis_extension_tables(
         zip(
             *rns_ops.crt_table_set(
                 context.rns_parameter_tensor,
-                list(context.config.moduli),
-                context.config.logN,
+                list(context.parameters.primes),
+                context.parameters.ring.logN,
                 list(source_prime_ids),
                 list(target_prime_ids),
                 method == "normalized",
@@ -85,8 +85,8 @@ def centered_quotient_tables(
     """
     names, tensors = rns_ops.centered_quotient_table_set(
         context.rns_parameter_tensor,
-        list(context.config.moduli),
-        context.config.logN,
+        list(context.parameters.primes),
+        context.parameters.ring.logN,
         list(source_prime_ids),
         list(target_prime_ids),
         list(divisor_prime_ids),

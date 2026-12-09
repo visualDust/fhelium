@@ -49,7 +49,7 @@ def definition() -> dict:
         "output": "the polynomial itself; no target-function approximation",
         "methods": {
             name: {
-                "required_depths": evaluator.required_depths(POLYNOMIAL),
+                "consumed_levels": evaluator.consumed_levels(POLYNOMIAL),
                 "operations": evaluator.operation_inventory(POLYNOMIAL),
                 "baby_step": 4 if name == "paterson_stockmeyer" else None,
             }

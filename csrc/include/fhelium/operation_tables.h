@@ -664,9 +664,9 @@ build_joint_rescale_tables(const RnsBasis& basis,
                            std::string_view basis_conversion);
 
 /// Builds the rational rescale tables from `source_prime_ids` to
-/// `target_prime_ids`. `ntt_input` adds the inverse of the dropped product
-/// on the target rows; supplying `ntt` also selects the dropped inverse and
-/// target forward NTT tables.
+/// `target_prime_ids`, including the inverse of the dropped product on the
+/// target rows. With `ntt_input` and `ntt`, also selects the dropped inverse
+/// and target forward NTT tables.
 FHELIUM_API RescaleTables
 build_rescale_tables(const RnsBasis& basis,
                      c10::IntArrayRef source_prime_ids,

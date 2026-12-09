@@ -111,12 +111,74 @@ class TorchBroadcastImplementation(_OperandResourceImplementation):
         root = cast(int, invocation.attributes["root"])
         if not 0 <= root < group.size:
             raise IndexError(f"group rank {root} is outside [0, {group.size})")
-        local = inputs[0].contiguous()
-        output = builder.alloc(
-            local.shape, dtype=local.dtype, device=local.device
-        )
+        if inputs:
+            local = inputs[0].contiguous()
+            output = builder.alloc(
+                local.shape, dtype=local.dtype, device=local.device
+            )
+        else:
+            output = builder.alloc(
+                cast(tuple[int, ...], invocation.attributes["shape"]),
+                dtype=cast(torch.dtype, invocation.attributes["dtype"]),
+                device=cast(torch.device, invocation.attributes["device"]),
+            )
+            local = output
         builder.collective("broadcast", bound, (local,), (output,), (root,))
         return (output,)
+
+
+@dataclass(frozen=True)
+class TorchAllGatherImplementation(_OperandResourceImplementation):
+    """Gather independent payloads and return views in process-group rank order."""
+
+    name: str = "torch-all-gather"
+    supports_in_place: bool = False
+    operations: tuple[str, ...] = ("fhelium_dist.all_gather",)
+
+    def lower(
+        self,
+        invocation: OperationInvocation,
+        inputs: tuple[torch.Tensor, ...],
+        resources: tuple[BoundResource, ...],
+        builder: ExecBuilder,
+        /,
+    ) -> tuple[torch.Tensor, ...]:
+        bound, group = _bound_group(resources)
+        local = inputs[0].contiguous()
+        output = builder.alloc(
+            (group.size, *local.shape), dtype=local.dtype, device=local.device
+        )
+        builder.collective("all_gather", bound, (local,), (output,))
+        return tuple(output.unbind(0))
+
+
+@dataclass(frozen=True)
+class TorchGatherImplementation(_OperandResourceImplementation):
+    """Gather payloads to the root and return its group-rank-ordered views."""
+
+    name: str = "torch-gather"
+    supports_in_place: bool = False
+    operations: tuple[str, ...] = ("fhelium_dist.gather",)
+
+    def lower(
+        self,
+        invocation: OperationInvocation,
+        inputs: tuple[torch.Tensor, ...],
+        resources: tuple[BoundResource, ...],
+        builder: ExecBuilder,
+        /,
+    ) -> tuple[torch.Tensor, ...]:
+        bound, group = _bound_group(resources)
+        root = cast(int, invocation.attributes["root"])
+        local = inputs[0].contiguous()
+        receives = group.rank == root
+        output = builder.alloc(
+            (group.size if receives else 0, *local.shape),
+            dtype=local.dtype,
+            device=local.device,
+        )
+        builder.collective("gather", bound, (local,), (output,), (root,))
+        return tuple(output.unbind(0)) if receives else ()
 
 
 def _modular_reduction(
@@ -263,6 +325,8 @@ class TorchCiphertextAllReduceImplementation(_OperandResourceImplementation):
 def distributed_operation_contributions() -> tuple[
     TorchProcessGroupQueryImplementation
     | TorchBroadcastImplementation
+    | TorchAllGatherImplementation
+    | TorchGatherImplementation
     | TorchCiphertextAllReduceImplementation,
     ...,
 ]:
@@ -270,12 +334,16 @@ def distributed_operation_contributions() -> tuple[
     return (
         TorchProcessGroupQueryImplementation(),
         TorchBroadcastImplementation(),
+        TorchAllGatherImplementation(),
+        TorchGatherImplementation(),
         TorchCiphertextAllReduceImplementation(),
     )
 
 
 __all__ = [
     "TorchBroadcastImplementation",
+    "TorchAllGatherImplementation",
+    "TorchGatherImplementation",
     "TorchCiphertextAllReduceImplementation",
     "TorchProcessGroupQueryImplementation",
     "TensorCombine",

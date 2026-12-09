@@ -19,8 +19,8 @@ class NativeEncodeImplementation:
     applies the inverse slot embedding, and rounds the scaled coefficients
     with the rounding state, which then advances. The result is an
     integer-valued float64 Tensor. Scaled coefficients must have magnitude
-    below the ``coefficient_bound`` attribute, $Q_d/2$ for the Q primes of
-    the plaintext depth.
+    below the ``coefficient_bound`` attribute, $Q_B/2$ for the Q basis $B$ of
+    the plaintext.
     """
 
     name = "native-ckks-encode"

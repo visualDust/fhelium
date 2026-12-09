@@ -1,94 +1,79 @@
+"""Native observations feed platform topology and benchmark hardware records."""
+
 from __future__ import annotations
+
+import json
+import subprocess
+import sys
 
 import pytest
 import torch
 
 from fhelium.benchmarks.suite.runner import collect_platform
-from fhelium.runtime import (
-    CpuTopology,
-    CudaDeviceInfo,
-    CudaTopology,
-)
+from fhelium.compile import Platform
+from fhelium.native.runtime import query_machine
 
 
-def _cuda_info(index: int) -> CudaDeviceInfo:
-    return CudaDeviceInfo(
-        device=torch.device("cuda", index),
-        name=f"test-cuda-{index}",
-        uuid=f"00000000-0000-0000-0000-{index:012d}",
-        pci_domain_id=0,
-        pci_bus_id=index,
-        pci_device_id=0,
-        compute_capability=(9, 0),
-        total_memory_bytes=1024,
-        multiprocessor_count=1,
-        warp_size=32,
-        l2_cache_bytes=1,
-        memory_bus_width_bits=1,
-        core_clock_khz=1,
-        memory_clock_khz=1,
-        max_threads_per_block=1024,
-        max_threads_per_multiprocessor=1024,
-        shared_memory_per_block_bytes=1,
-        shared_memory_per_multiprocessor_bytes=1,
-    )
+def test_local_platform_uses_native_hardware_and_peer_routes():
+    machine = query_machine()
+    platform = Platform.local()
+    assert machine["host"]["logical_processors"] > 0
+    for numa in machine["host"]["numa_nodes"]:
+        host = platform.nodes[f"host{numa['id']}"]
+        cpu = platform.nodes[f"cpu{numa['id']}"]
+        assert host["capacity_bytes"] == numa["memory_bytes"]
+        assert cpu["compute"]["cpu"]["cpu_ids"] == numa["cpu_ids"]
+    names = platform.device_nodes()
+    for device in machine["devices"]:
+        target = platform.view(names[device["index"]])
+        assert target.identity.name == device["name"]
+        assert target.memory("device").capacity_bytes == device[
+            "memory_bytes"
+        ] // (1 << 30) * (1 << 30)
+    for peer in machine["peers"]:
+        route = platform.routes[
+            f"{names[peer['source']]}.dram->{names[peer['target']]}.dram"
+        ]
+        assert ("p2p" in route["modes"]) == peer["access"]
+        assert ("host-staged" in route["modes"]) == (not peer["access"])
 
 
-def test_cpu_topology_observes_the_host() -> None:
-    topology = CpuTopology.probe()
-
-    assert topology.logical_processor_count is not None
-    assert topology.logical_processor_count > 0
-    assert topology.model
-
-
-def test_cuda_topology_preserves_directional_peer_access(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
-    monkeypatch.setattr(
-        CudaDeviceInfo,
-        "probe",
-        classmethod(lambda cls, index: _cuda_info(index)),
-    )
-    calls: list[tuple[int, int]] = []
-
-    def can_access(source: int, destination: int) -> bool:
-        calls.append((source, destination))
-        return source == 0 and destination == 1
-
-    monkeypatch.setattr(torch.cuda, "can_device_access_peer", can_access)
-    topology = CudaTopology.probe()
-
-    assert topology.peer_access == ((True, True), (False, True))
-    assert calls == [(0, 1), (1, 0)]
-
-    with pytest.raises(ValueError, match="square matrix"):
-        CudaTopology(topology.devices, ((True,), (False, True)))
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
-def test_cuda_topology_observes_visible_devices() -> None:
-    topology = CudaTopology.probe()
-    assert len(topology.devices) == torch.cuda.device_count()
-    current_index = torch.cuda.current_device()
-    assert topology.devices[current_index].compute_capability == (
-        torch.cuda.get_device_capability(current_index)
-    )
-    assert all(
-        topology.peer_access[index][index]
-        for index in range(len(topology.devices))
-    )
-    if len(topology.devices) >= 2:
-        assert topology.peer_access[0][1] == torch.cuda.can_device_access_peer(
-            0, 1
-        )
-
-
-def test_benchmark_platform_observes_selected_execution_device() -> None:
+def test_benchmark_platform_observes_selected_execution_device():
+    machine = query_machine()
     snapshot = collect_platform(torch.device("cpu"))
-    assert snapshot["logical_processors"] > 0
-    assert snapshot["name"]
+    assert (
+        snapshot["logical_processors"] == machine["host"]["logical_processors"]
+    )
+    assert snapshot["name"] == machine["host"]["model"]
     assert snapshot["device"] == "cpu"
     assert snapshot["compute_capability"] is None
+
+
+def test_management_discovery_preserves_parametersurable_cuda_visibility():
+    machine = query_machine()
+    if (
+        len(machine["devices"]) < 2
+        or machine["devices"][0]["backend"] != "cuda"
+    ):
+        pytest.skip("requires multiple visible NVIDIA GPUs")
+    chosen = machine["devices"][-1]
+    result = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            "import json, os, sys; from fhelium.compile import Platform; "
+            "from fhelium.native.runtime import query_machine; "
+            "inventory=query_machine(runtime_devices=False); "
+            "assert not inventory['devices']; "
+            "os.environ['CUDA_VISIBLE_DEVICES']=sys.argv[1]; "
+            "p=Platform.local(calibrated=False); "
+            "print(json.dumps({'gpus': sorted(n['pci_bus_id'] for n in p.nodes.values() if 'component' in n), 'visible': p.device_nodes()}))",
+            chosen["uuid"],
+        ],
+        text=True,
+    )
+    observed = json.loads(result)
+    assert observed["gpus"] == sorted(
+        device["pci_bus_id"] for device in machine["physical_devices"]
+    )
+    assert observed["visible"] == {"0": f"gpu{chosen['physical_index']}"}

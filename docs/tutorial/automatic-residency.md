@@ -9,7 +9,7 @@ This example admits a CKKS working set under a strict managed CUDA budget. A col
 ```bash
 python examples/19_residency_automatic.py \
   --device cuda:0 \
-  --preset slots8192-scale40-depth7
+  --preset slots8192-scale40-levels7
 ```
 
 CUDA is required. The output reports selected reclaim evidence, predicted managed peaks, final cached endpoints, transition count, and decryption error.
@@ -107,7 +107,7 @@ with scope:
                 resident[source_handle],
                 resident[key_handle],
             )
-            output = engine.rescale_to_next_depth(
+            output = engine.rescale(
                 engine.ntt_domain_to_coefficient_domain(
                     engine.multiply_plaintext(
                         engine.coefficient_domain_to_ntt_domain(rotated),

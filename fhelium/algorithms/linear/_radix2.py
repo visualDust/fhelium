@@ -186,7 +186,7 @@ def _compose_diagonal_transforms(
 
     If $A_i$ and $B_j$ are diagonals at offsets $i$ and $j$, their composed
     contribution is $B_j\odot\operatorname{Rot}_j(A_i)$ at offset $i+j$.
-    This algebraic composition collapses several one-depth butterflies into a
+    This algebraic composition collapses several one-level butterflies into a
     single diagonal stage without using sampled matrix multiplication.
     """
 
@@ -226,8 +226,8 @@ class Radix2FourierTransformCompiler:
     scale selected later by the evaluator.
 
     `stage_count` controls only algebraic layer collapse. A smaller value
-    consumes fewer CKKS depths but materializes more diagonals in each stage;
-    a larger value retains sparse butterflies but spends more depths.  The
+    consumes fewer CKKS levels but materializes more diagonals in each stage;
+    a larger value retains sparse butterflies but spends more levels.  The
     choice of direct, BSGS, distributed, or custom execution remains
     independent. ``scale_stage`` places the transform's numerical factor in
     one selected stage; None uses the first forward or final inverse stage.

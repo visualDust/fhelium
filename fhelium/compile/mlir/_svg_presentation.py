@@ -139,7 +139,10 @@ def state_summary(type_: ir.Type) -> str:
         if state.kind == "ciphertext"
         else ""
     )
-    return f"depth={state.depth} · scale={scale}\n{state.polynomial_domain}/{state.residue_representation}{components}"
+    basis = (
+        f"{len(state.prime_ids)} primes" if state.prime_ids else "unassigned"
+    )
+    return f"basis={basis} · scale={scale}\n{state.polynomial_domain}/{state.residue_representation}{components}"
 
 
 def _role(type_: ir.Type) -> str:

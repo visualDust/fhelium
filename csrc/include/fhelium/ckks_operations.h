@@ -576,7 +576,7 @@ FHELIUM_API void scalar_arithmetic_out(const at::Tensor& ciphertext,
 /// Rounding reads the stream `seed` at its current nonce and advances the
 /// nonce by one. Every scaled coefficient must satisfy $|c\Delta| <$
 /// `coefficient_bound`, which callers set to $Q_d/2$ for the product $Q_d$ of
-/// the Q primes of the plaintext depth, so that the residues of the rounded
+/// the Q primes of the plaintext basis, so that the residues of the rounded
 /// coefficients determine them; the default bound requires finite values.
 /// Otherwise the call raises `c10::ValueError` with the largest magnitude
 /// and the scale.

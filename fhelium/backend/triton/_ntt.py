@@ -7,16 +7,15 @@ import re
 import hashlib
 import linecache
 from collections.abc import Callable
-from dataclasses import dataclass, field
-from functools import lru_cache
+from dataclasses import dataclass, field, replace
 from math import prod
-from typing import Any, cast
+from typing import cast
 
 import torch
 
 from fhelium.backend.ntt._stages import NttStages, endpoint_stages
 from fhelium.config.ntt import NttBackendPolicy
-from fhelium.backend.fusion import FusedRegion, RegionOperation, RegionValue
+from fhelium.backend.fusion import FusedRegion
 
 from ._expressions import (
     Anchor,
@@ -26,21 +25,12 @@ from ._expressions import (
     KernelArguments,
     ValueExpr,
 )
-from ._budget import (
-    DEFAULT_KERNEL_BUDGET,
-    KernelBudget,
-    indivisible_kernel,
-    within_budget,
-)
 from ._launch import PreparedKernel
 from ._layout import check_ntt_layouts
-from ._ntt_codegen import (
-    StageEmitter,
-    compile_endpoint,
+from ._ntt_codegen import StageEmitter
+from ._resources import (
     radix2_elements,
-    radix2_geometry,
-    radix2_program,
-    radix2_warps,
+    region_plan,
     round_bits,
 )
 
@@ -102,300 +92,6 @@ class _Step:
     native: bool = False
 
 
-def _steps(
-    graph: BoundGraph, schedules: tuple[NttStages, ...]
-) -> tuple[_Step, ...]:
-    """Schedule stage dependencies and combine ready coefficient partitions."""
-    return _schedule(
-        graph.anchors[0].source.shape[-1],
-        tuple(_inverse(anchor) for anchor in graph.anchors),
-        tuple(
-            frozenset(
-                e.data[0] for e in _anchor_leaves(anchor.source.components)
-            )
-            for anchor in graph.anchors
-        ),
-        schedules,
-    )
-
-
-def _schedule(
-    n: int,
-    inverse: tuple[bool, ...],
-    predecessors: tuple[frozenset[int], ...],
-    schedules: tuple[NttStages, ...],
-) -> tuple[_Step, ...]:
-    nodes: list[_Endpoint] = []
-    chains: list[list[int]] = []
-    dependencies: dict[int, set[int]] = {}
-    for ordinal, schedule in enumerate(schedules):
-        chain = []
-        for part, (start, end, tiled) in enumerate(schedule.intervals):
-            index = len(nodes)
-            nodes.append(
-                _Endpoint(
-                    ordinal,
-                    start,
-                    end,
-                    tiled,
-                    part == 0,
-                    part == len(schedule.intervals) - 1,
-                    not schedule.whole,
-                )
-            )
-            dependencies[index] = {chain[-1]} if chain else set()
-            chain.append(index)
-        chains.append(chain)
-    for ordinal, chain in enumerate(chains):
-        dependencies[chain[0]].update(
-            chains[producer][-1] for producer in predecessors[ordinal]
-        )
-    generated = {
-        index
-        for index, node in enumerate(nodes)
-        if node.prologue or node.epilogue
-    }
-    partitions = {
-        index: node.partition(n, inverse[node.anchor])
-        for index, node in enumerate(nodes)
-        if index in generated
-    }
-    completed: set[int] = set()
-    steps: list[_Step] = []
-
-    def cluster(consumer: int, ready: set[int]) -> list[int]:
-        partition = partitions[consumer]
-        selected: list[int] = []
-        available = set(completed)
-
-        def extend(index):
-            missing = dependencies[index] - available
-            if not missing or not missing <= ready:
-                return False
-            if any(
-                not nodes[p].epilogue
-                or p not in generated
-                or partitions[p] != partition
-                for p in missing
-            ):
-                return False
-            for producer in sorted(missing):
-                selected.append(producer)
-                available.add(producer)
-            selected.append(index)
-            available.add(index)
-            return True
-
-        if not extend(consumer):
-            return []
-        while True:
-            extended = False
-            for index, node in enumerate(nodes):
-                if (
-                    index in available
-                    or not node.prologue
-                    or partitions[index] != partition
-                ):
-                    continue
-                missing = dependencies[index] - available
-                if not (dependencies[index] & set(selected)):
-                    continue
-                if not missing:
-                    selected.append(index)
-                    available.add(index)
-                    extended = True
-                elif extend(index):
-                    extended = True
-            if not extended:
-                return selected
-
-    while len(completed) < len(nodes):
-        ready = {
-            index
-            for index in range(len(nodes))
-            if index not in completed and dependencies[index] <= completed
-        }
-        choices = [
-            cluster(index, ready)
-            for index, node in enumerate(nodes)
-            if index not in completed and node.prologue
-        ]
-        selected = max(choices, key=len, default=[])
-        if selected:
-            steps.append(_Step(tuple(nodes[index] for index in selected)))
-            completed.update(selected)
-            continue
-        # Advance unfinished branches before materializing their ready ends,
-        # allowing a join to consume several producer endpoints together.
-        index = min(ready, key=lambda index: (nodes[index].epilogue, index))
-        node = nodes[index]
-        steps.append(_Step((node,), index not in generated))
-        completed.add(index)
-    return tuple(steps)
-
-
-def _limit_steps(
-    steps: tuple[_Step, ...], limit: int | None
-) -> tuple[_Step, ...]:
-    if limit is None:
-        return steps
-    return tuple(
-        part
-        for step in steps
-        for part in (
-            (step,)
-            if step.native
-            else tuple(
-                _Step(step.endpoints[start : start + limit])
-                for start in range(0, len(step.endpoints), limit)
-            )
-        )
-    )
-
-
-def _fusion_qualified(region: FusedRegion, max_endpoints: int | None) -> bool:
-    """Require a generated expression group when whole or unresolved anchors occur.
-
-    Semantic matching is independent of this qualification. A complete native
-    transform contributes no generated operation, and wrapping separate single
-    expressions around it does not establish fusion. Known stage partitions use
-    the execution scheduler; unresolved geometry proves only local expression
-    groups. This is an eligibility check, not a latency estimate.
-    """
-    from fhelium.backend.ntt._selection import select_operation_policy
-    from ._layout import generated_structure
-
-    from ._matching import transform
-
-    operations = region.operations
-    anchors = tuple(op for op in operations if transform(op))
-    if not anchors:
-        return True
-    schedules = []
-    sizes = []
-    inverse = []
-    for op in anchors:
-        shape = op.operands[0].shape
-        dimension = op.operands[0].state.get("ring_dimension")
-        n = (
-            shape[-1]
-            if shape is not None
-            else dimension
-            if isinstance(dimension, int)
-            else None
-        )
-        log_n = n.bit_length() - 1 if n is not None else None
-        policy = select_operation_policy(op, log_n=log_n)
-        direction = op.name in _INVERSE
-        schedules.append(
-            endpoint_stages(policy, log_n, direction)
-            if policy is not None
-            else None
-        )
-        sizes.append(n)
-        inverse.append(direction)
-    if all(plan is not None and not plan.whole for plan in schedules):
-        return True
-
-    selected = set(operations)
-    anchor_ids: dict[RegionOperation, int] = {
-        op: index for index, op in enumerate(anchors)
-    }
-
-    @lru_cache(maxsize=None)
-    def expression(
-        value: RegionValue,
-    ) -> tuple[frozenset[RegionOperation], frozenset[int]]:
-        owner = value.owner
-        if owner is None or owner not in selected:
-            return frozenset(), frozenset()
-        if owner in anchor_ids:
-            return frozenset(), frozenset((anchor_ids[owner],))
-        nodes: set[RegionOperation] = set()
-        dependencies: set[int] = set()
-        for operand in owner.operands:
-            pure, prior = expression(operand)
-            nodes.update(pure)
-            dependencies.update(prior)
-        # Component extraction is a storage view rather than a generated compute.
-        structure = generated_structure(owner)
-        if structure is not None and structure.layout not in (
-            "select",
-            "transform",
-        ):
-            nodes.add(owner)
-        return frozenset(nodes), frozenset(dependencies)
-
-    inputs = tuple(expression(op.operands[0]) for op in anchors)
-    prefix_nodes = frozenset().union(*(nodes for nodes, _ in inputs))
-    outputs = tuple(expression(value) for value in region.outputs)
-    if (
-        all(plan is not None and plan.intervals for plan in schedules)
-        and len(set(sizes)) == 1
-    ):
-        steps = _limit_steps(
-            _schedule(
-                sizes[0],
-                tuple(inverse),
-                tuple(deps for _, deps in inputs),
-                tuple(schedules),
-            ),
-            max_endpoints,
-        )
-        completed = {
-            endpoint.anchor: order
-            for order, endpoint in enumerate(
-                e for step in steps for e in step.endpoints if e.epilogue
-            )
-        }
-        first = min(completed, key=completed.__getitem__)
-        stores: list[set[RegionOperation]] = [set() for _ in anchors]
-        for nodes, dependencies in outputs:
-            ready = max(dependencies, key=completed.__getitem__, default=first)
-            # Recomputing an already materialized prologue for an external use
-            # must not turn two separate singleton expressions into a gain.
-            stores[ready].update(nodes - prefix_nodes)
-        for step in steps:
-            if step.native:
-                continue
-            group: set[RegionOperation] = set()
-            for endpoint in step.endpoints:
-                if endpoint.transform:
-                    group.add(anchors[endpoint.anchor])
-                if endpoint.prologue:
-                    group.update(inputs[endpoint.anchor][0])
-                if endpoint.epilogue:
-                    group.update(stores[endpoint.anchor])
-            if len(group) >= 2:
-                return True
-        return False
-
-    # Unknown schedules never count as generated transforms. Pointwise chains
-    # remain provable without concrete tables, shapes or stage partitions.
-    decomposed = {
-        i
-        for i, plan in enumerate(schedules)
-        if plan is not None and not plan.whole
-    }
-    if any(
-        len(nodes) >= 2 or bool(nodes) and i in decomposed
-        for i, (nodes, _) in enumerate(inputs)
-    ):
-        return True
-    groups: dict[frozenset[int], set[RegionOperation]] = {}
-    for nodes, dependencies in outputs:
-        group = groups.setdefault(dependencies, set())
-        group.update(nodes - prefix_nodes)
-        if (
-            len(group) >= 2
-            or group
-            and dependencies
-            and dependencies <= decomposed
-        ):
-            return True
-    return False
-
-
 def _prior_leaves(
     graph: BoundGraph, step: _Step, stores: tuple[tuple[ValueExpr, ...], ...]
 ) -> tuple[Expr, ...]:
@@ -422,55 +118,18 @@ class _Kernel:
     ``source`` uses runtime layout arguments: data
     strides, row counts and batch extents enter as int64 arguments listed in
     ``scalars``. ``inputs`` lists the region input numbers the kernel reads,
-    in parameter order.
+    in parameter order; ``loads`` counts its coefficient loads at the program
+    index (:func:`~fhelium.backend.triton._resources.step_usage`).
     """
 
     source: str
     inputs: tuple[int, ...]
     scalars: tuple[int, ...]
     elements: int
-
-    @property
-    def loads(self) -> int:
-        """Return the number of coefficient loads in ``source``."""
-        return len(_ELEMENT_LOAD.findall(self.source))
+    loads: int = 0
 
 
-_ELEMENT_LOAD = re.compile(
-    r"= tl\.load\((?!twiddles|roots|rns_parameters)[^\n]*\bindex\b"
-)
-
-
-def _source(
-    graph: BoundGraph,
-    schedules: tuple[NttStages, ...],
-    step: _Step,
-    stores: tuple[tuple[ValueExpr, ...], ...],
-    writes: tuple[int, ...],
-    bits: int,
-) -> _Kernel:
-    """Generate one step at its interval's program size within the load budget.
-
-    Every coefficient load of a program may be issued ahead of the arithmetic
-    that consumes it, so a program holds up to ``elements x loads`` values;
-    prologues and epilogues that combine many operands use smaller programs.
-    """
-    first = step.endpoints[0]
-    elements = radix2_elements(
-        1,
-        bits,
-        radix2_program(first.end - first.start, first.tiled, bits)
-        if first.transform
-        else None,
-    )
-    while True:
-        kernel = _source_at(
-            graph, schedules, step, stores, writes, elements, bits
-        )
-        smaller = radix2_elements(kernel.loads, bits, elements)
-        if smaller == elements:
-            return kernel
-        elements = smaller
+_FLAT_LOAD = re.compile(r"= tl\.load\([^\n]*\bflat\b")
 
 
 def _source_at(
@@ -576,7 +235,6 @@ def _source_at(
             )
             overrides[lane][expr] = name
 
-    flat_defined = False
     for position, endpoint in enumerate(step.endpoints):
         ordinal = endpoint.anchor
         anchor = graph.anchors[ordinal]
@@ -756,16 +414,13 @@ def _source_at(
                         lines.append(
                             f"tl.store({output_names[output.root]} + {planar(ordinal, component, batches, index)}, {value}, mask=mask)"
                         )
-            if contiguous:
-                if not flat_defined:
-                    flat_defined = True
-                    lines.extend(
-                        (
-                            f"flat = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block})",
-                            "flat_mask = flat < N",
-                        )
-                    )
-                flat = Emitter(graph.layouts, names, segment_index=True)
+            if block is not None and contiguous:
+                # Its own names: values assigned in the part loop must not
+                # rebind the transform's values of other shapes.
+                flat = Emitter(
+                    graph.layouts, names, prefix="flat_", segment_index=True
+                )
+                body = []
                 for output in contiguous:
                     for component, expression in enumerate(output.components):
                         start = len(flat.lines)
@@ -777,10 +432,35 @@ def _source_at(
                             None,
                             "flat_mask",
                         )
-                        lines.extend(flat.lines[start:])
-                        lines.append(
+                        body.extend(flat.lines[start:])
+                        body.append(
                             f"tl.store({output_names[output.root]} + {planar(ordinal, component, batches, 'flat')}, {value}, mask=flat_mask)"
                         )
+                # These outputs read no transform result, so they run over
+                # the program's block in parts whose loads stay within the
+                # load budget, independently of the transform's program size.
+                part = radix2_elements(
+                    sum(bool(_FLAT_LOAD.search(line)) for line in body),
+                    bits,
+                    block,
+                )
+                if part == block:
+                    lines.extend(
+                        (
+                            f"flat = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block})",
+                            "flat_mask = flat < N",
+                            *body,
+                        )
+                    )
+                else:
+                    lines.extend(
+                        (
+                            f"for flat_part in range({block // part}):",
+                            f"    flat = tl.program_id(0).to(tl.int64) * {block} + flat_part * {part} + tl.arange(0, {part})",
+                            "    flat_mask = flat < N",
+                            *("    " + line for line in body),
+                        )
+                    )
     if prior_loads:
         pattern = re.compile(r"\bprior_\w+")
         placed: list[str] = []
@@ -846,88 +526,59 @@ def _source_at(
     )
 
 
-@lru_cache(maxsize=1024)
-def _kernel(source: str) -> Any:
-    return compile_endpoint(source)
+def _plan_steps(graph, schedules, kernels, stores, output_roots, bits):
+    """Steps of a region plan (:func:`~fhelium.backend.triton._resources.region_plan`) with their scratch liveness and generated sources.
 
-
-def _plan_steps(
-    graph, schedules, steps, stores, output_roots, kernel_budget, bits
-):
-    """Bound generated endpoint groups and recompute their scratch liveness."""
+    A step reads the scratch of the earlier anchors its expressions read and of its endpoints without a prologue, and writes the scratch of its endpoints that a later step reads or continues; an anchor that is a region output is stored through that output.
+    """
     aliases = {
         i: value.root
         for i, anchor in enumerate(graph.anchors)
         for value in output_roots
         if value.root == anchor.result.root
     }
-    sources = {}
-    while True:
-        writes = []
-        required = []
-        prior_ids = []
-        for position, step in enumerate(steps):
-            prior = tuple(
-                sorted({e.data[0] for e in _prior_leaves(graph, step, stores)})
-            )
-            prior_ids.append(prior)
-            emitted = []
-            for endpoint in step.endpoints:
-                ordinal = endpoint.anchor
-                if not endpoint.epilogue:
-                    emitted.append(ordinal)
-                    continue
-                future = tuple(
-                    expr
-                    for later in steps[position + 1 :]
-                    for expr in _prior_leaves(graph, later, stores)
-                )
-                if any(e.data[0] == ordinal for e in future):
-                    emitted.append(ordinal)
-            # An escaped anchor is stored through its output alias at this step.
-            emitted = tuple(
+    steps, writes, required, prior_ids, sources = [], [], [], [], []
+    generated: dict[tuple, _Kernel] = {}
+    for kernel in kernels:
+        step = _Step(
+            tuple(_Endpoint(*e) for e in kernel["endpoints"]), kernel["native"]
+        )
+        present = {e.anchor for e in step.endpoints}
+        prior = tuple(sorted(set(kernel["scratch_reads"]) - present))
+        emitted = tuple(kernel["scratch_writes"])
+        steps.append(step)
+        writes.append(emitted)
+        prior_ids.append(prior)
+        required.append(
+            set(prior)
+            | {e.anchor for e in step.endpoints if not e.prologue}
+            | set(emitted)
+            | {
                 i
-                for i in emitted
-                if i not in aliases
-                or not any(e.anchor == i and e.epilogue for e in step.endpoints)
+                for i in aliases
+                if any(e.anchor == i and e.epilogue for e in step.endpoints)
+            }
+        )
+        if step.native:
+            sources.append(None)
+            continue
+        key = (step, emitted)
+        source = generated.get(key)
+        if source is None:
+            source = generated[key] = replace(
+                _source_at(
+                    graph,
+                    schedules,
+                    step,
+                    stores,
+                    emitted,
+                    kernel["elements"],
+                    bits,
+                ),
+                loads=kernel["loads"],
             )
-            writes.append(emitted)
-            required.append(
-                set(prior)
-                | {e.anchor for e in step.endpoints if not e.prologue}
-                | set(emitted)
-                | {
-                    i
-                    for i in aliases
-                    if any(e.anchor == i and e.epilogue for e in step.endpoints)
-                }
-            )
-        kernels = []
-        for position, step in enumerate(steps):
-            if step.native:
-                kernels.append(None)
-                continue
-            key = (step, writes[position])
-            kernel = sources.get(key)
-            if kernel is None:
-                kernel = _source(
-                    graph, schedules, step, stores, writes[position], bits
-                )
-                sources[key] = kernel
-            if not within_budget(kernel.source, kernel_budget):
-                if len(step.endpoints) < 2:
-                    raise indivisible_kernel(kernel.source, kernel_budget)
-                middle = len(step.endpoints) // 2
-                steps = (
-                    *steps[:position],
-                    _Step(step.endpoints[:middle]),
-                    _Step(step.endpoints[middle:]),
-                    *steps[position + 1 :],
-                )
-                break
-            kernels.append(kernel)
-        else:
-            return steps, writes, required, prior_ids, kernels
+        sources.append(source)
+    return tuple(steps), writes, required, prior_ids, sources
 
 
 def _shared_outputs(graph, steps, stores, writes, prior_ids, last_use, aliases):
@@ -987,18 +638,20 @@ def _execution_call(source, filename, namespace):
 
 @dataclass(frozen=True)
 class NttExecution:
-    """Execute dependency-selected endpoints with live tables and planned storage."""
+    """Execute the steps of a region plan with live tables and planned storage.
+
+    ``kernels`` are the kernels of :func:`~fhelium.backend.triton._resources.region_plan`: generated steps with their endpoints, program size, loads, warps and grid, and native stage ranges.
+    """
 
     graph: BoundGraph
     schedules: tuple[NttStages, ...]
-    steps: tuple[_Step, ...]
+    kernels: tuple[dict, ...]
     output_roots: tuple[ValueExpr, ...]
     stores: tuple[tuple[ValueExpr, ...], ...]
     dtype: torch.dtype
     device: torch.device
     table_strides: tuple[tuple[tuple[int, ...], ...], ...]
     complete: tuple[Callable | None, ...]
-    kernel_budget: KernelBudget = DEFAULT_KERNEL_BUDGET
     _call: Callable = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
@@ -1015,13 +668,11 @@ class NttExecution:
         steps, writes, required, prior_ids, sources = _plan_steps(
             graph,
             self.schedules,
-            self.steps,
+            self.kernels,
             self.stores,
             self.output_roots,
-            self.kernel_budget,
             bits,
         )
-        object.__setattr__(self, "steps", steps)
         last_use = {
             i: position for position, ids in enumerate(required) for i in ids
         }
@@ -1050,7 +701,7 @@ class NttExecution:
         )
         allocated = set(aliases)
         radix = 32 if self.dtype == torch.int32 else 62
-        for position, step in enumerate(self.steps):
+        for position, step in enumerate(steps):
             for ordinal in sorted(required[position] - allocated):
                 shape = graph.anchors[ordinal].result.shape
                 if ordinal in shared:
@@ -1091,42 +742,14 @@ class NttExecution:
                     ]
                 lines.append(f"        {symbol}({', '.join(args)})")
             else:
-                first = step.endpoints[0]
-                width, spacing = first.partition(
-                    n, _inverse(graph.anchors[first.anchor])
-                )
-                radix2 = (
-                    first.transform
-                    and self.schedules[first.anchor].radix is None
-                )
                 kernel = sources[position]
-                grid = (
-                    radix2_geometry(n, first.start, first.end, kernel.elements)[
-                        0
-                    ]
-                    if radix2
-                    else n // width
-                    if spacing is None
-                    else (n // width + 127) // 128,
-                    # Batches of one row run adjacently and share its tables in L2.
-                    batches,
-                    rows,
-                )
+                planned = self.kernels[position]
+                first = step.endpoints[0]
                 symbol = f"launch_{position}"
                 prepared = PreparedKernel(
-                    _kernel(kernel.source),
-                    grid,
-                    num_warps=radix2_warps(
-                        n,
-                        first.start,
-                        first.end,
-                        kernel.elements,
-                        bits,
-                        kernel.loads,
-                    )
-                    if radix2
-                    else 4,
-                    source=(_kernel, kernel.source),
+                    ("endpoint", kernel.source),
+                    tuple(planned["grid"]),
+                    num_warps=planned["warps"],
                 )
                 namespace[symbol] = prepared
                 scratch_ids = tuple(
@@ -1207,9 +830,10 @@ class NttExecution:
         graph: BoundGraph,
         values: tuple[torch.Tensor, ...],
         tables: tuple[torch.Tensor, ...],
+        region: FusedRegion,
+        region_inputs: tuple[torch.Tensor, ...],
         *,
         max_endpoints: int | None = None,
-        kernel_budget: KernelBudget = DEFAULT_KERNEL_BUDGET,
     ) -> NttExecution:
         first = values[0]
         if first.device.type != "cuda" or first.dtype not in (
@@ -1246,6 +870,7 @@ class NttExecution:
         )
 
         schedules = []
+        policies = []
         strides = []
         complete = []
         for anchor in graph.anchors:
@@ -1259,6 +884,7 @@ class NttExecution:
                     device_type=first.device.type, log_n=log_n
                 )
             policy = cast(NttBackendPolicy, policy)
+            policies.append(policy.name)
             schedule = endpoint_stages(policy, log_n, _inverse(anchor))
             if schedule is None:
                 raise ValueError(f"NTT schedule is incompatible with N={n}")
@@ -1308,34 +934,29 @@ class NttExecution:
                 else None
             )
         schedules = tuple(schedules)
-        steps = _steps(graph, schedules)
-        steps = _limit_steps(steps, max_endpoints)
-        completed_order = {
-            endpoint.anchor: position
-            for position, endpoint in enumerate(
-                e for step in steps for e in step.endpoints if e.epilogue
-            )
-        }
-        first_completed = min(completed_order, key=completed_order.__getitem__)
-        stores: list[list[ValueExpr]] = [[] for _ in graph.anchors]
-        for value in outputs:
-            ready = max(
-                (e.data[0] for e in _anchor_leaves(value.components)),
-                key=completed_order.__getitem__,
-                default=first_completed,
-            )
-            stores[ready].append(value)
+        error, kernels, stored = region_plan(
+            region,
+            region_inputs,
+            first.dtype.itemsize,
+            max_endpoints,
+            {
+                anchor.operation: policy
+                for anchor, policy in zip(graph.anchors, policies, strict=True)
+            },
+        )
+        if error:
+            raise ValueError(f"The region has no generated plan ({error})")
+        stores = [[graph.roots[root] for root in roots] for roots in stored]
         return cls(
             graph,
             schedules,
-            steps,
+            tuple(kernels),
             outputs,
             tuple(tuple(v) for v in stores),
             first.dtype,
             first.device,
             tuple(strides),
             tuple(complete),
-            kernel_budget,
         )
 
     def execute(

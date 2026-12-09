@@ -4,7 +4,7 @@ A compiled callable passes through capture, the pass pipeline, preparation, lowe
 
 ## Prerequisites
 
-Keep the full exception, the source of the compiled function, and representative input metadata (device, depth, scale, domain, component count). Record material symbols without printing secret payloads.
+Keep the full exception, the source of the compiled function, and representative input metadata (device, level, scale, domain, component count). Record material symbols without printing secret payloads.
 
 ## 1. Locate the stage
 
@@ -30,6 +30,8 @@ Capture runs the Python body with traced ciphertexts. Engine operations append o
 | `compile found <n> Engines reachable from the source and its arguments; select one with engine=` | Several Engines are reachable from the function's arguments, closure, globals, defaults, or bound instance. Pass `engine=`. |
 | `captured outputs must be traced values, got <type>` | The function returns a Python scalar, a Tensor, or a value it did not compute from its arguments. Return ciphertexts or plaintexts, alone or in tuples and lists. |
 | `cannot bind <type> as a material` | The function passes an object to an Engine operation that is neither a key, a Tensor, a CKKS value, nor a process group. Pass one of those types. |
+| `a <type> used by the function shares storage with the call argument <path> without a recorded Tensor computation from it, ...` | The function reads a value whose storage belongs to an argument but which it did not compute through recorded Tensor operations, for example through `torch.from_dlpack` or NumPy. Compute it with Tensor operations on the argument's Tensors, such as `p.data.reshape(...)`, or pass it as an argument. |
+| `capture cannot record a <type> formed from Tensors computed from the call arguments; pass it as an argument` | The function constructs a key from Tensors computed from an argument. Construct the key outside the function and pass it as an argument. |
 | `cannot record ATen argument of type <type>` | A PyTorch operator on a Tensor that an Engine operation consumes has an argument capture cannot record. Compute the Tensor before the call and pass it as an argument. |
 | An `AttributeError` or `TypeError` on a traced value | The body reads ciphertext residues, branches on a ciphertext, or calls an Engine method whose Eager definition reads residues. Express the computation with Engine operations, or call that method between compiled calls. |
 

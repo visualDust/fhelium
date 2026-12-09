@@ -9,17 +9,20 @@
 #include <optional>
 #include <vector>
 
+#include "../../common/backend_dispatch.h"
+#include "../../common/cuda/device_properties.h"
+#include "../../common/launch.h"
 #include "../backends.h"
 #include "../random_core.h"
 
 #define FHELIUM_RANDOM_GPU_STREAM(device) \
   c10::cuda::getCurrentCUDAStream(device).stream()
 namespace fhelium::random::gpu::detail_cuda {
+// Grids span the multiprocessors of the executing or described device.
 inline int multiprocessor_count(int device) {
-  int count = 0;
-  C10_CUDA_CHECK(cudaDeviceGetAttribute(
-      &count, cudaDevAttrMultiProcessorCount, device));
-  return count;
+  return static_cast<int>(fhelium::describe::multiprocessors(
+      at::cuda::getDeviceProperties(static_cast<c10::DeviceIndex>(device))
+          ->multiProcessorCount));
 }
 }  // namespace fhelium::random::gpu::detail_cuda
 

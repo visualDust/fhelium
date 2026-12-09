@@ -10,10 +10,10 @@ sys.path.insert(0, sys.argv[1])
 from fhelium.backend.fusion import FusedRegion, RegionValue
 from fhelium.backend.ntt._stages import NttStages
 from fhelium.backend.triton._expressions import ExpressionGraph, InputLayout
-from fhelium.backend.triton._ntt import _Endpoint, _Step, _source, _plan_steps
+from fhelium.backend.triton._ntt import _plan_steps
 from fhelium.backend.triton._pointwise import PointwisePlan
-from fhelium.backend.triton._budget import DEFAULT_KERNEL_BUDGET, kernel_cost
-from fhelium.backend.triton._ntt_codegen import compile_endpoint
+from fhelium.backend.triton import _pointwise
+from fhelium.backend.triton._jit import function
 
 n, groups, terms = 16, 8, 24
 
@@ -36,7 +36,7 @@ ct, plain, output = bundle(2), bundle(), bundle(2, "coefficient")
 def region(inverse):
     arguments = [RegionValue("polynomial", t) for t in (ct, *((ct,) * groups), *((plain,) * (groups * terms)))]
     parameters, twiddle = RegionValue("parameters", {}), RegionValue("table", plain)
-    fused = FusedRegion((*arguments, parameters, twiddle), (), (), "triton-ntt-fused")
+    fused = FusedRegion((*arguments, parameters, twiddle), (), (), "triton-fused", _pointwise.MONTGOMERY_SITES)
     shared = arguments[0]
     results = []
     for g in range(groups):
@@ -63,33 +63,38 @@ operands = [torch.randint(0, q, (2, 1, n), dtype=torch.int64, generator=generato
 operands += [torch.randint(0, q, (1, n), dtype=torch.int64, generator=generator) for _ in range(groups*terms)]
 operands += [parameters_data, twiddle_data]
 
-# Splitting endpoints under a smaller kernel budget preserves every output.
+# Kernels of fewer endpoints, as the fusion plan forms them under the
+# Montgomery call-site limit, preserve every output.
 expression = ExpressionGraph(region(True))
 data_indices, _ = expression.input_indices
 data = tuple(operands[i] for i in data_indices)
 layouts = tuple(InputLayout(tuple(t.shape), tuple(t.stride()), i <= groups) for i,t in zip(data_indices,data,strict=True))
 graph = expression.bind(layouts)
-step = _Step(tuple(_Endpoint(i, 0, 4, True, True, True) for i in range(groups)))
 schedules = (NttStages(None, ((0, 4, True),)),) * groups
 stores = tuple((value,) for value in graph.outputs)
-kernel = _source(graph, schedules, step, stores, (), 2)
+
+def plan(parts):
+    kernels = [
+        {"endpoints": [(i, 0, 4, True, True, True) for i in part], "native": False, "scratch_reads": [], "scratch_writes": [], "elements": n, "loads": 0}
+        for part in parts
+    ]
+    return _plan_steps(graph, schedules, kernels, stores, graph.outputs, 2)
+
+(kernel,) = plan([range(groups)])[4]
 outputs = tuple(torch.empty((2,1,n),dtype=torch.int64) for _ in range(groups))
 arguments = [*(data[i] for i in kernel.inputs), *outputs]
 for _ in range(groups):
     arguments.extend((twiddle_data, *twiddle_data.stride()))
 arguments.extend((parameters_data, *parameters_data.stride(), 62, n, 128, *kernel.scalars))
-compile_endpoint(kernel.source)[(1,1,1)](*arguments, num_warps=4)
-unchanged = _plan_steps(graph, schedules, (step,), stores, graph.outputs, kernel_cost(kernel.source), 2)
-assert unchanged[0] == (step,) and unchanged[4][0].source == kernel.source
-steps, writes, required, prior, kernels = _plan_steps(graph, schedules, (step,), stores, graph.outputs, (256, 1536, 12000), 2)
-assert len(steps) > 1 and not any(writes) and not any(prior)
+function("endpoint", kernel.source)[(1,1,1)](*arguments, num_warps=4)
+steps, writes, required, prior, kernels = plan([range(groups // 2), range(groups // 2, groups)])
 bounded = tuple(torch.empty_like(t) for t in outputs)
 for part, emitted in zip(steps, kernels, strict=True):
     arguments = [*(data[i] for i in emitted.inputs), *(bounded[e.anchor] for e in part.endpoints)]
     for _ in part.endpoints:
         arguments.extend((twiddle_data, *twiddle_data.stride()))
     arguments.extend((parameters_data, *parameters_data.stride(), 62, n, 128, *emitted.scalars))
-    compile_endpoint(emitted.source)[(1,1,1)](*arguments, num_warps=4)
+    function("endpoint", emitted.source)[(1,1,1)](*arguments, num_warps=4)
 assert all(torch.equal(a,b) for a,b in zip(outputs,bounded,strict=True))
 # Pointwise partitions retain complete ordered reductions and every output.
 expression = ExpressionGraph(region(False))
@@ -97,12 +102,9 @@ data_indices, _ = expression.input_indices
 data = tuple(operands[i] for i in data_indices)
 layouts = tuple(InputLayout(tuple(t.shape), tuple(t.stride()), i <= groups) for i,t in zip(data_indices,data,strict=True))
 graph = expression.bind(layouts)
-plans = [PointwisePlan.build(graph, kernel_budget=budget) for budget in (None, (64,1536,12000))]
+whole = PointwisePlan.build(graph, montgomery_sites=1 << 30)
+plans = [whole, PointwisePlan.build(graph)]
 assert plans[0].kernel_count == 1 and plans[1].kernel_count > 1
-default_pointwise = PointwisePlan.build(graph)
-assert default_pointwise.kernel_count > 1
-from fhelium.backend.triton._budget import DEFAULT_KERNEL_BUDGET, DEFAULT_POINTWISE_BUDGET
-assert DEFAULT_KERNEL_BUDGET[0] == 768 and DEFAULT_POINTWISE_BUDGET[0] == 128
 
 def leaves(plan):
     if plan.parts:

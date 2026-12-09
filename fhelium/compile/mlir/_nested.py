@@ -1,14 +1,17 @@
 """Calls of separately compiled functions from a captured function.
 
-A compiled callable that another compiled function calls during capture is recorded as one ``fhelium_ckks.call`` of its own specialization (:class:`NestedCall`). Linking turns the call into an ``exec.call`` of a declared function whose Runner is the specialization's own planned schedule (:class:`ExternalCallee`): the caller passes the Ciphertext payloads and the constants that vary between call sites, and the Runner supplies the other constants as bound when the specialization was prepared.
+A compiled callable that another compiled function calls during capture is recorded as one ``fhelium_ckks.call`` of its own specialization (:class:`NestedCall`), from the facts that the specialization's pass pipeline determines (:class:`Planned`). Linking turns the call into an ``exec.call`` of a declared function whose Runner is the specialization's own planned schedule (:class:`ExternalCallee`): the caller passes the Ciphertext payloads and the constants that vary between call sites, which the specialization's linked recipes identify (:class:`CalleeAbi`), and the Runner supplies the other constants as bound when the specialization was prepared.
 """
 
 from __future__ import annotations
 
 import contextlib
 import functools
-from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+import hashlib
+import json
+from collections.abc import Generator, Mapping, Sequence
+from concurrent.futures import Future
+from dataclasses import dataclass, field
 from typing import Any, cast
 
 import torch
@@ -23,7 +26,7 @@ Layout = tuple[tuple[int, ...], tuple[int, ...], torch.dtype, torch.device]
 
 
 @contextlib.contextmanager
-def suspended(engine: Any) -> Iterator[None]:
+def suspended(engine: Any) -> Generator[None, None, None]:
     """Run ``engine``'s operations and Tensor calls eagerly while a capture of ``engine`` is active on this thread."""
     from torch.utils._python_dispatch import _disable_current_modes
 
@@ -212,22 +215,166 @@ def external_callee(
 
 
 @dataclass(eq=False)
+class Planned:
+    """The facts of a called specialization that capturing a call of it reads, known after its pass pipeline and before its lowering and link.
+
+    ``positions`` are the call-argument positions of its Ciphertext arguments and ``results`` its result states and output structure. ``located`` maps its materials found in the call arguments to their paths and ``reads`` lists the materials that its schedule reads outside the preparation function. ``preparation`` and ``materials`` are its preparation function and the materials bound when it was captured, from which a call site prepares its own derived materials. ``future`` completes with the resident :class:`~._compile.Specialization` once it is lowered and linked, or with the error of that compilation.
+    """
+
+    positions: tuple[int, ...]
+    results: Any
+    located: dict[str, Any]
+    reads: frozenset[str]
+    preparation: Preparation | None
+    materials: Mapping[str, object]
+    future: Future = field(default_factory=Future)
+
+    @functools.cached_property
+    def derived(self) -> dict[str, frozenset[str]]:
+        """The prepared materials computed from located materials, with those sources."""
+        if self.preparation is None:
+            return {}
+        return {
+            output: sources & self.located.keys()
+            for output, sources in dependencies(self.preparation).items()
+            if not sources.isdisjoint(self.located)
+        }
+
+    @functools.cached_property
+    def sited(self) -> tuple[str, ...]:
+        """The materials that a call site passes: the located materials that the schedule reads, then the derived prepared materials."""
+        return (
+            *sorted(self.reads & self.located.keys()),
+            *sorted(self.derived),
+        )
+
+    @property
+    def specialization(self) -> Any:
+        """The resident specialization, waiting for its compilation."""
+        return self.future.result()
+
+
+@dataclass(frozen=True)
+class CalleeAbi:
+    """How the linked schedule of a called specialization reads its inputs.
+
+    ``recipes`` are its constant recipes (:attr:`._link.LinkedFunction.constant_sources`), whose order is the order of its constant inputs after the Ciphertext payloads; ``states`` its result states and ``capture_safe`` whether every instruction of its schedule may run in a captured Graph segment. ``digest`` identifies these facts in the trace keys of callers.
+    """
+
+    recipes: tuple[tuple[str, object, int], ...]
+    states: tuple[Any, ...]
+    capture_safe: bool
+    digest: str
+
+    @classmethod
+    def of(cls, specialization: Any) -> CalleeAbi:
+        recipes = tuple(specialization.recipes)
+        states = tuple(state for _, state in specialization.results.outputs)
+        text = json.dumps(
+            [recipes, [repr(state) for state in states]],
+            sort_keys=True,
+            default=str,
+        )
+        return cls(
+            recipes,
+            states,
+            _capture_safe(specialization, _ungraphed(specialization)),
+            hashlib.sha256(text.encode()).hexdigest(),
+        )
+
+
+@dataclass(frozen=True)
+class _Declared:
+    """The callee of a schedule linked without the called specialization's Runner, which the loading process binds by name (``extern:<symbol>``)."""
+
+    capture_safe: bool
+
+    def fixed_tensors(self) -> list[torch.Tensor]:
+        return []
+
+
+@dataclass(eq=False)
 class NestedCall:
     """One specialization called from a captured function.
 
-    ``symbol`` names the ``fhelium_ckks.call`` callee and the declared ``exec`` function. The call operands are ``ciphertexts`` Ciphertext values followed by material values; ``operands`` gives, per varying constant of the specialization (indices ``varying``), the material operand and payload position it is read from. ``arguments`` and ``results`` are the layouts of the declared function's inputs and results, ``types`` the MLIR types of the Ciphertext operands that the specialization was compiled for, and ``name`` identifies the called function in messages.
+    ``symbol`` names the ``fhelium_ckks.call`` callee and the declared ``exec`` function, and ``name`` identifies the called function in messages. The call operands are ``ciphertexts`` Ciphertext values followed by the call site's values of the specialization's ``materials`` (:attr:`Planned.sited`). ``arguments`` and ``results`` are the layouts of the Ciphertext payloads and results, and ``types`` the MLIR types of the Ciphertext operands that the specialization was compiled for. ``planned`` holds the called specialization in the process that captured the call; a compile process receives its ABI as ``declared_abi`` instead.
+
+    Linking resolves the constants that vary between call sites from the ABI (:attr:`varying`): a material of the specialization is read from its operand, and a plaintext table with a varying member is built from the call site's members (:meth:`held` binds the others).
     """
 
     symbol: str
     name: str
-    specialization: Any
     ciphertexts: int
-    varying: tuple[int, ...]
-    operands: tuple[tuple[int, int], ...]
+    materials: tuple[str, ...]
     arguments: tuple[Layout, ...]
     results: tuple[Layout, ...]
-    callee: ExternalCallee
-    types: tuple[str, ...] = ()
+    types: tuple[str, ...]
+    planned: Planned | None = None
+    declared_abi: CalleeAbi | None = None
+
+    @functools.cached_property
+    def abi(self) -> CalleeAbi:
+        if self.declared_abi is not None:
+            return self.declared_abi
+        return CalleeAbi.of(self.specialization)
+
+    @property
+    def specialization(self) -> Any:
+        return cast(Planned, self.planned).specialization
+
+    @functools.cached_property
+    def varying(self) -> tuple[int, ...]:
+        """The indices of the recipes that each call site passes."""
+        sited = set(self.materials)
+        return tuple(
+            j
+            for j, (kind, item, _) in enumerate(self.abi.recipes)
+            if (kind == "material" and item in sited)
+            or (
+                kind == "plaintexts"
+                and not sited.isdisjoint(cast(Any, item)["members"])
+            )
+        )
+
+    @functools.cached_property
+    def callee(self) -> Any:
+        if self.planned is None:
+            return _Declared(self.abi.capture_safe)
+        return external_callee(self.specialization, self.varying)
+
+    def detached(self) -> NestedCall:
+        """This call with the called specialization's ABI in place of the specialization, for a compile process."""
+        return NestedCall(
+            self.symbol,
+            self.name,
+            self.ciphertexts,
+            self.materials,
+            self.arguments,
+            self.results,
+            self.types,
+            declared_abi=self.abi,
+        )
+
+    def held(self) -> dict[str, object]:
+        """The members of varying plaintext tables that the specialization binds itself, as the caller's materials ``<symbol>/<member>``."""
+        sited = set(self.materials)
+        found: dict[str, object] = {}
+        for j in self.varying:
+            kind, item, _ = self.abi.recipes[j]
+            if kind != "plaintexts":
+                continue
+            for member in cast(Any, item)["members"]:
+                if member not in sited:
+                    found[f"{self.symbol}/{member}"] = (
+                        self.specialization.materials[member]
+                    )
+        return found
+
+    @property
+    def kernel_provenance(self) -> dict[str, Any]:
+        if self.planned is None:
+            return {}
+        return self.specialization.kernel_provenance
 
     def runner(self) -> Any:
         """The callee Runner that the caller's Runner calls: on the shared Arena of a CUDA device, otherwise with a private arena."""
@@ -264,13 +411,14 @@ class NestedCall:
             for kind, item in function.schedule.outputs
         )
 
-    def declaration(self) -> str:
-        arguments = ", ".join(_buffer("input", item) for item in self.arguments)
+    def declaration(self, constants: Sequence[Layout]) -> str:
+        """The declaration of the called function whose varying constants have the layouts ``constants``."""
+        arguments = ", ".join(
+            _buffer("input", item) for item in (*self.arguments, *constants)
+        )
         results = ", ".join(_buffer("output", item) for item in self.results)
         safe = (
-            " attributes {exec.capture_safe}"
-            if self.callee.capture_safe
-            else ""
+            " attributes {exec.capture_safe}" if self.abi.capture_safe else ""
         )
         return f"func.func private @{self.symbol}({arguments}) -> ({results}){safe}"
 
@@ -305,9 +453,11 @@ class Derived:
 
 
 __all__ = [
+    "CalleeAbi",
     "Derived",
     "ExternalCallee",
     "NestedCall",
+    "Planned",
     "dependencies",
     "external_callee",
     "layout",

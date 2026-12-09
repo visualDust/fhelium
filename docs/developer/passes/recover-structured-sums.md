@@ -25,7 +25,7 @@ A tree that meets neither condition is unchanged. Rotations of one source are le
 
 ## Implementation
 
-The pass is a function pass in `csrc/compiler/lib/Dialect/CKKS/Transforms/RecoverStructuredSums.cpp`. For each block it finds the roots (`add` results that are not inner sums) and collects each tree by a depth-first walk, left operand first, so that leaves keep program order. Plaintext-product trees are clustered by the sorted ciphertext pointers and result type in a map; rotation trees are collected in a second walk. Each `add` belongs to one tree, so the pass is linear in the number of operations apart from the logarithmic map lookups.
+The pass is a function pass in `csrc/compiler/lib/Dialect/CKKS/Transforms/RecoverStructuredSums.cpp`. For each block it finds the roots (`add` results that are not inner sums) and collects each tree by a level-first walk, left operand first, so that leaves keep program order. Plaintext-product trees are clustered by the sorted ciphertext pointers and result type in a map; rotation trees are collected in a second walk. Each `add` belongs to one tree, so the pass is linear in the number of operations apart from the logarithmic map lookups.
 
 ## Example
 

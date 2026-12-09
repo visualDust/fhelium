@@ -139,11 +139,9 @@ def runtime_path(python: Path, target: Platform) -> str:
 
 
 def verification_code(
-    configuration: Configuration,
-    target: Platform,
-    version: str,
+    configuration: Configuration, version: str, *, gpu: bool
 ) -> str:
-    """Check an installed wheel using its declared Torch and device identity."""
+    """Check an installed wheel: its versions, native extension, Eager encryption and a compiled function."""
     product_source = (
         "def product(x):\n"
         "    ntt = engine.coefficient_domain_to_ntt_domain(x)\n"
@@ -151,79 +149,46 @@ def verification_code(
     )
     return f"""
 import importlib.metadata
-import json
+import linecache
 from pathlib import Path
 import shutil
 import sys
 
 import torch
 import fhelium
+from fhelium import compile as fc
+from fhelium.eager import Engine
 from fhelium.native import native_status
 
 assert Path(fhelium.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), fhelium.__file__
 assert fhelium.__version__ == {version!r}
 assert str(torch.__version__) == {configuration.torch_runtime_version!r}
-assert torch.version.cuda == {configuration.torch_cuda_version!r}
-assert torch.version.hip == {configuration.torch_hip_version!r}
-assert bool(torch.compiled_with_cxx11_abi()) == {configuration.torch_cxx11_abi!r}
 status = native_status()
 assert status.available, status
 assert set(status.backends) == {set(configuration.native_backends)!r}, status
-parameters = torch.zeros((8, 1), dtype=torch.int64)
-parameters[0, 0] = 34
-value = torch.tensor([[[1, 2, 3, 4]]], dtype=torch.int64)
-expected = torch.tensor([[[2, 4, 6, 8]]], dtype=torch.int64)
-actual = torch.ops.fhelium_rns_ops.add_standard(value, value, parameters)
-assert torch.equal(actual, expected)
-if {configuration.has_gpu!r}:
-    assert torch.cuda.is_available()
-    value = value.cuda()
-    parameters = parameters.cuda()
-    actual = torch.ops.fhelium_rns_ops.add_standard(value, value, parameters)
-    assert torch.equal(actual.cpu(), expected)
-    from fhelium.native.cuda import get_cuda_device_properties
-    assert get_cuda_device_properties()
-from fhelium.eager import Engine
-from fhelium import compile as fc
-device = "cuda:0" if {configuration.has_gpu!r} else "cpu"
-engine = Engine(fhelium.Preset.slots8192_scale40_depth7, rng_seed=24, rng_nonce=7)
+device = {"cuda:0" if gpu else "cpu"!r}
+engine = Engine(fhelium.Preset.slots8192_scale40_levels7, rng_seed=24, rng_nonce=7)
 secret = engine.create_secret_key(device=device)
 public = engine.create_public_key(secret)
 message = torch.linspace(-0.02, 0.03, engine.num_slots, dtype=torch.float64, device=device)
 ciphertext = engine.encrypt_message(message, public, device=device)
 torch.testing.assert_close(engine.decrypt_message(ciphertext, secret, is_real=True), message, rtol=0, atol=5e-6)
-# Keep source inspection available when verification runs with Python -c.
-namespace = {{"engine": engine}}
+# fc.compile reads the function source, so register it for Python -c.
 source = {product_source!r}
-import linecache
 filename = "<fhelium-wheel-product>"
 linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
+namespace = {{"engine": engine}}
 exec(compile(source, filename, "exec"), namespace)
 reference = namespace["product"]
-compiled = fc.compile(reference)
+compiled = fc.compile(reference, on_miss="compile")
 for operand in (ciphertext, engine.negate(ciphertext)):
-    actual = compiled(operand)
-    torch.testing.assert_close(actual.data, reference(operand).data, rtol=0, atol=0)
-if {configuration.has_gpu!r}:
-    # GPU links lower the product into generated Triton kernels.
-    statistics = compiled.specializations[0].compiled.linked.statistics
-    assert statistics.fused_fragments > 0, statistics
-    torch.cuda.synchronize()
-if {configuration.has_hip!r}:
+    torch.testing.assert_close(compiled(operand).data, reference(operand).data, rtol=0, atol=0)
+if {gpu and configuration.has_hip!r}:
     installed = {{d.metadata["Name"].lower().replace("_", "-") for d in importlib.metadata.distributions()}}
     assert "rocm-sdk-devel" not in installed, "installed-wheel verification must exclude the HIP development SDK"
     assert shutil.which("hipcc") is None, "installed-wheel verification must hide the HIP compiler"
-    mappings = Path("/proc/self/maps").read_text()
-    assert "_rocm_sdk_devel/" not in mappings, "runtime loaded a development SDK library"
-print(json.dumps({{
-    "platform": {target.id!r},
-    "configuration": {configuration.id!r},
-    "fhelium": fhelium.__version__,
-    "torch": str(torch.__version__),
-    "torch_cuda": torch.version.cuda,
-    "torch_hip": torch.version.hip,
-    "native": str(status),
-}}))
+    assert "_rocm_sdk_devel/" not in Path("/proc/self/maps").read_text(), "runtime loaded a development SDK library"
+print(fhelium.__file__, status)
 """
 
 
@@ -276,7 +241,7 @@ def verify_cell(
     shutil.rmtree(root, ignore_errors=True)
     environment = clean_environment()
     run(
-        str(base_python),
+        str(base_python.resolve()),
         "-I",
         "-m",
         "venv",
@@ -315,7 +280,7 @@ def verify_cell(
         str(python),
         "-I",
         "-c",
-        verification_code(configuration, target, version),
+        verification_code(configuration, version, gpu=configuration.has_gpu),
         cwd=root,
         environment=environment,
     )

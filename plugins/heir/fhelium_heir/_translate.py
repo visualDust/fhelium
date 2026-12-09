@@ -1,6 +1,6 @@
 r"""Translation of a HEIR CKKS module into FHElium Python source.
 
-The translator first evaluates the module at translation time. The client packing functions are traced to index tables, the server preprocessing function is evaluated to the slot messages of its plaintexts, and the server computation is executed over abstract ciphertexts that carry an FHElium depth and an actual-scale expression (:mod:`fhelium_heir._scale`). A HEIR level $\ell$ maps to depth $d=d_1-\ell$ for the deepest depth $d_1$ of :func:`fhelium_heir.depth_range`, or of the module's maximum level when the module's own parameters define the configuration. Plaintext encoding scales and input encryption scales are solved so that every addition sees equal actual scales; the solved values are written into the generated source as literals.
+The translator first evaluates the module at translation time. The client packing functions are traced to index tables, the server preprocessing function is evaluated to the slot messages of its plaintexts, and the server computation is executed over abstract ciphertexts that carry an FHElium level and an actual-scale expression (:mod:`fhelium_heir._scale`). A HEIR level $h$ maps to FHElium level $h+o$, where $o$ is the lower endpoint of :func:`fhelium_heir.level_range`; $o=0$ when the module supplies its own parameters. Plaintext encoding scales and input encryption scales are solved so that every addition sees equal actual scales; the solved values are written into the generated source as literals.
 
 The code generator then emits the server computation operation by operation: ``scf.for`` and ``scf.if`` become Python ``for`` and ``if`` statements, tensors of ciphertexts become Python lists, index arithmetic becomes Python integer arithmetic, and CKKS operations become Engine calls or :mod:`fhelium_heir._runtime` helpers.
 """
@@ -30,7 +30,7 @@ from ._heir import (
     symbol_name,
 )
 from ._interp import DYNAMIC, Interpreter
-from ._options import bootstrap_plan, configuration, depth_range
+from ._options import bootstrap_plan, resolve_parameters, level_range
 from ._syntax import Builtin, Dialect, Number, Op, Shaped
 
 # -- abstract values -----------------------------------------------------------
@@ -38,7 +38,7 @@ from ._syntax import Builtin, Dialect, Number, Op, Shaped
 
 @dataclass
 class _Ct:
-    depth: int
+    level: int
     scale: _scale.Node
     size: int = 2
 
@@ -182,42 +182,46 @@ def _is_client(roles: list[str]) -> bool:
     )
 
 
-# -- configuration ----------------------------------------------------------------
+# -- parameters ----------------------------------------------------------------
 
 
-def _config_and_source(
-    config: Any, module: Module
-) -> tuple[fh.CkksConfig, str]:
-    if config is None:
+def _parameters_and_source(
+    parameters: Any, module: Module
+) -> tuple[fh.CkksParameters, str]:
+    if parameters is None:
         scheme = module.scheme
         groups, start = [], 0
         for count in scheme.moduli_per_level:
             groups.append(tuple(scheme.Q[start : start + count]))
             start += count
-        arguments = dict(
-            q_depth_groups=tuple(reversed(groups)),
+        arguments: dict[str, Any] = dict(
+            groups=tuple(reversed(groups)),
+            auxiliary=tuple(scheme.P),
             scale=float(2**scheme.log_default_scale),
-            p_moduli=scheme.P,
-            logN=scheme.logN,
         )
         try:
-            built = fh.CkksConfig.suffix_chain(**arguments)  # type: ignore[arg-type]
+            built = fh.CkksParameters.suffix_chain(
+                ring=fh.Ring(logN=scheme.logN), **arguments
+            )
         except (ValueError, TypeError) as error:
             raise UnsupportedProgram(
-                f"the HEIR scheme parameters do not form an FHElium configuration ({error}); "
+                f"the HEIR scheme parameters do not form an FHElium parameter set ({error}); "
                 "generate the module with the parameter file of fhelium_heir.heir_options"
             ) from error
         text = ", ".join(f"{k}={v!r}" for k, v in arguments.items())
-        return built, f"fh.CkksConfig.suffix_chain({text})"
-    if isinstance(config, str):
-        config = fh.Preset(config)
-    if isinstance(config, fh.Preset):
-        return configuration(
-            config
-        ), f"fh.CkksConfig.parse(fh.Preset.{config.name})"
-    parameters = config.dumps()
-    parameters.pop("fhelium_version", None)
-    return config, f"fh.CkksConfig.parse({parameters!r})"
+        return (
+            built,
+            f"fh.CkksParameters.suffix_chain(ring=fh.Ring(logN={scheme.logN}), {text})",
+        )
+    if isinstance(parameters, str):
+        parameters = fh.Preset(parameters)
+    if isinstance(parameters, fh.Preset):
+        return resolve_parameters(
+            parameters
+        ), f"fh.CkksParameters.parse(fh.Preset.{parameters.name})"
+    parameter_fields = parameters.dumps()
+    parameter_fields.pop("fhelium_version", None)
+    return parameters, f"fh.CkksParameters.parse({parameter_fields!r})"
 
 
 # -- literals -----------------------------------------------------------------------
@@ -282,24 +286,24 @@ class _Translation:
     def __init__(
         self,
         text: str,
-        config: Any,
+        parameters: Any,
         plan: Mapping[str, Any] | None,
         headroom_bits: float,
         compile_server: bool,
     ) -> None:
         self.module = load_module(text)
-        self.config, self.config_source = _config_and_source(
-            config, self.module
+        self.parameters, self.parameters_source = _parameters_and_source(
+            parameters, self.module
         )
-        if config is None:
-            self.top = self.module.scheme.max_level
+        if parameters is None:
+            self.offset = 0
         else:
-            self.top = depth_range(
-                self.config, plan, headroom_bits=headroom_bits
-            )[1]
+            self.offset = level_range(
+                self.parameters, plan, headroom_bits=headroom_bits
+            )[0]
         self.plan_arguments = None if plan is None else dict(plan)
         self.compile_server = compile_server
-        self.slots = self.config.num_slots
+        self.slots = self.parameters.ring.num_slots
         self._plan: Any = None
         self.facts: dict[int, dict[tuple, Any]] = {}
         self.encodes: dict[int, dict[tuple, np.ndarray]] = {}
@@ -316,18 +320,19 @@ class _Translation:
         self.name = interface(self.entry)["func_name"]
         self._check_operations()
 
-    # -- depth and scale ----------------------------------------------------------
-    def depth(self, t: Any) -> int:
+    # -- level and scale ----------------------------------------------------------
+    def level(self, t: Any) -> int:
         level = self.module.ciphertext_type(t).level
-        depth = self.top - level
-        if not 0 <= depth <= self.config.max_depth:
+        heir_level = level
+        level = self.offset + heir_level
+        if not 0 <= level <= (len(self.parameters.chain) - 1):
             raise UnsupportedProgram(
-                f"HEIR level {level} maps to depth {depth}, outside the configuration's depths 0..{self.config.max_depth}"
+                f"HEIR level {heir_level} maps to FHElium level {level}, outside the parameter set's levels 0..{(len(self.parameters.chain) - 1)}"
             )
-        return depth
+        return level
 
-    def nominal(self, bits: int, depth: int) -> float:
-        default = self.config.scale_at(depth)
+    def nominal(self, bits: int, level: int) -> float:
+        default = self.parameters.chain.scales[level]
         return (
             default if abs(math.log2(default) - bits) < 0.5 else float(2**bits)
         )
@@ -345,7 +350,7 @@ class _Translation:
                     "the module contains ckks.bootstrap; pass the bootstrap plan arguments (plan=...)"
                 )
             self._plan = bootstrap_plan(
-                Engine(self.config), self.plan_arguments
+                Engine(self.parameters), self.plan_arguments
             )
         return self._plan
 
@@ -402,9 +407,9 @@ class _Translation:
             attrs = arg_attrs[position] if position < len(arg_attrs) else {}
             zero = isinstance(attrs, dict) and "client.enc_zero_arg" in attrs
             element = t.element if isinstance(t, Shaped) else t
-            depth = self.depth(element)
-            var = _scale.Var(self.nominal(self.scale_bits(element), depth))
-            self.inputs[position] = (depth, var)
+            level = self.level(element)
+            var = _scale.Var(self.nominal(self.scale_bits(element), level))
+            self.inputs[position] = (level, var)
             if zero:
                 self.zero_args[position] = int(
                     attrs["client.enc_zero_arg"]["index"].value
@@ -415,10 +420,10 @@ class _Translation:
             if isinstance(t, Shaped):
                 value = np.empty(_shape(t), dtype=object)
                 for k in range(value.size):
-                    value.reshape(-1)[k] = _Ct(depth, var)
+                    value.reshape(-1)[k] = _Ct(level, var)
                 arguments.append(value)
             else:
-                arguments.append(_Ct(depth, var))
+                arguments.append(_Ct(level, var))
         interpreter.call(self.entry, arguments)
         for _, var in self.inputs.values():
             _scale.resolve(var)
@@ -484,13 +489,13 @@ class _Translation:
         table[ctx] = value
 
     def _server_handlers(self) -> dict[str, Any]:
-        config = self.config
+        parameters = self.parameters
         handlers: dict[str, Any] = {}
 
         def require_equal(op, a: _Ct, b: _Ct) -> None:
-            if a.depth != b.depth:
+            if a.level != b.level:
                 raise UnsupportedProgram(
-                    f"{op.name} operands have depths {a.depth} and {b.depth}"
+                    f"{op.name} operands have levels {a.level} and {b.level}"
                 )
             if not _scale.equate(a.scale, b.scale):
                 raise UnsupportedProgram(
@@ -501,25 +506,25 @@ class _Translation:
         def binary(interp, op, operands):
             a, b = operands
             require_equal(op, a, b)
-            return [_Ct(a.depth, a.scale, max(a.size, b.size))]
+            return [_Ct(a.level, a.scale, max(a.size, b.size))]
 
         def negate(interp, op, operands):
             (a,) = operands
-            return [_Ct(a.depth, a.scale, a.size)]
+            return [_Ct(a.level, a.scale, a.size)]
 
         def multiply(interp, op, operands):
             a, b = operands
-            if a.depth != b.depth:
+            if a.level != b.level:
                 raise UnsupportedProgram(
-                    f"{op.name} operands have depths {a.depth} and {b.depth}"
+                    f"{op.name} operands have levels {a.level} and {b.level}"
                 )
-            return [_Ct(a.depth, _scale.product(a.scale, b.scale), 3)]
+            return [_Ct(a.level, _scale.product(a.scale, b.scale), 3)]
 
         def plain(interp, op, operands):
             position = 0 if is_ciphertext(op.operand_types[0]) else 1
             ct: _Ct = operands[position]
             pt_type = op.operand_types[1 - position]
-            var = _scale.Var(self.nominal(self.scale_bits(pt_type), ct.depth))
+            var = _scale.Var(self.nominal(self.scale_bits(pt_type), ct.level))
             if _CT_PLAIN[op.name] == "multiply_plaintext":
                 scale: _scale.Node = _scale.product(ct.scale, var)
             else:
@@ -529,34 +534,38 @@ class _Translation:
                     )
                 scale = ct.scale
             self._record(interp, op, ("scale", var))
-            return [_Ct(ct.depth, scale, ct.size)]
+            return [_Ct(ct.level, scale, ct.size)]
 
         def relinearize(interp, op, operands):
             (a,) = operands
-            self.relinearizations.add(a.depth)
-            return [_Ct(a.depth, a.scale, 2)]
+            self.relinearizations.add(a.level)
+            return [_Ct(a.level, a.scale, 2)]
 
         def rescale(interp, op, operands):
             (a,) = operands
-            divisor = config.rescale_divisor(a.depth)
-            depth = self.depth(op.result_types[0])
-            if depth != a.depth + 1:
+            divisor = parameters.rescale_divisor(parameters.chain[a.level])
+            level = self.level(op.result_types[0])
+            if level != a.level - 1:
                 raise UnsupportedProgram(
-                    f"ckks.rescale from depth {a.depth} produces HEIR depth {depth}"
+                    f"ckks.rescale from level {a.level} produces HEIR level {level}"
                 )
             return [
-                _Ct(depth, _scale.quotient(a.scale, float(divisor)), a.size)
+                _Ct(level, _scale.quotient(a.scale, float(divisor)), a.size)
             ]
 
-        def switched(depth: int, value: _Ct) -> _Ct:
-            if depth == value.depth:
+        def switched(level: int, value: _Ct) -> _Ct:
+            if level == value.level:
                 return value
-            if config.is_subbasis(value.depth, depth):
-                return _Ct(depth, value.scale, value.size)
-            return _Ct(depth, _scale.Lit(config.scale_at(depth)), value.size)
+            if set(parameters.chain[level]) <= set(
+                parameters.chain[value.level]
+            ):
+                return _Ct(level, value.scale, value.size)
+            return _Ct(
+                level, _scale.Lit(parameters.chain.scales[level]), value.size
+            )
 
         def level_reduce(interp, op, operands):
-            return [switched(self.depth(op.result_types[0]), operands[0])]
+            return [switched(self.level(op.result_types[0]), operands[0])]
 
         def rotate(interp, op, operands):
             (a, *offset) = operands
@@ -564,30 +573,32 @@ class _Translation:
                 int(offset[0]) if offset else int(op.attribute("offset").value)
             )
             if step % self.slots:
-                self.rotations.add((a.depth, -step))
-            return [_Ct(a.depth, a.scale, a.size)]
+                self.rotations.add((a.level, -step))
+            return [_Ct(a.level, a.scale, a.size)]
 
         def bootstrap(interp, op, operands):
             (a,) = operands
             plan = self.plan
-            source = plan.source_depth
-            if a.depth > source:
+            source = plan.chain.level(plan.source_basis)
+            if a.level < source:
                 raise UnsupportedProgram(
-                    f"ckks.bootstrap reads depth {a.depth}, beyond the plan's source depth {source}"
+                    f"ckks.bootstrap reads level {a.level}, beyond the plan's source level {source}"
                 )
             # HEIR may bootstrap a product before its rescale; rescale while that
             # brings the scale closer to the plan's input scale.
-            depth, scale = a.depth, _scale.resolve(a.scale)
+            level, scale = a.level, _scale.resolve(a.scale)
             rescales = 0
             target = math.log2(plan.input_scale)
-            while depth < source:
-                lowered = scale / float(config.rescale_divisor(depth))
+            while level > source:
+                lowered = scale / float(
+                    parameters.rescale_divisor(parameters.chain[level])
+                )
                 if abs(math.log2(lowered) - target) >= abs(
                     math.log2(scale) - target
                 ):
                     break
-                depth, scale, rescales = depth + 1, lowered, rescales + 1
-            entered = switched(source, _Ct(depth, _scale.Lit(scale)))
+                level, scale, rescales = level - 1, lowered, rescales + 1
+            entered = switched(source, _Ct(level, _scale.Lit(scale)))
             scale = _scale.evaluate(entered.scale)
             index = self.bootstraps.setdefault(
                 (source, scale), len(self.bootstraps)
@@ -596,16 +607,17 @@ class _Translation:
             ratio = scale * lift / plan.input_scale
             final = plan.stages()[-1]
             result = _Ct(
-                final.output_depth, _scale.Lit(final.output_scale * ratio)
+                plan.chain.level(final.output_basis),
+                _scale.Lit(final.output_scale * ratio),
             )
-            output = self.depth(op.result_types[0])
-            if output < final.output_depth:
+            output = self.level(op.result_types[0])
+            if output > plan.chain.level(final.output_basis):
                 raise UnsupportedProgram(
-                    f"HEIR expects bootstrap output depth {output}, but the plan refreshes to depth "
-                    f"{final.output_depth}; generate the module with fhelium_heir.heir_options(config, plan)"
+                    f"HEIR expects bootstrap output level {output}, but the plan refreshes to level "
+                    f"{plan.chain.level(final.output_basis)}; generate the module with fhelium_heir.heir_options(parameters, plan)"
                 )
             self._record(
-                interp, op, ("bootstrap", index, rescales, depth != source)
+                interp, op, ("bootstrap", index, rescales, level != source)
             )
             return [switched(output, result)]
 
@@ -765,7 +777,7 @@ class _Codegen:
         if name is None:
             if self.t.slots % values.size:
                 raise UnsupportedProgram(
-                    f"a plaintext of {values.size} slots does not divide the {self.t.slots} slots of the configuration"
+                    f"a plaintext of {values.size} slots does not divide the {self.t.slots} slots of the parameter set"
                 )
             name = f"_M{len(self.messages)}"
             self.messages[key] = name
@@ -919,8 +931,8 @@ class _Codegen:
         lines.extend(body)
         return lines
 
-    def emit(self, depth: int, text: str) -> None:
-        self.lines.append("    " * depth + text)
+    def emit(self, indent: int, text: str) -> None:
+        self.lines.append("    " * indent + text)
 
     def ctx(self) -> str:
         if not self.loops:
@@ -929,12 +941,12 @@ class _Codegen:
             return f"({self.loops[0]},)"
         return "(" + ", ".join(self.loops) + ")"
 
-    def block(self, block, depth: int) -> None:
+    def block(self, block, indent: int) -> None:
         start = len(self.lines)
         for op in block.operations:
-            self.op(op, depth)
+            self.op(op, indent)
         if len(self.lines) == start:
-            self.emit(depth, "pass")
+            self.emit(indent, "pass")
 
     def flat(self, t: Shaped, indices: list[str]) -> str:
         shape = _shape(t)
@@ -966,7 +978,7 @@ class _Codegen:
             )
         return out[0], out[1], out[2]
 
-    def op(self, op: Op, depth: int) -> None:  # noqa: C901
+    def op(self, op: Op, indent: int) -> None:  # noqa: C901
         name = op.name
         t = self.t
         results = op.results
@@ -974,11 +986,11 @@ class _Codegen:
         if name == "func.return":
             values = [self.expr(v) for v in op.operands if v in self.needed]
             if values:
-                self.emit(depth, "return " + ", ".join(values))
+                self.emit(indent, "return " + ", ".join(values))
             return
         if name in ("scf.for", "scf.if"):
             if id(op) in self.control or live:
-                (self.op_for if name == "scf.for" else self.op_if)(op, depth)
+                (self.op_for if name == "scf.for" else self.op_if)(op, indent)
             return
         if not live and id(op) not in self.roots:
             return
@@ -997,34 +1009,36 @@ class _Codegen:
         a = [self.expr(v) for v in op.operands]
         if name in _INT_OPS:
             self.emit(
-                depth, f"{target} = " + _INT_OPS[name].format(a=a[0], b=a[1])
+                indent, f"{target} = " + _INT_OPS[name].format(a=a[0], b=a[1])
             )
         elif name in _INT_CASTS:
             self.literals[results[0]] = a[0]
         elif name == "arith.cmpi":
             self.emit(
-                depth,
+                indent,
                 f"{target} = {a[0]} {_CMP[int(op.attribute('predicate').value)]} {a[1]}",
             )
         elif name == "arith.select":
-            self.emit(depth, f"{target} = {a[1]} if {a[0]} else {a[2]}")
+            self.emit(indent, f"{target} = {a[1]} if {a[0]} else {a[2]}")
         elif name in _CT_BINARY:
             self.emit(
-                depth,
+                indent,
                 f"{target} = _rt.{_CT_BINARY[name]}(engine, {a[0]}, {a[1]})",
             )
         elif name in ("ckks.negate", "lwe.rnegate"):
-            self.emit(depth, f"{target} = engine.negate({a[0]})")
+            self.emit(indent, f"{target} = engine.negate({a[0]})")
         elif name in ("ckks.mul", "lwe.rmul"):
-            self.emit(depth, f"{target} = _rt.multiply(engine, {a[0]}, {a[1]})")
+            self.emit(
+                indent, f"{target} = _rt.multiply(engine, {a[0]}, {a[1]})"
+            )
         elif name == "ckks.relinearize":
-            self.emit(depth, f"{target} = engine.relinearize({a[0]})")
+            self.emit(indent, f"{target} = engine.relinearize({a[0]})")
         elif name == "ckks.rescale":
-            self.emit(depth, f"{target} = engine.rescale_to_next_depth({a[0]})")
+            self.emit(indent, f"{target} = engine.rescale({a[0]})")
         elif name == "ckks.level_reduce":
             self.emit(
-                depth,
-                f"{target} = engine.mod_switch_to_depth({a[0]}, {t.depth(op.result_types[0])})",
+                indent,
+                f"{target} = engine.mod_switch({a[0]}, engine.parameters.chain[{t.level(op.result_types[0])}])",
             )
         elif name == "ckks.rotate":
             if len(a) > 1:
@@ -1033,7 +1047,7 @@ class _Codegen:
                 step = repr(int(op.attribute("offset").value))
             step = str(-int(step)) if step.lstrip("-").isdigit() else f"-{step}"
             self.emit(
-                depth, f"{target} = engine.rotate_by_step({a[0]}, {step})"
+                indent, f"{target} = engine.rotate_by_step({a[0]}, {step})"
             )
         elif name in _CT_PLAIN:
             position = 0 if is_ciphertext(op.operand_types[0]) else 1
@@ -1041,11 +1055,11 @@ class _Codegen:
             facts = {k: v for k, v in t.facts.get(id(op), {}).items()}
             if not facts:
                 return
-            ct_depth = t.depth(op.operand_types[position])
+            ct_level = t.level(op.operand_types[position])
             scale = self.table(op, facts, self.ctx())
             self.emit(
-                depth,
-                f"{target} = _rt.{_CT_PLAIN[name]}(engine, {ct}, {pt}, {ct_depth}, {scale})",
+                indent,
+                f"{target} = _rt.{_CT_PLAIN[name]}(engine, {ct}, {pt}, {ct_level}, {scale})",
             )
         elif name == "ckks.bootstrap":
             facts = t.facts.get(id(op), {})
@@ -1053,7 +1067,7 @@ class _Codegen:
                 return
             if len({v[2:] for v in facts.values()}) != 1:
                 raise UnsupportedProgram(
-                    "ckks.bootstrap inputs vary in depth between executions"
+                    "ckks.bootstrap inputs vary in indent between executions"
                 )
             _, _, rescales, switch = next(iter(facts.values()))
             index = self.table(
@@ -1061,33 +1075,31 @@ class _Codegen:
             )
             value = a[0]
             for _ in range(rescales):
-                self.emit(
-                    depth, f"{target} = engine.rescale_to_next_depth({value})"
-                )
+                self.emit(indent, f"{target} = engine.rescale({value})")
                 value = target
             if switch:
                 self.emit(
-                    depth,
-                    f"{target} = engine.mod_switch_to_depth({value}, {t.plan.source_depth})",
+                    indent,
+                    f"{target} = engine.mod_switch({value}, {t.plan.source_basis!r})",
                 )
                 value = target
             self.emit(
-                depth,
+                indent,
                 f"{target} = _rt.bootstrap(engine, {value}, PREPARED[{index}])",
             )
-            final = t.plan.stages()[-1].output_depth
-            result_depth = t.depth(op.result_types[0])
-            if result_depth != final:
+            final = t.plan.chain.level(t.plan.stages()[-1].output_basis)
+            result_level = t.level(op.result_types[0])
+            if result_level != final:
                 self.emit(
-                    depth,
-                    f"{target} = engine.mod_switch_to_depth({target}, {result_depth})",
+                    indent,
+                    f"{target} = engine.mod_switch({target}, engine.parameters.chain[{result_level}])",
                 )
         elif name == "preprocessing.load":
             site = int(op.attribute("site_id").value)
             entries = {k[1:]: v for k, v in t.storage.items() if k[0] == site}
             key = "(" + ", ".join(a[1:]) + ("," if len(a) == 2 else "") + ")"
             if set(entries) == {()}:
-                self.emit(depth, f"{target} = {self.message(entries[()])}")
+                self.emit(indent, f"{target} = {self.message(entries[()])}")
             else:
                 table = f"_SITE{site}"
                 if table not in self.helpers:
@@ -1097,13 +1109,13 @@ class _Codegen:
                     )
                     self.helpers[table] = f"{table} = {{{items}}}"
                     self.globals.append(self.helpers[table])
-                self.emit(depth, f"{target} = {table}[{key}]")
+                self.emit(indent, f"{target} = {table}[{key}]")
         elif name == "lwe.rlwe_encode":
             encodes = t.encodes.get(id(op), {})
             names = {k: self.message(v) for k, v in encodes.items()}
             distinct = set(names.values())
             if len(distinct) == 1:
-                self.emit(depth, f"{target} = {distinct.pop()}")
+                self.emit(indent, f"{target} = {distinct.pop()}")
             else:
                 table = f"_T{self.tables}"
                 self.tables += 1
@@ -1111,7 +1123,7 @@ class _Codegen:
                     f"{k!r}: {v}" for k, v in sorted(names.items())
                 )
                 self.globals.append(f"{table} = {{{items}}}")
-                self.emit(depth, f"{target} = {table}[{self.ctx()}]")
+                self.emit(indent, f"{target} = {table}[{self.ctx()}]")
         elif name == "func.call":
             callee = t.module.functions[op.attribute("callee").name]
             roles = interface(callee).get("roles", [])
@@ -1137,26 +1149,26 @@ class _Codegen:
                 else f"{helper}(engine)"
             )
             self.emit(
-                depth,
+                indent,
                 f"{', '.join(live_results)} = {call}" if live_results else call,
             )
         elif name == "tensor.empty":
             ty = op.result_types[0]
-            self.emit(depth, f"{target} = [None] * {_size(ty)}")
+            self.emit(indent, f"{target} = [None] * {_size(ty)}")
         elif name == "tensor.extract":
             ty = op.operand_types[0]
-            self.emit(depth, f"{target} = {a[0]}[{self.flat(ty, a[1:])}]")
+            self.emit(indent, f"{target} = {a[0]}[{self.flat(ty, a[1:])}]")
         elif name == "tensor.insert":
             ty = op.operand_types[1]
             self.emit(
-                depth,
+                indent,
                 f"{target} = _rt.inserted({a[1]}, {self.flat(ty, a[2:])}, {a[0]})",
             )
         elif name == "tensor.from_elements":
-            self.emit(depth, f"{target} = [{', '.join(a)}]")
+            self.emit(indent, f"{target} = [{', '.join(a)}]")
         elif name == "tensor.splat":
             ty = op.result_types[0]
-            self.emit(depth, f"{target} = [{a[0]}] * {_size(ty)}")
+            self.emit(indent, f"{target} = [{a[0]}] * {_size(ty)}")
         elif name in (
             "tensor.collapse_shape",
             "tensor.expand_shape",
@@ -1167,14 +1179,14 @@ class _Codegen:
             offsets, sizes, strides = self.slice_args(op, 1)
             shape = _shape(op.operand_types[0])
             self.emit(
-                depth,
+                indent,
                 f"{target} = _rt.extract_slice({a[0]}, {shape!r}, {offsets}, {sizes}, {strides})",
             )
         elif name == "tensor.insert_slice":
             offsets, sizes, strides = self.slice_args(op, 2)
             shape = _shape(op.operand_types[1])
             self.emit(
-                depth,
+                indent,
                 f"{target} = _rt.insert_slice({a[0]}, {a[1]}, {shape!r}, {offsets}, {sizes}, {strides})",
             )
         else:
@@ -1182,7 +1194,7 @@ class _Codegen:
                 f"{name} is not supported in the server computation"
             )
 
-    def op_for(self, op: Op, depth: int) -> None:
+    def op_for(self, op: Op, indent: int) -> None:
         body = op.regions[0].blocks[0]
         lower, upper, step = (self.expr(v) for v in op.operands[:3])
         induction = self.expr(body.arguments[0][0])
@@ -1194,7 +1206,7 @@ class _Codegen:
             if arg in self.needed
         ]
         for arg, init, _ in carried:
-            self.emit(depth, f"{self.expr(arg)} = {self.expr(init)}")
+            self.emit(indent, f"{self.expr(arg)} = {self.expr(init)}")
         bounds = (
             upper
             if lower == "0" and step == "1"
@@ -1202,11 +1214,11 @@ class _Codegen:
             if step == "1"
             else f"{lower}, {upper}, {step}"
         )
-        self.emit(depth, f"for {induction} in range({bounds}):")
+        self.emit(indent, f"for {induction} in range({bounds}):")
         self.loops.append(induction)
         start = len(self.lines)
         for inner in body.operations[:-1]:
-            self.op(inner, depth + 1)
+            self.op(inner, indent + 1)
         terminator = body.operations[-1]
         positions = {arg: k for k, (arg, _) in enumerate(body.arguments[1:])}
         updates = [
@@ -1216,18 +1228,18 @@ class _Codegen:
         ]
         if updates:
             self.emit(
-                depth + 1,
+                indent + 1,
                 ", ".join(u[0] for u in updates)
                 + " = "
                 + ", ".join(u[1] for u in updates),
             )
         if len(self.lines) == start:
-            self.emit(depth + 1, "pass")
+            self.emit(indent + 1, "pass")
         self.loops.pop()
         for arg, _, result in carried:
             self.literals[result] = self.expr(arg)
 
-    def op_if(self, op: Op, depth: int) -> None:
+    def op_if(self, op: Op, indent: int) -> None:
         condition = self.expr(op.operands[0])
         live = [k for k, r in enumerate(op.results) if r in self.needed]
         targets = [self.expr(op.results[k]) for k in live]
@@ -1235,21 +1247,21 @@ class _Codegen:
             if not region.blocks:
                 continue
             if k == 0:
-                self.emit(depth, f"if {condition}:")
+                self.emit(indent, f"if {condition}:")
             else:
-                self.emit(depth, "else:")
+                self.emit(indent, "else:")
             block = region.blocks[0]
             start = len(self.lines)
             for inner in block.operations[:-1]:
-                self.op(inner, depth + 1)
+                self.op(inner, indent + 1)
             terminator = block.operations[-1]
             if live:
                 values = [self.expr(terminator.operands[k]) for k in live]
                 self.emit(
-                    depth + 1, ", ".join(targets) + " = " + ", ".join(values)
+                    indent + 1, ", ".join(targets) + " = " + ", ".join(values)
                 )
             if len(self.lines) == start:
-                self.emit(depth + 1, "pass")
+                self.emit(indent + 1, "pass")
 
 
 # -- module text --------------------------------------------------------------------
@@ -1292,7 +1304,7 @@ def _source(t: _Translation) -> str:
         out.append("import fhelium.compile as fc")
     out.append("from fhelium.eager import Engine")
     out.append("from fhelium_heir import _runtime as _rt\n")
-    out.append(f"CONFIG = {t.config_source}")
+    out.append(f"PARAMETERS = {t.parameters_source}")
     out.append(f"SLOTS = {t.slots}")
     if t.bootstraps:
         keywords = dict(t.plan_arguments or {})
@@ -1304,40 +1316,40 @@ def _source(t: _Translation) -> str:
         out.append(
             "BOOTSTRAP_INPUTS = ("
             + "".join(f"({d}, {s!r}), " for (d, s), _ in inputs)
-            + ")  # (depth, actual scale) of each prepared input"
+            + ")  # (level, actual scale) of each prepared input"
         )
         out.append("PREPARED: dict = {}")
     out.append("")
     out.extend(gen.globals)
     out.append("\n")
     out.append(
-        f"RELINEARIZATION_DEPTHS = {tuple(sorted(t.relinearizations))!r}"
+        f"RELINEARIZATION_LEVELS = {tuple(sorted(t.relinearizations, reverse=True))!r}"
     )
     out.append(
-        f"ROTATIONS = {tuple(sorted(t.rotations))!r}  # (depth, step) of each rotation"
+        f"ROTATIONS = {tuple(sorted(t.rotations, key=lambda item: (-item[0], item[1])))!r}  # (chain position, step) of each rotation"
     )
     out.append("\n")
     out.append("def create_keys(engine, secret_key=None, *, device=None):")
     out.append(
-        '    """Add the relinearization and rotation keys of the server computation to `engine.keys`, each at the depth that uses it."""'
+        '    """Add the relinearization and rotation keys of the server computation to `engine.keys`, each on the chain basis that uses it."""'
     )
     out.append(
         "    secret_key = engine.secret_key if secret_key is None else secret_key"
     )
-    out.append("    for depth in RELINEARIZATION_DEPTHS:")
+    out.append("    for level in RELINEARIZATION_LEVELS:")
     out.append(
-        "        engine.keys.add(engine.create_relinearization_key(secret_key, source_depth=depth, device=device))"
+        "        engine.keys.add(engine.create_relinearization_key(secret_key, source_basis=engine.parameters.chain[level], device=device))"
     )
-    out.append("    for depth, step in ROTATIONS:")
+    out.append("    for level, step in ROTATIONS:")
     out.append(
-        "        engine.keys.add(engine.create_rotation_key(step, secret_key, source_depth=depth, device=device))"
+        "        engine.keys.add(engine.create_rotation_key(step, secret_key, source_basis=engine.parameters.chain[level], device=device))"
     )
     out.append("    return engine.keys\n\n")
     out.append("def engine(device=None, **options):")
     out.append(
-        '    """Create an Engine for CONFIG; with `device`, also install a secret key and public key there."""'
+        '    """Create an Engine for PARAMETERS; with `device`, also install a secret key and public key there."""'
     )
-    out.append("    created = Engine(CONFIG, **options)")
+    out.append("    created = Engine(PARAMETERS, **options)")
     out.append("    if device is not None:")
     out.append(
         "        created.set_secret_key(created.create_secret_key(device=device))"
@@ -1363,13 +1375,13 @@ def _source(t: _Translation) -> str:
         )
         out.append("    plan = bootstrap_plan(engine)")
         out.append(
-            "    for index, (depth, scale) in enumerate(BOOTSTRAP_INPUTS):"
+            "    for index, (level, scale) in enumerate(BOOTSTRAP_INPUTS):"
         )
         out.append(
             "        zeros = torch.zeros(SLOTS, dtype=torch.float64, device=device)"
         )
         out.append(
-            "        like = engine.encrypt_message(zeros, public_key, depth=depth, scale=scale)"
+            "        like = engine.encrypt_message(zeros, public_key, basis=engine.parameters.chain[level], scale=scale)"
         )
         out.append(
             "        PREPARED[index] = bootstrap.prepare(engine, plan, like, keys=keys)"
@@ -1382,7 +1394,7 @@ def _source(t: _Translation) -> str:
     for position, (_, ty) in enumerate(block.arguments):
         if _kind(ty) == "storage":
             continue
-        depth, _ = t.inputs[position]
+        level, _ = t.inputs[position]
         scale = t.input_scales[position]
         count = _size(ty) if isinstance(ty, Shaped) else 1
         if position in t.zero_args:
@@ -1396,7 +1408,7 @@ def _source(t: _Translation) -> str:
             out.append(
                 "    zeros = torch.zeros(SLOTS, dtype=torch.float64, device=device)"
             )
-            value = f"engine.encrypt_message(zeros, public_key, depth={depth}, scale={scale!r})"
+            value = f"engine.encrypt_message(zeros, public_key, basis=engine.parameters.chain[{level}], scale={scale!r})"
             out.append(
                 f"    return [{value} for _ in range({count})]\n\n"
                 if isinstance(ty, Shaped)
@@ -1422,11 +1434,11 @@ def _source(t: _Translation) -> str:
         )
         out.append(f"    packed = _rt.pack(value, _ARG{i})")
         if isinstance(ty, Shaped):
-            value = f"engine.encrypt_message(packed[k], public_key, depth={depth}, scale={scale!r})"
+            value = f"engine.encrypt_message(packed[k], public_key, basis=engine.parameters.chain[{level}], scale={scale!r})"
             out.append(f"    return [{value} for k in range({len(rows)})]\n\n")
         else:
             out.append(
-                f"    return engine.encrypt_message(packed[0], public_key, depth={depth}, scale={scale!r})\n\n"
+                f"    return engine.encrypt_message(packed[0], public_key, basis=engine.parameters.chain[{level}], scale={scale!r})\n\n"
             )
     result_types = t.entry.properties["function_type"].results
     for i, (table, period) in sorted(decrypt.items()):
@@ -1459,7 +1471,7 @@ def _tile(row: np.ndarray, slots: int) -> str:
 
 def translate_text(
     text: str,
-    config: Any = None,
+    parameters: Any = None,
     *,
     plan: Mapping[str, Any] | None = None,
     headroom_bits: float = 20.0,
@@ -1467,7 +1479,7 @@ def translate_text(
 ) -> str:
     """Translate generic HEIR CKKS text into the source of an FHElium module."""
 
-    translation = _Translation(text, config, plan, headroom_bits, compile)
+    translation = _Translation(text, parameters, plan, headroom_bits, compile)
     translation.evaluate()
     return _source(translation)
 

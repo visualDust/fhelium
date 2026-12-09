@@ -82,39 +82,53 @@ def CKKS_F64ArrayParameter
   }];
 }
 
-def CKKS_ChainAttr : AttrDef<CKKS_Dialect, "Chain"> {
-  let mnemonic = "chain";
-  let summary = "RNS modulus chain of a CKKS configuration";
+def CKKS_PrimesAttr : AttrDef<CKKS_Dialect, "Primes"> {
+  let mnemonic = "primes";
+  let summary = "Prime pool and ring of a CKKS program";
   let description = [{
-    Prime id `i < |q_moduli|` names Q prime `q_moduli[i]`; id
-    `|q_moduli| + j` names P prime `p_moduli[j]`, the order of the
-    configuration's complete QP prime sequence. The Q basis at depth `d` is
-    `basis_ids[basis_offsets[d] : basis_offsets[d + 1]]`. `scales[d]` is the
-    default scale of values created at depth `d` without a scale;
-    `rescale_divisors[d]` is the binary64 value of the rescale ratio
-    $\rho_d = D_d/R_d$ from depth `d` to `d + 1`. The ring is
-    $\mathbb{Z}[X]/(X^N+1)$ with $N$ = `ring_dimension`; slot rotations use
-    powers of the Galois generator 5.
+    Prime id `i` names `moduli[i]`; value and key types list their rows by
+    prime id. The ring is $\mathbb{Z}[X]/(X^N+1)$ with $N$ =
+    `ring_dimension`; slot rotations use powers of the Galois generator 5.
+    A module carries its pool as the `fhelium_ckks.primes` attribute.
   }];
   let parameters = (ins
-    "::mlir::DenseI64ArrayAttr":$q_moduli,
-    "::mlir::DenseI64ArrayAttr":$p_moduli,
+    "::mlir::DenseI64ArrayAttr":$moduli,
+    "int64_t":$ring_dimension
+  );
+  let assemblyFormat = "`<` struct(params) `>`";
+}
+
+def CKKS_ChainAttr : AttrDef<CKKS_Dialect, "Chain"> {
+  let mnemonic = "chain";
+  let summary = "Default modulus chain of a CKKS program";
+  let description = [{
+    Basis of level `i` of the chain is the increasing prime-id list
+    `basis_ids[basis_offsets[i] : basis_offsets[i + 1]]`. `scales[i]` is
+    the default scale of values placed on basis `i` without a scale;
+    `rescale_divisors[i]` is the binary64 value of the rescale ratio
+    $\rho_i = D_i/R_i$ from level `i` to `i - 1`, where $D_i$ and $R_i$ are
+    the products of the primes the transition drops and restores.
+    `auxiliary_ids[auxiliary_offsets[i] : auxiliary_offsets[i + 1]]`, when
+    present, lists the auxiliary primes of the default key layout of basis
+    `i`. A module carries its chain as the `fhelium_ckks.chain` attribute;
+    placement and scale assignment follow it, and a QP value holds the rows
+    of its Q basis followed by the pool primes outside every chain basis.
+  }];
+  let parameters = (ins
     "::mlir::DenseI64ArrayAttr":$basis_offsets,
     "::mlir::DenseI64ArrayAttr":$basis_ids,
     CKKS_F64ArrayParameter:$scales,
     CKKS_F64ArrayParameter:$rescale_divisors,
-    "int64_t":$ring_dimension
+    OptionalParameter<"::mlir::DenseI64ArrayAttr">:$auxiliary_offsets,
+    OptionalParameter<"::mlir::DenseI64ArrayAttr">:$auxiliary_ids
   );
   let assemblyFormat = "`<` struct(params) `>`";
   let extraClassDeclaration = [{
-    int64_t getMaxDepth() const { return getScales().size() - 1; }
-    int64_t getPCount() const { return getPModuli().size(); }
-    /// Ordered Q prime ids active at `depth`.
-    ::llvm::ArrayRef<int64_t> primeIds(int64_t depth) const;
-    /// Whether the basis at `target` is contained in the basis at `source`.
-    bool isSubbasis(int64_t source, int64_t target) const;
-    /// Modulus of prime id `id` in the complete QP sequence.
-    int64_t modulus(int64_t id) const;
+    int64_t size() const { return getScales().size(); }
+    /// Prime ids of chain basis `index`.
+    ::llvm::ArrayRef<int64_t> basis(int64_t index) const;
+    /// Level of the basis `ids` on the chain, or nullopt.
+    std::optional<int64_t> level(::llvm::ArrayRef<int64_t> ids) const;
   }];
 }
 

@@ -8,12 +8,13 @@
 extern "C" {
 #endif
 
-// Depths at which the operations nested in `op` use its key materials, one
-// `callback` per (material symbol, depth) pair in ascending order (see
-// `fhelium::keyUses`).
+// Source bases on which the operations nested in `op` use its key
+// materials, one `callback` per (material symbol, prime ids) pair in
+// ascending order (see `fhelium::keyUses`).
 MLIR_CAPI_EXPORTED void fheliumKeyUses(MlirOperation op,
                                        void (*callback)(MlirStringRef symbol,
-                                                        int64_t depth,
+                                                        const int64_t* primeIds,
+                                                        intptr_t count,
                                                         void* userData),
                                        void* userData);
 

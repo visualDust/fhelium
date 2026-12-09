@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import enum
 import inspect
@@ -11,7 +13,8 @@ import threading
 import time
 import types
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future, wait as wait_futures
+from collections.abc import Callable, Generator, Mapping, Sequence
 from functools import update_wrapper
 from typing import Any, Generic, Literal, ParamSpec, TypeVar, cast, overload
 
@@ -45,16 +48,23 @@ from ._specialization import (
 from ._streams import PreparedStreams
 from ._timing import ExecutionTiming
 from .mlir import _cache
-from .mlir._capture import TracedValue
+from .mlir._capture import CapturedFunction, TracedValue
 from .mlir._compile import (
     Lowered,
     Options,
     Specialization,
+    _capture_planned,
     lower,
     ready_categories,
+    resolve_target,
+    begin_specialize,
     specialize,
 )
+from .mlir._nested import Planned
 from .mlir._pipeline import Pipeline
+from .target import Target
+
+from ._requirement import Requirement
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -391,6 +401,7 @@ _GRAPH_STATS = (
     "variants",
     "private_pool_bytes",
     "live_out_copies",
+    "graph_nodes",
 )
 _SEGMENT_STATS = (
     "nodes",
@@ -406,16 +417,87 @@ _SEGMENT_STATS = (
 _CHOICES = ("measuring", "graph", "direct")
 
 
+# Compiled functions run within collecting_calls.
+# Set while a missed call captures the source for a background compilation:
+# the compiled callables it calls compile their missing specializations aside.
+_planning: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "fhelium_plan_nested", default=False
+)
+
+_export_plans: contextvars.ContextVar[
+    dict[tuple[CompiledCallable, CallSignature], Planned] | None
+] = contextvars.ContextVar("fhelium_export_plans", default=None)
+
+
+@contextlib.contextmanager
+def _compiling_for_export():
+    """Compile each nested signature once for this self-contained export."""
+    token = _export_plans.set({})
+    try:
+        yield
+    finally:
+        _export_plans.reset(token)
+
+
+_called: contextvars.ContextVar[dict[int, CompiledCallable] | None] = (
+    contextvars.ContextVar("fhelium_compiled_calls", default=None)
+)
+
+
+# Within collecting_calls, a function that runs each call of a compiled function in place of Specialization.run, given the callable, the call signature, the specialization and the argument leaves.
+observing_calls: contextvars.ContextVar[
+    Callable[
+        [CompiledCallable, CallSignature, Specialization, tuple[object, ...]],
+        object,
+    ]
+    | None
+] = contextvars.ContextVar("fhelium_compiled_call_observer", default=None)
+
+
+def _aside(work: Callable[[], object]) -> None:
+    """Run ``work`` to completion on another thread and stream, outside the stream capture of the calling thread; its launches execute and are not described."""
+    device = torch.cuda.current_device()
+    inference = torch.is_inference_mode_enabled()
+    failure: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            torch.cuda.set_device(device)
+            stream = torch.cuda.Stream()
+            with torch.inference_mode(inference), torch.cuda.stream(stream):
+                work()
+            stream.synchronize()
+        except BaseException as error:  # re-raised in the calling thread
+            failure.append(error)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join()
+    if failure:
+        raise failure[0]
+
+
+@contextlib.contextmanager
+def collecting_calls() -> Generator[dict[int, CompiledCallable], None, None]:
+    """Collect the compiled functions that run in this context, by object id."""
+    called: dict[int, CompiledCallable] = {}
+    token = _called.set(called)
+    try:
+        yield called
+    finally:
+        _called.reset(token)
+
+
 class CompiledCallable(Generic[_P, _R]):
     """A Python function over Eager CKKS values, compiled per call signature.
 
-    A call flattens tuples, lists and dictionaries of its arguments and describes the leaves (:class:`~fhelium.compile.CallSignature`): the type, value state and payload layout of each CKKS value, key and Tensor, the value of each Python scalar, the argument structure and the Torch execution modes. Ciphertext leaves are the arguments of the compiled function; Plaintexts, keys and Tensors it reads, from the arguments or from the function's closure, globals, defaults and bound objects, are its materials; Python scalars are constants. A call matching a resident specialization runs its planned schedule. Before the run, its :class:`~fhelium.compile.mlir.MaterialGuard` locates the materials again: a replaced material of the bound layout is rebound, rerunning the preparation function when it reads the material, and a material of another layout prepares a new specialization. The preparation function also reruns when a Tensor it reads was modified in place, as Tensor version counters report. A call without a matching specialization prepares one when ``on_miss="compile"`` and raises :class:`~fhelium.compile.SpecializationMiss` when ``on_miss="error"``.
+    A call flattens tuples, lists and dictionaries of its arguments and describes the leaves (:class:`~fhelium.compile.CallSignature`): the type, value state and payload layout of each CKKS value, key and Tensor, the value of each Python scalar, the argument structure and the Torch execution modes. Ciphertext leaves are the arguments of the compiled function; Plaintexts, keys and Tensors it reads, from the arguments or from the function's closure, globals, defaults and bound objects, are its materials; Python scalars are constants. A call matching a resident specialization runs its planned schedule. Before the run, its :class:`~fhelium.compile.mlir.MaterialGuard` locates the materials again: a replaced material of the bound layout is rebound, rerunning the preparation function when it reads the material, and a material of another layout prepares a new specialization. The preparation function also reruns when a Tensor it reads was modified in place, as Tensor version counters report. A call without a matching specialization captures the source for the call's signature on the calling thread, runs the source in Eager mode and compiles the specialization on a background thread when ``on_miss="eager"``; later calls of the signature run in Eager mode until the specialization is resident, and calls that the persistent cache serves run the cached specialization. A call prepares the specialization and runs it when ``on_miss="compile"``, and raises :class:`~fhelium.compile.SpecializationMiss` when ``on_miss="error"``.
 
     A dataclass argument, or an argument of a class registered with :func:`register_argument_type`, is decomposed into its fields: CKKS value, key and Tensor fields are leaves, tuples, lists, dictionaries and nested dataclasses are decomposed in turn, and other fields are constants that enter the signature by value. Only the fields that the source reads by attribute chains on the parameter, such as ``layer.weight`` or ``layer.norm.scale``, are recorded (:func:`~._source.argument_reads`), so fields it does not read, such as a layer index or name, do not distinguish specializations. Any other occurrence of the parameter or of a field anywhere in the source, including nested functions and comprehensions, such as passing it to a function, subscripting it, iterating over it or reading a property, records every field below it; this applies per parameter. When the source's definition is unavailable, every field of every argument is recorded. Capture rebuilds the object from the recorded fields without calling ``__init__`` or ``__post_init__``, setting fields of frozen dataclasses through ``object.__setattr__``; unrecorded fields are left unset. Dataclasses inside tuples, lists and dictionaries record every field.
 
     A specialization refers to the materials it reads from the call arguments weakly, so releasing them in the caller frees their memory and the memory of the prepared materials derived from them; the next call binds the materials it passes and reruns preparation before execution. Materials read from the function's closure, defaults, globals and bound objects, keys selected from the Engine and materials that capture does not locate stay held by the specialization until they are rebound or :meth:`clear` releases it.
 
-    Called while another compiled function is captured, which the traced arguments show, the callable is a separate compilation unit: the call selects or prepares the specialization of the arguments' signature with the same signatures, guard and caches as a direct call, and the caller's program records one call of its linked function. Call sites of one signature share that specialization, whichever compiled function they belong to. The caller passes the Ciphertext arguments and the materials that vary between call sites, namely the plaintexts, keys and Tensors among the arguments and the prepared materials derived from them, and the specialization reads its other materials as bound when it was prepared. The caller holds the varying materials of its arguments weakly and owns the prepared materials it derives from them, as for its own preparation. The result states are those of the specialization; the caller's placement, fusion and hoisting do not cross the call. With ``inline=True`` the callable runs its source function instead, so its operations become part of the caller's program. A call whose non-Ciphertext arguments the caller computes during capture, such as an encoded plaintext or a Tensor result, or whose Ciphertext arguments have no assigned depth or scale, is also inlined. As a method decorator it compiles the bound method of each instance separately.
+    Called while another compiled function is captured, which the traced arguments show, the callable is a separate compilation unit: the call selects or prepares the specialization of the arguments' signature with the same signatures, guard and caches as a direct call, and the caller's program records one call of its linked function. Call sites of one signature share that specialization, whichever compiled function they belong to. The caller passes the Ciphertext arguments and the materials that vary between call sites, namely the plaintexts, keys and Tensors among the arguments and the prepared materials derived from them, and the specialization reads its other materials as bound when it was prepared. The caller holds the varying materials of its arguments weakly and owns the prepared materials it derives from them, as for its own preparation. The result states are those of the specialization; the caller's placement, fusion and hoisting do not cross the call. With ``inline=True`` the callable runs its source function instead, so its operations become part of the caller's program. A call whose non-Ciphertext arguments the caller computes during capture, such as an encoded plaintext or a Tensor result, or whose Ciphertext arguments have no assigned basis or scale, is also inlined. As a method decorator it compiles the bound method of each instance separately.
     """
 
     def __init__(
@@ -426,11 +508,13 @@ class CompiledCallable(Generic[_P, _R]):
         backend: Any = None,
         pipeline: Pipeline | Callable[[CallSignature], Pipeline] | None = None,
         lowering: Pipeline | Callable[[CallSignature], Pipeline] | None = None,
-        on_miss: Literal["compile", "error"] = "compile",
+        on_miss: Literal["eager", "compile", "error"] | None = None,
         material_names: Mapping[str, object] | None = None,
         cache: bool | str | os.PathLike[str] = True,
         graph: Literal["auto"] | bool = "auto",
         inline: bool = False,
+        target: Target | str | None = None,
+        requirement: Requirement | None = None,
     ) -> None:
         """Record the source function and the options of its specializations.
 
@@ -440,18 +524,24 @@ class CompiledCallable(Generic[_P, _R]):
             backend: :class:`~fhelium.backend.OperationBackend` whose implementation registry links the compiled operations. ``None`` selects the registry of the Engine's Backend.
             pipeline: The CKKS pass pipeline that precedes preparation outlining, or a function from the :class:`~fhelium.compile.CallSignature` to that pipeline. ``None`` selects :func:`~fhelium.compile.mlir.default_pipeline`.
             lowering: The pass pipeline that lowers the entry and its callees to RNS/NTT operations after preparation outlining, or a function from the :class:`~fhelium.compile.CallSignature` to that pipeline. ``None`` selects :func:`~fhelium.compile.default_lowering` of the call signature.
-            on_miss: ``"compile"`` prepares a missing specialization on a call; ``"error"`` requires one prepared by :meth:`prepare`.
+            on_miss: ``None`` takes :data:`fhelium.knobs.on_miss` when the callable is created. ``"eager"`` runs a call without a resident specialization in Eager mode after capturing the source for its signature, and compiles the specialization on a background thread (:meth:`wait`); ``"compile"`` prepares the specialization and runs it on the call; ``"error"`` requires one prepared by :meth:`prepare`.
             material_names: Material symbols for objects the function reads, by symbol. Exported artifacts declare the materials under these symbols.
             cache: Persist specializations across processes. ``True`` uses the ``mlir`` directory under :data:`fhelium.knobs.cache_dir` (``FHELIUM_CACHE_DIR``, ``~/.cache/fhelium`` when unset), and no persistence when that setting disables the cache, a path selects a directory and ``False`` disables persistence. Entries are found by the source and the call signature before capture when the source lies within the statically checked subset (:mod:`fhelium.compile._source`), and otherwise by the captured module; material Tensors stay in the process.
-            graph: Run CUDA specializations through CUDA Graphs of their schedules' capture-safe segments. With ``"auto"`` each segment keeps its graph only when its replays are faster than its direct execution; ``True`` keeps every graph and ``False`` runs directly.
+            graph: Run CUDA specializations through CUDA Graphs of their schedules' capture-safe segments. With ``"auto"`` each segment measures one address combination before keeping graphs when its replays are faster than its direct execution; other combinations run directly during measurement. ``True`` keeps a graph for every repeated combination of material addresses, so graph executables and staging storage consume additional memory as the number of combinations grows. ``False`` runs directly.
             inline: Inline the source into an enclosing compiled function that calls it during capture. ``False`` compiles such calls as calls of this callable's own specializations, which every caller shares; ``True`` lets the caller's passes optimize across the call at the cost of compiling the source again within each caller.
+            target: A Target or a locally named platform whose GPU view supplies lowering decisions, written to each lowered module's ``dlti.target_system_spec`` attribute. ``None`` selects :meth:`fhelium.compile.target.Target.local` of the CUDA device of the Ciphertext arguments.
+            requirement: Named application values passed to compiler passes. Each pass defines its own fields and defaults.
         """
-        if on_miss not in ("compile", "error"):
-            raise ValueError("on_miss must be 'compile' or 'error'")
+        if on_miss is None:
+            on_miss = knobs.on_miss
+        if on_miss not in ("eager", "compile", "error"):
+            raise ValueError("on_miss must be 'eager', 'compile' or 'error'")
         if graph != "auto" and type(graph) is not bool:
             raise ValueError("graph must be 'auto', True, or False")
         if not callable(source):
             raise TypeError("compile source must be a Python callable")
+        if isinstance(target, str):
+            target = Target.parse(target)
         self._options: dict[str, Any] = dict(
             engine=engine,
             backend=backend,
@@ -462,15 +552,19 @@ class CompiledCallable(Generic[_P, _R]):
             cache=cache,
             graph=graph,
             inline=inline,
+            target=target,
+            requirement=requirement,
         )
         self._source = source
+        self.target = target
+        self.requirement = requirement
         self.inline = inline
         self.reference: Callable[_P, _R] = source
         self.engine = engine
         self.backend = backend
         self.pipeline = pipeline
         self.lowering = lowering
-        self.on_miss: Literal["compile", "error"] = on_miss
+        self.on_miss: Literal["eager", "compile", "error"] = on_miss
         self.graph: Literal["auto"] | bool = graph
         self._material_names = (
             None if material_names is None else dict(material_names)
@@ -487,6 +581,13 @@ class CompiledCallable(Generic[_P, _R]):
         # the first call with a dataclass or registered argument.
         self._reads: tuple[frozenset[tuple[str, ...]] | None, ...] | None = None
         self._specializations: dict[CallSignature, Specialization] = {}
+        # Specializations compiling on background threads, and errors of
+        # background compilations that wait has not raised.
+        self._compiling: dict[CallSignature, Future[Specialization]] = {}
+        self._failed: dict[CallSignature, BaseException] = {}
+        # Specializations that enclosing captures called, after their pass
+        # pipeline and before they are resident.
+        self._planned: dict[CallSignature, Planned] = {}
         self._matches: dict[
             CallSignature, Callable[[tuple[object, ...]], bool]
         ] = {}
@@ -497,6 +598,7 @@ class CompiledCallable(Generic[_P, _R]):
         self._lock = threading.RLock()
         self._timing = ExecutionTiming()
         self._resident_hits = 0
+        self._guard_misses = 0
         self._cache_status: dict[str, object] = {}
 
     # Methods ---------------------------------------------------------------
@@ -582,7 +684,7 @@ class CompiledCallable(Generic[_P, _R]):
         return lambda *leaves: invoke(source, _unflatten(structure, leaves))
 
     def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> _R:
-        """Run the matching specialization, preparing it on a miss when ``on_miss="compile"``.
+        """Run the matching specialization; on a miss, run in Eager mode while it compiles in the background when ``on_miss="eager"``, or prepare it first when ``on_miss="compile"``.
 
         With :data:`fhelium.knobs.compile_disable` the call runs the source function, so its operations execute in Eager mode.
         """
@@ -600,7 +702,11 @@ class CompiledCallable(Generic[_P, _R]):
                     return cast(_R, result)
             return self._source(*args, **kwargs)
         with self._lock:
-            key = (execution_context(), structure)
+            key = (
+                execution_context(),
+                structure,
+                self._engine(leaves).allow_automatic_key_generation,
+            )
             found = self._find(leaves, key)
             if found is None:
                 if self.on_miss == "error":
@@ -608,8 +714,28 @@ class CompiledCallable(Generic[_P, _R]):
                         "No prepared specialization matches this invocation; "
                         "call prepare with these input conditions first"
                     )
-                return cast(_R, self._specialize(leaves, structure, key)[1])
-            return cast(_R, self._run(*found, leaves))
+                if torch.cuda.is_available() and (
+                    torch.cuda.is_current_stream_capturing()
+                ):
+                    # A captured call, such as a described one: prepare
+                    # aside, then capture the run.
+                    _aside(
+                        lambda: self._specialize(
+                            leaves, structure, key, execute=False
+                        )
+                    )
+                    signature, specialization = cast(Any, self._last)
+                    return cast(
+                        _R, self._run(signature, specialization, leaves)
+                    )
+                if self.on_miss == "compile":
+                    return cast(_R, self._specialize(leaves, structure, key)[1])
+                else:
+                    found = self._compile_aside(leaves, structure, key)
+            if found is not None:
+                return cast(_R, self._run(*found, leaves))
+        # Outside the lock, so background compilations register meanwhile.
+        return self._source(*args, **kwargs)
 
     def _find(
         self, leaves: tuple[object, ...], key: tuple[object, ...]
@@ -624,6 +750,7 @@ class CompiledCallable(Generic[_P, _R]):
             changed = specialization.guard.check(leaves)
             if changed is None:
                 # A located material changed layout.
+                self._guard_misses += 1
                 self._drop(signature)
                 return None
             before = (specialization.rebinds, specialization.refreshes)
@@ -635,26 +762,87 @@ class CompiledCallable(Generic[_P, _R]):
             return signature, specialization
         return None
 
-    def _nested(
-        self, leaves: tuple[object, ...], structure: object
-    ) -> Specialization:
-        """The specialization that a call from an enclosing compiled function with arguments of the signature of ``leaves`` runs, prepared without running it on a miss when ``on_miss="compile"``.
+    def _nested(self, leaves: tuple[object, ...], structure: object) -> Planned:
+        """The facts of the specialization that a call from an enclosing compiled function with arguments of the signature of ``leaves`` runs (:class:`~fhelium.compile.mlir._nested.Planned`).
 
-        The Ciphertext leaves are samples of the traced arguments' states and layouts. The materials of a resident specialization stay bound as they are.
+        The Ciphertext leaves are samples of the traced arguments' states and layouts. The materials of a resident specialization stay bound as they are. On a miss, the specialization is captured and its pass pipeline runs on the calling thread; while the enclosing function is captured for a background compilation (``on_miss="eager"``), the specialization is then lowered and linked on a background thread like a missed call's, and otherwise before this returns.
         """
         with self._lock:
-            key = (execution_context(), structure)
+            key = (
+                execution_context(),
+                structure,
+                self._engine(leaves).allow_automatic_key_generation,
+            )
             signature = self._signature(leaves, key)
+            exporting = _export_plans.get()
+            if exporting is not None:
+                identity = (self, signature)
+                planned = exporting.get(identity)
+                if planned is None:
+                    specialization, _ = specialize(
+                        self._call_source(structure),
+                        self._engine(leaves),
+                        leaves,
+                        self._compile_options(signature, None),
+                        execute=False,
+                    )
+                    planned = cast(Planned, specialization.planned)
+                    exporting[identity] = planned
+                return planned
             found = self._specializations.get(signature)
             if found is not None:
-                return found
+                return cast(Planned, found.planned)
+            planned = self._planned.get(signature)
+            if planned is not None:
+                return planned
             if self.on_miss == "error":
                 raise SpecializationMiss(
                     "No prepared specialization matches this call from a "
                     "compiled function; call prepare with these input "
                     "conditions first"
                 )
-            return self._specialize(leaves, structure, key, execute=False)[0]
+            if not _planning.get():
+                return cast(
+                    Planned,
+                    self._specialize(leaves, structure, key, execute=False)[
+                        0
+                    ].planned,
+                )
+            signature, found, rest = self._begin(
+                leaves, structure, key, execute=False
+            )
+            if rest is None:
+                return cast(
+                    Planned, self._register(signature, found, leaves)[0].planned
+                )
+            planned, finish = rest(remote=True)
+            self._planned[signature] = planned
+            self._start(signature, leaves, lambda: finish(copy=True))
+            return planned
+
+    def _capture(
+        self, leaves: tuple[object, ...], structure: object
+    ) -> CapturedFunction:
+        """Capture the source for ``leaves`` as preparing their specialization does, without compiling it."""
+        engine = self._engine(leaves)
+        key = (
+            execution_context(),
+            structure,
+            engine.allow_automatic_key_generation,
+        )
+        options = self._compile_options(
+            self._signature(leaves, key), self._cache
+        )
+        device = next(
+            leaf.data.device for leaf in leaves if isinstance(leaf, Ciphertext)
+        )
+        return _capture_planned(
+            self._call_source(structure),
+            engine,
+            leaves,
+            options,
+            resolve_target(options, device),
+        )
 
     def _drop(self, signature: CallSignature) -> None:
         self._specializations.pop(signature, None)
@@ -682,12 +870,21 @@ class CompiledCallable(Generic[_P, _R]):
         specialization: Specialization,
         leaves: tuple[object, ...],
     ) -> object:
+        called = _called.get()
+        observe = None
+        if called is not None:
+            called[id(self)] = self
+            observe = observing_calls.get()
         self._streams[signature].use()
         payloads = tuple(
             cast(Ciphertext, leaves[i]).data for i in specialization.positions
         )
         token = self._timing.start(payloads)
-        result = specialization.run(leaves)
+        result = (
+            specialization.run(leaves)
+            if observe is None
+            else observe(self, signature, specialization, leaves)
+        )
         self._timing.finish(token, steady=specialization.calls > 2)
         return result
 
@@ -720,6 +917,19 @@ class CompiledCallable(Generic[_P, _R]):
         *,
         execute: bool = True,
     ) -> tuple[Specialization, object]:
+        signature, found, rest = self._begin(leaves, structure, key, execute)
+        return self._register(
+            signature, found if rest is None else rest()[1](), leaves
+        )
+
+    def _begin(
+        self,
+        leaves: tuple[object, ...],
+        structure: object,
+        key: tuple[object, ...],
+        execute: bool,
+    ) -> tuple[CallSignature, Any, Callable[..., Any] | None]:
+        """The stages of preparing a specialization that run the source (:func:`~fhelium.compile.mlir._compile.begin_specialize`), with the call signature; the returned function runs the pass pipeline and returns the Planned facts with the function that finishes the specialization."""
         if not any(isinstance(leaf, Ciphertext) for leaf in leaves):
             raise CaptureError(
                 "compiled functions take at least one Ciphertext argument"
@@ -727,6 +937,8 @@ class CompiledCallable(Generic[_P, _R]):
         engine = self._engine(leaves)
         signature = self._signature(leaves, key)
         options = self._compile_options(signature, self._cache)
+        if engine.allow_automatic_key_generation:
+            options.provision_keys = self._provision_keys
         source = None
         started = time.perf_counter()
         if self._cache is not None:
@@ -740,7 +952,7 @@ class CompiledCallable(Generic[_P, _R]):
                 ),
             )
         identity_seconds = time.perf_counter() - started
-        specialization, outputs = specialize(
+        found, rest = begin_specialize(
             self._call_source(structure),
             engine,
             leaves,
@@ -749,17 +961,164 @@ class CompiledCallable(Generic[_P, _R]):
             execute=execute,
             lowered=self._lowered.pop(signature, None),
         )
-        specialization.timings["identity"] = identity_seconds
+
+        def annotate(result: tuple[Specialization, object]):
+            result[0].calibration = cast(
+                dict[str, Any] | None, options.extra.get("calibration")
+            )
+            result[0].timings["identity"] = identity_seconds
+            return result
+
+        if rest is None:
+            return signature, annotate(found), None
+
+        def plan(**options):
+            planned, finish = rest(**options)
+            return planned, lambda **more: annotate(finish(**more))
+
+        return signature, None, plan
+
+    def _register(
+        self,
+        signature: CallSignature,
+        result: tuple[Specialization, object],
+        leaves: tuple[object, ...],
+    ) -> tuple[Specialization, object]:
+        specialization = result[0]
         log = _compile_log()
         if log is not None:
             self._log(log, specialization)
+        # Callers hold the lock, or prepare aside for a caller that holds it.
         self._specializations[signature] = specialization
         self._matches[signature] = prepare_match(
             signature, tuple(type(leaf) for leaf in leaves)
         )
         self._record_streams(signature, specialization, leaves)
         self._last = (signature, specialization)
-        return specialization, outputs
+        return result
+
+    def _compile_aside(
+        self,
+        leaves: tuple[object, ...],
+        structure: object,
+        key: tuple[object, ...],
+    ) -> tuple[CallSignature, Specialization] | None:
+        """Capture the source for a missed call and compile its specialization on a background thread; return the specialization when the persistent cache supplies it at once, and otherwise None."""
+        signature = self._signature(leaves, key)
+        if signature in self._compiling or signature in self._failed:
+            return None
+        # Compiled callables that the capture calls plan their
+        # specializations and compile them aside as well.
+        token = _planning.set(True)
+        try:
+            signature, found, rest = self._begin(
+                leaves, structure, key, execute=False
+            )
+        finally:
+            _planning.reset(token)
+        if rest is None:
+            return signature, self._register(signature, found, leaves)[0]
+        self._start(signature, leaves, lambda: rest(remote=True)[1]())
+        return None
+
+    def _start(
+        self,
+        signature: CallSignature,
+        leaves: tuple[object, ...],
+        work: Callable[[], tuple[Specialization, object]],
+    ) -> None:
+        """Run ``work``, which prepares the specialization of ``signature``, on a background thread that registers it."""
+        future: Future[Specialization] = Future()
+        self._compiling[signature] = future
+        device = next(
+            leaf.data.device for leaf in leaves if isinstance(leaf, Ciphertext)
+        )
+        grad, inference = (
+            torch.is_grad_enabled(),
+            torch.is_inference_mode_enabled(),
+        )
+        caller = (
+            torch.cuda.current_stream(device) if device.type == "cuda" else None
+        )
+
+        def compile_() -> None:
+            try:
+                with contextlib.ExitStack() as modes:
+                    modes.enter_context(torch.set_grad_enabled(grad))
+                    modes.enter_context(torch.inference_mode(inference))
+                    if caller is not None:
+                        # Device work of the compilation, such as preparing
+                        # materials, follows the work queued before the call;
+                        # the recorded readiness orders the later runs.
+                        torch.cuda.set_device(device)
+                        stream = torch.cuda.Stream(device)
+                        stream.wait_stream(caller)
+                        modes.enter_context(torch.cuda.stream(stream))
+                    result = work()
+                    # Readiness is recorded on this thread's stream.
+                    with self._lock:
+                        specialization = self._register(
+                            signature, result, leaves
+                        )[0]
+                        self._planned.pop(signature, None)
+            except BaseException as error:  # raised by wait
+                with self._lock:
+                    self._failed[signature] = error
+                    del self._compiling[signature]
+                    self._planned.pop(signature, None)
+                future.set_exception(error)
+            else:
+                with self._lock:
+                    del self._compiling[signature]
+                future.set_result(specialization)
+
+        context = contextvars.copy_context()
+        threading.Thread(
+            target=context.run,
+            args=(compile_,),
+            name=f"fhelium-compile-{getattr(self, '__qualname__', '')}",
+        ).start()
+
+    def wait(self) -> None:
+        """Block until the specializations compiling in the background are resident.
+
+        Raises the error of a failed background compilation; until then, calls of its signature run in Eager mode, and the next miss compiles it again.
+        """
+        while True:
+            with self._lock:
+                pending = list(self._compiling.values())
+            if not pending:
+                break
+            wait_futures(pending)
+        with self._lock:
+            if self._failed:
+                signature = next(iter(self._failed))
+                raise self._failed.pop(signature)
+
+    def _provision_keys(self, captured, device: torch.device) -> None:
+        """Supply missing selected layouts through the Engine's automatic frontend."""
+        from .mlir._pipeline import key_uses, required_keys
+        from fhelium.values import KeySwitchKey
+
+        engine = cast(Engine, self.engine)
+        missing = {
+            symbol: bases
+            for symbol, bases in key_uses(captured).items()
+            if isinstance(key := captured.materials.get(symbol), KeySwitchKey)
+            and key.data.is_meta
+            and symbol not in captured.sources
+        }
+        layouts = tuple(
+            layout
+            for layout in required_keys(captured, missing).layouts
+            if layout.role in {"rotation", "relinearization", "conjugation"}
+        )
+        if layouts:
+            engine.keys.update(
+                engine.create_keys(
+                    EvaluationKeyRequirements(layouts=layouts), device=device
+                )
+            )
 
     def _log(self, log: logging.Logger, specialization: Specialization) -> None:
         layer = _CACHE_LAYERS[specialization.path]
@@ -800,19 +1159,27 @@ class CompiledCallable(Generic[_P, _R]):
             names=self._names,
             root=_callable_root(self._source),
             cache=cache,
+            target=self.target,
+            requirement=self.requirement,
+            extra={"automatic_key_generation": signature.context[2]},
         )
 
     def required_keys(
         self, *args: _P.args, **kwargs: _P.kwargs
     ) -> EvaluationKeyRequirements:
-        """The evaluation keys that a call with these arguments uses and the depths at which it uses them.
+        """The evaluation keys that a call with these arguments uses and the Q bases on which it uses them.
 
-        The source is captured for the arguments' signature and the call's pass pipeline and lowering run as compilation runs them, without executing anything; the requirements are read from the key switches of the lowered program, including those of callee functions such as bootstrapping (:func:`fhelium.compile.mlir.required_keys`), so a custom pipeline changes them accordingly. Compiled callables that the source calls are captured inline for this purpose, so their keys are included without preparing their specializations. Each key the program selects from :attr:`fhelium.eager.Engine.keys` and does not find there is declared without data at the depth of the selecting operation, with the layout that :meth:`fhelium.eager.Engine.create_keys` generates for that depth. When the source calls no compiled callable, the lowered program is retained, and the next compilation of this signature reuses it when its program after placement is unchanged, which holds when the installed keys have the layouts that ``create_keys(requirements)`` generates. Ciphertexts of the right state and layout suffice as arguments; their contents are not read.
+        The source is captured for the arguments' signature and the call's pass pipeline and lowering run as compilation runs them, without executing anything; the requirements are read from the key switches of the lowered program, including those of callee functions such as bootstrapping (:func:`fhelium.compile.mlir.required_keys`), so a custom pipeline changes them accordingly. Compiled callables that the source calls are captured inline for this purpose, so their keys are included without preparing their specializations. Each key the program selects from :attr:`fhelium.eager.Engine.keys` and does not find there is declared without data for the basis of the selecting operation, with the layout that :meth:`fhelium.eager.Engine.create_keys` generates for that basis. When the source calls no compiled callable, the lowered program is retained, and the next compilation of this signature reuses it when its program after placement is unchanged, which holds when the installed keys have the layouts that ``create_keys(requirements)`` generates. Ciphertexts of the right state and layout suffice as arguments; their contents are not read.
         """
         leaves, structure = self._leaves(args, kwargs)
         with self._lock:
             signature = self._signature(
-                leaves, (execution_context(), structure)
+                leaves,
+                (
+                    execution_context(),
+                    structure,
+                    self._engine(leaves).allow_automatic_key_generation,
+                ),
             )
             lowered = lower(
                 self._call_source(structure),
@@ -832,7 +1199,11 @@ class CompiledCallable(Generic[_P, _R]):
     ) -> tuple[Specialization, tuple[object, ...], object]:
         """Compile a call without the caches or its execution and return the specialization and the argument leaves and structure."""
         leaves, structure = self._leaves(args, kwargs)
-        key = (execution_context(), structure)
+        key = (
+            execution_context(),
+            structure,
+            self._engine(leaves).allow_automatic_key_generation,
+        )
         signature = self._signature(leaves, key)
         specialization, _ = specialize(
             self._call_source(structure),
@@ -847,6 +1218,7 @@ class CompiledCallable(Generic[_P, _R]):
         self, options: Options, signature: CallSignature, device: torch.device
     ) -> str | None:
         """The source key of a call whose Ciphertext payloads lie on ``device``, or None when the source is not identified."""
+        resolve_target(options, device)
         if options.registry is not None:
             from fhelium.backend._artifact import registry_identity
 
@@ -919,7 +1291,11 @@ class CompiledCallable(Generic[_P, _R]):
         """
         leaves, structure = self._leaves(args, kwargs)
         with self._lock:
-            key = (execution_context(), structure)
+            key = (
+                execution_context(),
+                structure,
+                self._engine(leaves).allow_automatic_key_generation,
+            )
             found = self._find(leaves, key)
             if found is not None:
                 return found[1]
@@ -943,15 +1319,21 @@ class CompiledCallable(Generic[_P, _R]):
     def clear(self) -> None:
         """Release the resident specializations with their Graphs and statistics.
 
-        Call this after changing Python constants that the function reads, so the next call captures their new values. Persistent cache entries remain.
+        Call this after changing Python constants that the function reads, so the next call captures their new values. Persistent cache entries remain. Background compilations complete first, and their errors are dropped.
         """
         with self._lock:
+            pending = list(self._compiling.values())
+        wait_futures(pending)
+        with self._lock:
+            self._failed.clear()
+            self._planned.clear()
             self._specializations.clear()
             self._lowered.clear()
             self._matches.clear()
             self._streams.clear()
             self._last = None
             self._resident_hits = 0
+            self._guard_misses = 0
             self._timing.clear()
 
     # Statistics --------------------------------------------------------------
@@ -959,7 +1341,7 @@ class CompiledCallable(Generic[_P, _R]):
     def stats(self) -> dict[str, object]:
         """Snapshot preparation, cache, execution and Graph observations.
 
-        ``specializations`` holds one record per resident specialization: its signature, how it was obtained (``path``: ``"compiled"``, ``"trace"`` or ``"source"``), the host seconds of its preparation stages (``timings``) and their ready-time ``categories`` (:func:`~fhelium.compile.mlir._compile.ready_categories`), its execution, rebinding and preparation-rerun counts and its located and unlocated materials. ``graphs`` holds the Graph state of each: ``"disabled"``, ``"fallback"`` with a reason, ``"warming"`` before its first capture and ``"captured"`` after, with the Runner's capture counts (``capture_stats``) and one record per Graph segment with its node count, capture costs and execution ``choice`` (``"graph"``, ``"direct"`` or ``"measuring"``). ``cache`` reports why the source is not identified before capture. With the ``compile`` component of :data:`fhelium.knobs.log` (``FHELIUM_LOG=compile``), each prepared specialization also logs its ready seconds, cache layer and categories on the ``fhelium.compile`` logger; the first call then synchronizes the device's current stream, so ``compute`` includes the device execution. Execution timing uses host completion on CPU and nonblocking CUDA event queries on the call's current stream; steady timing excludes each specialization's first two calls.
+        ``specializations`` holds one record per resident specialization: its signature, how it was obtained (``path``: ``"compiled"``, ``"trace"`` or ``"source"``), where a compiled one was lowered and linked (``compiled_in``: ``"subprocess"`` for the compile process of ``on_miss="eager"``, ``"background"`` for a background thread of this process and ``"foreground"`` for the calling thread) and, for one compiled aside in this process, why it did not compile in the compile process (``fallback_reason``), the host seconds of its preparation stages (``timings``) and their ready-time ``categories`` (:func:`~fhelium.compile.mlir._compile.ready_categories`), its execution, rebinding and preparation-rerun counts and its located and unlocated materials. ``graphs`` holds the Graph state of each: ``"disabled"``, ``"fallback"`` with a reason, ``"warming"`` before its first capture and ``"captured"`` after, with the total nodes in all live Graph variants (``graph_nodes``), the Runner's capture counts (``capture_stats``) and one record per Graph segment with its last captured node count, capture costs and execution ``choice`` (``"graph"``, ``"direct"`` or ``"measuring"``). ``guard_misses`` counts calls whose :class:`~fhelium.compile.mlir.MaterialGuard` found a located material of another layout or could not locate it, which drops the specialization and prepares a new one. ``cache`` reports why the source is not identified before capture. With the ``compile`` component of :data:`fhelium.knobs.log` (``FHELIUM_LOG=compile``), each prepared specialization also logs its ready seconds, cache layer and categories on the ``fhelium.compile`` logger; the first call then synchronizes the device's current stream, so ``compute`` includes the device execution. Execution timing uses host completion on CPU and nonblocking CUDA event queries on the call's current stream; steady timing excludes each specialization's first two calls.
         """
         with self._lock:
             records = []
@@ -969,6 +1351,9 @@ class CompiledCallable(Generic[_P, _R]):
                     {
                         "signature": signature,
                         "path": specialization.path,
+                        "compiled_in": specialization.compiled_in,
+                        "fallback_reason": specialization.fallback_reason,
+                        "calibration": specialization.calibration,
                         "timings": dict(specialization.timings),
                         "categories": ready_categories(specialization.timings),
                         "executions": specialization.calls,
@@ -984,6 +1369,7 @@ class CompiledCallable(Generic[_P, _R]):
             return {
                 "specializations": records,
                 "resident_cache_hits": self._resident_hits,
+                "guard_misses": self._guard_misses,
                 "graphs": tuple(graphs),
                 "prepare_seconds": sum(
                     sum(v for k, v in record["timings"].items() if "." not in k)
@@ -1011,6 +1397,7 @@ class CompiledCallable(Generic[_P, _R]):
             "replays": 0,
             "fallback_reason": None,
             "capture_stats": None,
+            "graph_nodes": 0,
             "segments": [],
         }
         if not self.graph:
@@ -1041,6 +1428,7 @@ class CompiledCallable(Generic[_P, _R]):
             state="captured" if counts["captures"] else "warming",
             replays=counts["replays"],
             capture_stats=counts,
+            graph_nodes=counts["graph_nodes"],
             segments=segments,
         )
         return record

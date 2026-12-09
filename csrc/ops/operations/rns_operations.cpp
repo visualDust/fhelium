@@ -7,6 +7,7 @@
 
 #include "../common/overlap.h"
 #include "../common/workspace.h"
+#include "../rns/rescale.h"
 
 #include <vector>
 
@@ -108,63 +109,24 @@ at::Tensor centered_quotient_correction(const at::Tensor& source,
                           optional_table(crt.target_offsets));
 }
 
-// Returns `rows` placed at `positions` of a zero tensor with `row_count`
-// rows; the other rows hold residue zero.
-at::Tensor place_rows(const at::Tensor& rows,
-                      const at::Tensor& positions,
-                      int64_t row_count) {
-  auto shape = rows.sizes().vec();
-  shape[shape.size() - 2] = row_count;
-  auto placed = at::zeros(shape, rows.options());
-  placed.index_copy_(-2, positions, rows);
-  return placed;
-}
-
 // Each `*_into` function below computes the operation of the same name; a
 // defined `out` receives the final producer's result.
 
-// Temporaries of rational_rescale; see `plan_rational_rescale`.
+// Rational rescale uses temporary storage only for the dropped rows.
 struct RationalRescalePlan {
-  WorkspaceTensor dropped;   // the D rows, consumed by the ModDown
-  WorkspaceTensor kept;      // the B ∩ B' rows
-  WorkspaceTensor placed;    // the kept rows placed in B'
-  WorkspaceTensor restored;  // R x
-  WorkspaceTensor scaled;    // kept rows times product_inverse
-  int64_t bytes = 0;
+  WorkspaceTensor dropped;
+  int64_t bytes;
 };
 
 RationalRescalePlan plan_rational_rescale(const at::Tensor& source,
-                                          const RescaleTables& tables,
-                                          std::string_view input_domain,
-                                          std::string_view ntt_backend) {
-  RationalRescalePlan plan;
-  const auto dtype = source.scalar_type();
-  const auto with_rows = [&](int64_t rows) {
-    auto shape = source.sizes().vec();
-    shape[shape.size() - 2] = rows;
-    return shape;
-  };
+                                          const RescaleTables& tables) {
+  auto shape = source.sizes().vec();
+  shape[shape.size() - 2] = tables.drop_positions.numel();
   WorkspaceLayout layout;
-  plan.dropped = layout.take(with_rows(tables.drop_positions.size(0)), dtype);
-  auto kept = with_rows(tables.keep_positions.size(0));
-  plan.kept = layout.take(kept, dtype);
-  if (tables.target_keep_positions.defined()) {
-    kept = with_rows(tables.target_parameters.size(-1));
-    plan.placed = layout.take(kept, dtype);
-  }
-  const auto start = layout.mark();
-  if (tables.restore.defined())
-    plan.restored = layout.take(source.sizes().vec(), dtype);
-  layout.release(start);
-  if (input_domain == "ntt" &&
-      detail_operations::ntt_policy(ntt_backend).family != NttFamily::kCompact)
-    plan.scaled = layout.take(kept, dtype);
-  plan.bytes = layout.bytes();
-  return plan;
+  const auto dropped = layout.take(shape, source.scalar_type());
+  return {dropped, layout.bytes()};
 }
 
-// Temporaries of `plan` are views of a defined `workspace` and are allocated
-// otherwise.
 at::Tensor rational_rescale_into(const at::Tensor& source,
                                  const RescaleTables& tables,
                                  std::string_view input_domain,
@@ -172,51 +134,19 @@ at::Tensor rational_rescale_into(const at::Tensor& source,
                                  const at::Tensor& out,
                                  const RationalRescalePlan& plan,
                                  const at::Tensor& workspace) {
-  const auto temporary = [&](const WorkspaceTensor& tensor) {
-    return workspace.defined()
-               ? tensor.in(workspace)
-               : at::empty(tensor.sizes, source.options().dtype(tensor.dtype));
-  };
-  const auto& source_parameters = tables.source_parameters;
-  const auto& target_parameters = tables.target_parameters;
-  const auto restore = optional_table(tables.restore);
-  auto scaled = source;
-  if (restore.has_value()) {
-    scaled = temporary(plan.restored);
-    montgomery_mul_row_scalars_standard_out(
-        source, *restore, source_parameters, scaled);
-  }
-  auto dropped = temporary(plan.dropped);
-  at::index_select_out(dropped, scaled, -2, tables.drop_positions);
-  auto kept = temporary(plan.kept);
-  at::index_select_out(kept, scaled, -2, tables.keep_positions);
-  if (const auto positions = optional_table(tables.target_keep_positions)) {
-    auto placed = temporary(plan.placed);
-    placed.zero_();
-    placed.index_copy_(-2, *positions, kept);
-    kept = placed;
-  }
-  if (input_domain == "ntt") {
+  auto dropped = workspace.defined()
+                     ? plan.dropped.in(workspace)
+                     : at::empty(plan.dropped.sizes, source.options());
+  rescale_gather(source, tables, dropped);
+  if (input_domain == "ntt")
     ntt::transform_(
         dropped, tables.dropped_inverse, ntt_backend, "inverse_to_standard");
-  }
   add_standard_(dropped, tables.dropped_offset, tables.dropped_parameters);
-  if (input_domain != "ntt") {
-    add_standard_(kept, tables.target_offset, target_parameters);
-    return moddown_rows(kept,
-                        dropped,
-                        tables.inverses,
-                        tables.ordered_parameters,
-                        std::nullopt,
-                        "floor",
-                        out,
-                        dropped);
-  }
-  std::vector<int64_t> offset_shape(dropped.sizes().begin(),
-                                    dropped.sizes().end() - 2);
-  offset_shape.push_back(-1);
-  offset_shape.push_back(-1);
-  auto correction = moddown_rows(tables.target_offset.expand(offset_shape),
+  auto shape = dropped.sizes().vec();
+  shape[shape.size() - 2] = tables.target_parameters.size(-1);
+  // The correction already includes D^-1; linearity permits this scaling
+  // before the forward NTT. The final kernel adds the R*x/D term.
+  auto correction = moddown_rows(tables.target_offset.expand(shape),
                                  dropped,
                                  tables.inverses,
                                  tables.ordered_parameters,
@@ -224,16 +154,26 @@ at::Tensor rational_rescale_into(const at::Tensor& source,
                                  "floor",
                                  out,
                                  dropped);
-  return forward_add_scaled(
-      correction,
-      kept,
-      tables.product_inverse,
-      target_parameters,
-      tables.target_forward,
-      ntt_backend,
-      false,
-      out,
-      plan.scaled.defined() ? temporary(plan.scaled) : at::Tensor());
+  if (input_domain == "ntt") {
+    if (const auto writeback =
+            detail_operations::ntt_policy(ntt_backend).forward_writeback) {
+      writeback(correction,
+                tables.target_forward,
+                tables.target_parameters,
+                {source,
+                 tables.keep_positions,
+                 tables.target_keep_positions,
+                 tables.restore,
+                 tables.product_inverse});
+      return correction;
+    }
+    ntt::transform_(correction,
+                    tables.target_forward,
+                    ntt_backend,
+                    "forward_to_montgomery");
+  }
+  rescale_finish(source, tables, input_domain != "ntt", correction);
+  return correction;
 }
 
 at::Tensor hybrid_modup_digit_into(const at::Tensor& source,
@@ -1044,14 +984,13 @@ at::Tensor rational_rescale(const at::Tensor& source,
                             const RescaleTables& tables,
                             std::string_view input_domain,
                             std::string_view ntt_backend) {
-  return rational_rescale_into(
-      source,
-      tables,
-      input_domain,
-      ntt_backend,
-      at::Tensor(),
-      plan_rational_rescale(source, tables, input_domain, ntt_backend),
-      at::Tensor());
+  return rational_rescale_into(source,
+                               tables,
+                               input_domain,
+                               ntt_backend,
+                               at::Tensor(),
+                               plan_rational_rescale(source, tables),
+                               at::Tensor());
 }
 
 void rational_rescale_out(const at::Tensor& source,
@@ -1060,8 +999,7 @@ void rational_rescale_out(const at::Tensor& source,
                           std::string_view ntt_backend,
                           at::Tensor& out,
                           const at::Tensor& workspace) {
-  const auto plan =
-      plan_rational_rescale(source, tables, input_domain, ntt_backend);
+  const auto plan = plan_rational_rescale(source, tables);
   const bool with_workspace = workspace.defined() && plan.bytes > 0;
   if (with_workspace)
     fhelium::detail::check_workspace(
@@ -1087,7 +1025,7 @@ int64_t rational_rescale_workspace_bytes(const at::Tensor& source,
                                          const RescaleTables& tables,
                                          std::string_view input_domain,
                                          std::string_view ntt_backend) {
-  return plan_rational_rescale(source, tables, input_domain, ntt_backend).bytes;
+  return plan_rational_rescale(source, tables).bytes;
 }
 
 }  // namespace fhelium::rns

@@ -49,12 +49,14 @@ def _storages(
 
 def _record(
     devices: Iterable[torch.device],
-) -> dict[torch.device, torch.cuda.Event]:
+) -> dict[torch.device, tuple[torch.cuda.Event, bool]]:
+    """An event recorded on the current stream of each of ``devices``, with whether that stream captures a CUDA Graph."""
     events = {}
     for device in devices:
         event = torch.cuda.Event()
         event.record(torch.cuda.current_stream(device))
-        events[device] = event
+        with torch.cuda.device(device):
+            events[device] = (event, torch.cuda.is_current_stream_capturing())
     return events
 
 
@@ -62,10 +64,12 @@ def _record(
 class PreparedStreams:
     """Publish prepared material readiness and track its consumer streams.
 
-    Record this object after preparation has queued its device work. Each new consumer stream waits for readiness before execution and registers material storage with the CUDA allocator, once per storage: views of one storage, such as the items of a batch, share one registration. Material Tensors, the Tensor attributes of the bound values, are referenced weakly, so recording does not extend their lifetime; allocator stream tracking keeps the storage of a released material from reuse until the work queued on its consumer streams completes. Stream references remain live with this object. Calls to use are serialized by the owning callable.
+    Record this object after preparation has queued its device work. Each new consumer stream waits for readiness before execution; a stream that is capturing a CUDA Graph cannot wait for uncaptured work, so the host waits for readiness instead, which CUDA permits in the relaxed capture mode, while readiness recorded in the capture is waited for in the Graph. The object registers material storage with the CUDA allocator, once per storage: views of one storage, such as the items of a batch, share one registration. Material Tensors, the Tensor attributes of the bound values, are referenced weakly, so recording does not extend their lifetime; allocator stream tracking keeps the storage of a released material from reuse until the work queued on its consumer streams completes. Stream references remain live with this object. Calls to use are serialized by the owning callable.
     """
 
-    _events: dict[torch.device, torch.cuda.Event]
+    # The readiness event of each device and whether it was recorded in a
+    # CUDA Graph capture.
+    _events: dict[torch.device, tuple[torch.cuda.Event, bool]]
     # The weakly referenced material Tensors of each storage.
     _materials: tuple[tuple[weakref.ref[torch.Tensor], ...], ...]
     _consumers: dict[tuple[torch.device, int], torch.cuda.Stream] = field(
@@ -98,12 +102,19 @@ class PreparedStreams:
 
     def use(self) -> None:
         """Order first use on each consumer stream and track material lifetimes."""
-        for device, event in self._events.items():
+        for device, (event, captured) in self._events.items():
             stream = torch.cuda.current_stream(device)
             identity = (device, stream.cuda_stream)
             if identity in self._consumers:
                 continue
-            stream.wait_event(event)
+            with torch.cuda.device(device):
+                capturing = torch.cuda.is_current_stream_capturing()
+            if capturing and not captured:
+                # A capturing stream cannot wait for uncaptured work; the
+                # host waits, so the captured work follows preparation.
+                event.synchronize()
+            else:
+                stream.wait_event(event)
             for references in self._materials:
                 for reference in references:
                     tensor = reference()

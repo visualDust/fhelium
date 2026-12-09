@@ -29,7 +29,7 @@ def _message(seed: int, size: int = 32) -> torch.Tensor:
 def engine() -> Iterator[Engine]:
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
-    instance = Engine(Preset.slots8192_scale40_depth7)
+    instance = Engine(Preset.slots8192_scale40_levels7)
     yield instance
     del instance
     gc.collect()
@@ -253,9 +253,11 @@ def test_shared_pool_preserves_outputs_across_programs_and_streams():
 
 @pytest.mark.gpu
 def test_integer_scalar_graph_with_noncontiguous_prime_rows(engine):
-    instance = Engine(Preset.slots32768_scale40_depth29_boot13)
+    instance = Engine(Preset.slots32768_scale40_levels29_boot13)
     message = _message(3)
-    value = instance.encrypt_message(message, depth=21, device="cuda:0")
+    value = instance.encrypt_message(
+        message, basis=instance.parameters.chain[-22], device="cuda:0"
+    )
 
     def multiply(x):
         return instance.multiply_integer_scalar(x, 3)

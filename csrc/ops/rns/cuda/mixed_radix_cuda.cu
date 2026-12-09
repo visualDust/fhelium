@@ -160,37 +160,54 @@ static torch::Tensor mixed_radix_decompose_cuda_impl(
                 "mixed_radix_decompose tables must share the source device");
   }
   const int device = source_residues.device().index();
-  cudaSetDevice(device);
+  fhelium::gpu::set_device(device);
   auto stream = at::cuda::getCurrentCUDAStream(device);
-  dim3 grid(source.size(0),
-            1,
-            (source.size(2) + kCudaBlockSize - 1) / kCudaBlockSize);
+  const fhelium::work::Planes planes{
+      source.size(0), source.size(1), source.size(2)};
   AT_DISPATCH_INTEGRAL_TYPES(
       source_residues.scalar_type(), "mixed_radix_decompose", [&] {
         if (source.size(1) <= 16) {
-          mixed_radix_decompose_kernel<scalar_t, true>
-              <<<grid, kCudaBlockSize, 0, stream>>>(
-                  FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
-                  FHELIUM_CUDA_ACCESSOR32(source, scalar_t, 3),
-                  FHELIUM_CUDA_ACCESSOR32(mixed_radix_normalizers, scalar_t, 1),
-                  FHELIUM_CUDA_ACCESSOR32(
-                      mixed_radix_propagation_coefficients, scalar_t, 2),
-                  FHELIUM_CUDA_ACCESSOR32(modulus_lo, scalar_t, 1),
-                  FHELIUM_CUDA_ACCESSOR32(modulus_hi, scalar_t, 1),
-                  FHELIUM_CUDA_ACCESSOR32(neg_inv_modulus_lo, scalar_t, 1),
-                  FHELIUM_CUDA_ACCESSOR32(neg_inv_modulus_hi, scalar_t, 1));
+          fhelium_launch(
+              mixed_radix_decompose_kernel<scalar_t, true>,
+              fhelium::work::mixed_radix_decompose_config(planes),
+              stream,
+              [&](fhelium::describe::Work& work) {
+                const fhelium::describe::Operands operands{
+                    source, mixed_radix_propagation_coefficients, output};
+                work.add(fhelium::work::mixed_radix_decompose(
+                             planes, sizeof(scalar_t), operands.bytes()),
+                         operands);
+              },
+              FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
+              FHELIUM_CUDA_ACCESSOR32(source, scalar_t, 3),
+              FHELIUM_CUDA_ACCESSOR32(mixed_radix_normalizers, scalar_t, 1),
+              FHELIUM_CUDA_ACCESSOR32(
+                  mixed_radix_propagation_coefficients, scalar_t, 2),
+              FHELIUM_CUDA_ACCESSOR32(modulus_lo, scalar_t, 1),
+              FHELIUM_CUDA_ACCESSOR32(modulus_hi, scalar_t, 1),
+              FHELIUM_CUDA_ACCESSOR32(neg_inv_modulus_lo, scalar_t, 1),
+              FHELIUM_CUDA_ACCESSOR32(neg_inv_modulus_hi, scalar_t, 1));
         } else {
-          mixed_radix_decompose_kernel<scalar_t, false>
-              <<<grid, kCudaBlockSize, 0, stream>>>(
-                  FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
-                  FHELIUM_CUDA_ACCESSOR32(source, scalar_t, 3),
-                  FHELIUM_CUDA_ACCESSOR32(mixed_radix_normalizers, scalar_t, 1),
-                  FHELIUM_CUDA_ACCESSOR32(
-                      mixed_radix_propagation_coefficients, scalar_t, 2),
-                  FHELIUM_CUDA_ACCESSOR32(modulus_lo, scalar_t, 1),
-                  FHELIUM_CUDA_ACCESSOR32(modulus_hi, scalar_t, 1),
-                  FHELIUM_CUDA_ACCESSOR32(neg_inv_modulus_lo, scalar_t, 1),
-                  FHELIUM_CUDA_ACCESSOR32(neg_inv_modulus_hi, scalar_t, 1));
+          fhelium_launch(
+              mixed_radix_decompose_kernel<scalar_t, false>,
+              fhelium::work::mixed_radix_decompose_config(planes),
+              stream,
+              [&](fhelium::describe::Work& work) {
+                const fhelium::describe::Operands operands{
+                    source, mixed_radix_propagation_coefficients, output};
+                work.add(fhelium::work::mixed_radix_decompose(
+                             planes, sizeof(scalar_t), operands.bytes()),
+                         operands);
+              },
+              FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
+              FHELIUM_CUDA_ACCESSOR32(source, scalar_t, 3),
+              FHELIUM_CUDA_ACCESSOR32(mixed_radix_normalizers, scalar_t, 1),
+              FHELIUM_CUDA_ACCESSOR32(
+                  mixed_radix_propagation_coefficients, scalar_t, 2),
+              FHELIUM_CUDA_ACCESSOR32(modulus_lo, scalar_t, 1),
+              FHELIUM_CUDA_ACCESSOR32(modulus_hi, scalar_t, 1),
+              FHELIUM_CUDA_ACCESSOR32(neg_inv_modulus_lo, scalar_t, 1),
+              FHELIUM_CUDA_ACCESSOR32(neg_inv_modulus_hi, scalar_t, 1));
         }
       });
   return out;
@@ -290,22 +307,32 @@ static torch::Tensor mixed_radix_basis_extend_to_montgomery_cuda_impl(
               "mixed_radix_basis_extend_to_montgomery tables must share the "
               "input device");
   const int device = mixed_radix_components.device().index();
-  cudaSetDevice(device);
+  fhelium::gpu::set_device(device);
   auto stream = at::cuda::getCurrentCUDAStream(device);
-  dim3 grid(digits.size(0),
-            (digits.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-            output.size(1));
+  const fhelium::work::Planes planes{
+      digits.size(0), output.size(1), digits.size(2)};
   AT_DISPATCH_INTEGRAL_TYPES(
       mixed_radix_components.scalar_type(),
       "mixed_radix_basis_extend_to_montgomery",
       [&] {
-        mixed_radix_basis_extend_to_montgomery_kernel<scalar_t>
-            <<<grid, kCudaBlockSize, 0, stream>>>(
-                FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
-                FHELIUM_CUDA_ACCESSOR32(digits, scalar_t, 3),
-                FHELIUM_CUDA_ACCESSOR32(
-                    basis_extension_coefficients, scalar_t, 2),
-                FHELIUM_CUDA_ACCESSOR32(rns_params, scalar_t, 2));
+        fhelium_launch(
+            mixed_radix_basis_extend_to_montgomery_kernel<scalar_t>,
+            fhelium::work::tiled(planes),
+            stream,
+            [&](fhelium::describe::Work& work) {
+              const fhelium::describe::Operands operands{
+                  digits, basis_extension_coefficients, rns_params, output};
+              work.add(
+                  fhelium::work::mixed_radix_basis_extend(planes,
+                                                          digits.size(1),
+                                                          sizeof(scalar_t),
+                                                          operands.bytes()),
+                  operands);
+            },
+            FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
+            FHELIUM_CUDA_ACCESSOR32(digits, scalar_t, 3),
+            FHELIUM_CUDA_ACCESSOR32(basis_extension_coefficients, scalar_t, 2),
+            FHELIUM_CUDA_ACCESSOR32(rns_params, scalar_t, 2));
       });
   return out;
 }

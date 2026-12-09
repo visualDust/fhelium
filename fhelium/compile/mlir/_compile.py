@@ -8,9 +8,15 @@
 from __future__ import annotations
 
 import functools
+from concurrent.futures import Future
 import json
+import pickle
 import re
+import shutil
+import tempfile
+import threading
 import time
+import uuid
 import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -19,8 +25,11 @@ from typing import Any, cast
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
+from fhelium import knobs
 from fhelium._mlir import ir
+from fhelium._mlir.dialects import fhelium_ckks
 from fhelium.backend.assembly import create_builtin_operation_registry
+from fhelium.backend.lowering import mlir_float
 from fhelium.backend.implementation import (
     FusionImplementation,
     OperationImplementationRegistry,
@@ -38,7 +47,7 @@ from fhelium.values import (
 from . import _cache
 from ._capture import CapturedFunction, capture
 from ._ir import ValueState, create_context, key_type
-from ._nested import Derived
+from ._nested import Derived, Planned
 from ._link import (
     LinkedFunction,
     _payload,
@@ -46,7 +55,7 @@ from ._link import (
     constant_tensors,
     first_call,
     link,
-    plaintext_table,
+    plaintext_words,
     register_backend,
 )
 from ._pipeline import (
@@ -58,16 +67,23 @@ from ._pipeline import (
     required_keys,
 )
 from ._prepare import MaterialGuard, Preparation, _layout, _resolve
+from .._requirement import Requirement
+from ..target import Target
 
 
 def default_lowering(
     call: CallSignature | Sequence[object],
     registry: OperationImplementationRegistry | None = None,
+    *,
+    target: Target | str | None = None,
+    requirement: Requirement | None = None,
 ) -> Pipeline:
-    """The lowering stage that :func:`compile_function` and :func:`fhelium.compile.compile` run on the entry and its callees after preparation outlining, for the call ``call`` (a :class:`~fhelium.compile.CallSignature` or the call arguments) and the operation implementations ``registry``.
+    """The lowering stage that :func:`compile_function` and :func:`fhelium.compile.compile` run on the entry and its callees after preparation outlining, for the call ``call`` (a :class:`~fhelium.compile.CallSignature` or the call arguments), the operation implementations ``registry``, the machine model ``target`` and the application requirement ``requirement``.
 
-    ``fhelium-recover-structured-sums`` turns addition trees of plaintext products and of rotations written term by term into ``sum_plaintext_products`` and ``rotation_sum`` operations; lowering omits it when the capture recorded no such terms. ``fhelium-hoist-rotations`` groups rotations of one ciphertext into hoisted ``rotate_many`` operations; its ``residue-bytes`` is the residue size of the Ciphertext arguments and, when they lie on one CUDA device, its ``memory-limit`` is 90% of that device's total memory, so the limit depends on the device rather than on its allocations at compile time. ``fhelium-lower-ckks-to-rns`` lowers CKKS operations, including key switches, to RNS/NTT operations, ``cse`` merges equal RNS operations and tables, and ``fhelium-fuse-rns`` groups those into generated-kernel regions. The stage contains ``fhelium-fuse-rns`` only when ``registry`` holds a ``fhelium_rns.fused`` implementation whose ``device_types`` include the type of a Ciphertext argument's device; ``None`` selects the built-in implementations, which fuse with Triton on CUDA devices.
+    ``fhelium-recover-structured-sums`` turns addition trees of plaintext products and of rotations written term by term into ``sum_plaintext_products`` and ``rotation_sum`` operations; lowering omits it when the capture recorded no such terms. ``fhelium-hoist-rotations`` groups rotations of one ciphertext into hoisted ``rotate_many`` operations; its ``residue-bytes`` is the residue size of the Ciphertext arguments and it reads ``device_memory`` from the module's ``fhelium.requirement`` dictionary, using 90% of the Target's device-memory capacity when absent. Without ``target``, the limit applies when the Ciphertext arguments lie on one CUDA device, whose :meth:`~fhelium.compile.target.Target.local` model is the Target, so the limit depends on the device rather than on its allocations at compile time. ``fhelium-lower-ckks-to-rns`` lowers CKKS operations, including key switches, to RNS/NTT operations, ``fhelium-cse`` merges equal RNS operations and tables, and ``fhelium-fuse-rns`` groups those along dataflow into generated-kernel regions within its ``sites`` pass option, which defaults to 72 Montgomery sites per generated kernel. The stage contains ``fhelium-fuse-rns`` only when ``registry`` holds a ``fhelium_rns.fused`` implementation whose ``device_types`` include the type of a Ciphertext argument's device; ``None`` selects the built-in implementations, which fuse with Triton on CUDA devices.
     """
+    if isinstance(target, str):
+        target = Target.parse(target)
     if isinstance(call, CallSignature):
         found = [
             dict(argument.properties)
@@ -83,10 +99,16 @@ def default_lowering(
         payloads = [a.data for a in call if isinstance(a, Ciphertext)]
         dtypes = {data.dtype for data in payloads}
         devices = {data.device for data in payloads}
-    options = f"residue-bytes={torch.empty((), dtype=max(dtypes, key=lambda d: d.itemsize)).element_size()}"
-    if len(devices) == 1 and (device := next(iter(devices))).type == "cuda":
-        total = torch.cuda.get_device_properties(device).total_memory
-        options += f" memory-limit={total * 9 // 10}"
+    residue_bytes = torch.empty(
+        (), dtype=max(dtypes, key=lambda d: d.itemsize)
+    ).element_size()
+    options = f"residue-bytes={residue_bytes}"
+    if target is None and len(devices) == 1:
+        target = local_target(next(iter(devices)))
+    if target is not None:
+        # Native hoisting and key selection consume this Target field.
+        # Record the dependency before a source-cache lookup.
+        target.get("memories.device.capacity_bytes")
     if registry is None:
         registry = _builtin_registry()
     # Without a fusion implementation for these devices, link would lower
@@ -106,10 +128,76 @@ def default_lowering(
             _GROUP,
             f"func.func(fhelium-hoist-rotations{{{options}}})",
             "func.func(fhelium-lower-ckks-to-rns{key-switches=true})",
-            "func.func(cse)",
+            "func.func(fhelium-cse)",
             *(("func.func(fhelium-fuse-rns)",) if fuse else ()),
         )
     )
+
+
+def local_target(device: torch.device) -> Target | None:
+    """The :meth:`~fhelium.compile.target.Target.local` model of a CUDA ``device``, or None for other devices."""
+    if device.type != "cuda":
+        return None
+    index = (
+        torch.cuda.current_device() if device.index is None else device.index
+    )
+    from fhelium import knobs
+
+    return _local_target(index, knobs.calibration, knobs.cache_dir)
+
+
+@functools.cache
+def _local_target(index: int, calibration: Any, cache_dir: Any) -> Target:
+    return Target.local(index)
+
+
+def resolve_target(options: Options, device: torch.device) -> Target | None:
+    """The Target of a compilation on ``device``, recording in ``options.extra["target"]`` the values of all its fields and the identity of the cost data it prices with (:func:`fhelium.compile.cost.cost_identity`), which the cache keys digest."""
+    target = options.target or local_target(device)
+    if "target" not in options.extra:
+        if target is None:
+            options.extra["target"] = None
+        else:
+            # The cost package builds on compiled callables.
+            from ..cost import cost_identity
+            from ..cost._tables import calibration_status, warn_uncalibrated
+
+            warn_uncalibrated(target, device)
+            options.extra["calibration"] = calibration_status(target)
+            options.extra["target"] = {
+                "fields": sorted(
+                    (path, value) for path, (value, _) in target.flat().items()
+                ),
+                "cost": cost_identity(target),
+            }
+    return target
+
+
+def _system_spec(target: Target, context: ir.Context) -> ir.Attribute:
+    """``target`` as the dictionary of the ``dlti.target_system_spec`` module attribute: one entry per node (``identity``, devices, memories and links) mapping field names to values; fields without a value are omitted."""
+
+    def value(item: object) -> str:
+        if isinstance(item, bool):
+            return "true" if item else "false"
+        if isinstance(item, int):
+            return f"{item} : i64"
+        if isinstance(item, float):
+            return mlir_float(item)
+        if isinstance(item, (list, tuple)):
+            return "[" + ", ".join(value(entry) for entry in item) + "]"
+        return json.dumps(str(item))
+
+    nodes = ", ".join(
+        f"{json.dumps(node)} = {{"
+        + ", ".join(
+            f"{json.dumps(name)} = {value(item)}"
+            for name, item in fields.items()
+            if item is not None
+        )
+        + "}"
+        for node, fields in target.system_spec().items()
+    )
+    return ir.Attribute.parse(f"{{{nodes}}}", context)
 
 
 @functools.cache
@@ -121,11 +209,24 @@ _RECOVER = "func.func(fhelium-recover-structured-sums)"
 _GROUP = "func.func(fhelium-group-plaintext-operands)"
 
 
-def _lower(captured: CapturedFunction, lowering: Pipeline) -> None:
+def _lower(
+    captured: CapturedFunction,
+    lowering: Pipeline,
+    target: Target | None = None,
+    *,
+    engine: Engine | None = None,
+    device: torch.device | None = None,
+    requirement: Requirement | None = None,
+) -> None:
     """Run ``lowering`` on the module without its preparation function, which the Eager interpreter runs at the CKKS level.
 
-    A capture without term-wise sums skips ``fhelium-recover-structured-sums``, and one that also has no weighted sum of several plaintexts skips ``fhelium-group-plaintext-operands``.
+    A capture without term-wise sums skips ``fhelium-recover-structured-sums``, and one that also has no weighted sum of several plaintexts skips ``fhelium-group-plaintext-operands``. ``target`` is written to the module's ``dlti.target_system_spec`` attribute before the passes run.
     """
+    if target is not None:
+        with captured.context:
+            captured.module.operation.attributes["dlti.target_system_spec"] = (
+                _system_spec(target, captured.context)
+            )
     omitted = set()
     if not captured.termwise:
         omitted.add(_RECOVER)
@@ -141,9 +242,19 @@ def _lower(captured: CapturedFunction, lowering: Pipeline) -> None:
     preparation = captured.preparation
     if preparation is not None:
         preparation.operation.detach_from_parent()
+    from ._provider import provider, providing
+
     try:
         register_backend(captured.context)
-        lowering.run(captured)
+        found = (
+            provider(captured, engine, device, target)
+            if engine is not None and device is not None
+            else None
+        )
+        with providing(captured.context, found):
+            Pipeline(lowering.passes, verify=lowering.verify).run(
+                captured, target=target, requirement=requirement
+            )
     finally:
         if preparation is not None:
             captured.module.body.append(preparation.operation)
@@ -202,15 +313,54 @@ def _run_pipeline(
     pipeline: Pipeline | None,
     engine: Engine | None = None,
     device: torch.device | None = None,
+    target: Target | None = None,
+    requirement: Requirement | None = None,
 ) -> None:
-    Pipeline(
-        (
-            *(pipeline or default_pipeline()).passes,
-            "fhelium-outline-preparation",
+    from ._key_policy import (
+        key_planning,
+        mark_implicit_keys,
+        bind_selected_keys,
+        record_key_decisions,
+    )
+    from ._pipeline import pass_name
+    from ._provider import provider, providing
+
+    if target is not None:
+        with captured.context:
+            captured.module.operation.attributes["dlti.target_system_spec"] = (
+                _system_spec(target, captured.context)
+            )
+    pipeline = pipeline or default_pipeline()
+    start = 0
+    for index, entry in enumerate(pipeline.passes):
+        if pass_name(entry) != "fhelium-select-key-layouts":
+            continue
+        Pipeline(pipeline.passes[start:index], verify=pipeline.verify).run(
+            captured, target=target, requirement=requirement
         )
-    ).run(captured)
+        found = None
+        if engine is not None and device is not None:
+            with key_planning(engine, requirement) as declarations:
+                _bind_keys(captured, engine, device)
+            mark_implicit_keys(captured, declarations)
+            found = provider(captured, engine, device, target)
+        with providing(captured.context, found):
+            Pipeline((entry,), verify=pipeline.verify).run(
+                captured, target=target, requirement=requirement
+            )
+        if engine is not None and device is not None:
+            bind_selected_keys(captured, engine, device)
+            record_key_decisions(captured)
+        start = index + 1
+    Pipeline(
+        (*pipeline.passes[start:], "fhelium-outline-preparation"),
+        verify=pipeline.verify,
+    ).run(captured, target=target, requirement=requirement)
     if engine is not None and device is not None:
-        _bind_keys(captured, engine, device)
+        with key_planning(engine, requirement) as declarations:
+            _bind_keys(captured, engine, device)
+        mark_implicit_keys(captured, declarations)
+        bind_selected_keys(captured, engine, device)
 
 
 _ROLES = {
@@ -227,8 +377,8 @@ def _bind_keys(
 
     Placement names them ``relinearization_key``, ``conjugation_key`` and
     ``rotation_key_<step>`` and types them by role alone; each receives the
-    key that an Eager operation on ``device`` at the smallest depth among the
-    material's uses (:func:`key_uses`) selects, generated into ``engine.keys``
+    key that an Eager operation on ``device`` selects on the earliest chain
+    basis among the material's uses (:func:`key_uses`), generated into ``engine.keys``
     when the Engine generates keys, so the source cache locates it among the
     Engine's selected keys. The material then takes the row and digit layout
     of that key, which key-switch lowering requires.
@@ -237,14 +387,12 @@ def _bind_keys(
     materials = captured.materials
     placed: dict[str, list[Any]] = {}
 
-    def visit(op: Any) -> ir.WalkResult:
-        if op.name == "fhelium_ckks.material":
-            symbol = ir.StringAttr(op.attributes["symbol"]).value
-            if symbol not in materials and KEY_SYMBOL.fullmatch(symbol):
-                placed.setdefault(symbol, []).append(op)
-        return ir.WalkResult.ADVANCE
-
-    captured.module.operation.walk(visit)
+    for op in fhelium_ckks.operations(
+        captured.module.operation, "fhelium_ckks.material"
+    ):
+        symbol = ir.StringAttr(op.attributes["symbol"]).value
+        if symbol not in materials and KEY_SYMBOL.fullmatch(symbol):
+            placed.setdefault(symbol, []).append(op)
     if not placed:
         return
     uses = key_uses(captured)
@@ -260,10 +408,9 @@ def _bind_keys(
                 None,
             )
         )
-        depth = min(uses.get(symbol, (0,)))
-        key = engine._evaluation_key(
-            role, step, engine.config.q_bases[depth], device
-        )
+        chain = engine.parameters.chain
+        rows = max(uses.get(symbol, (chain[-1],)), key=chain.level)
+        key = engine._evaluation_key(role, step, rows, device)
         materials[symbol] = key
         type_ = key_type(
             captured.context, _ROLES[role], key.prime_ids, key.digit_prime_ids
@@ -303,6 +450,9 @@ def _compile_captured(
     graph: bool | str = False,
     placed: bool = False,
     lowered: bool = False,
+    target: Target | None = None,
+    requirement: Requirement | None = None,
+    materials: dict[str, object] | None = None,
 ) -> tuple[CompiledFunction, Any]:
     start = time.perf_counter()
     if not placed:
@@ -314,14 +464,17 @@ def _compile_captured(
                 (a.data.device for a in arguments if isinstance(a, Ciphertext)),
                 None,
             ),
+            target=target,
+            requirement=requirement,
         )
         timings["pipeline"] = time.perf_counter() - start
     if pipelined is not None and not pipelined:
         pipelined.append(_cache.bytecode(captured.module))
 
-    start = time.perf_counter()
-    materials, _ = _prepared_materials(captured, engine)
-    timings["prepare"] = time.perf_counter() - start
+    if materials is None:
+        start = time.perf_counter()
+        materials, _ = _prepared_materials(captured, engine)
+        timings["prepare"] = time.perf_counter() - start
 
     start = time.perf_counter()
     if not lowered:
@@ -329,11 +482,29 @@ def _compile_captured(
             device = next(
                 a.data.device for a in arguments if isinstance(a, Ciphertext)
             )
+            target = target or local_target(device)
             lowering = default_lowering(
                 arguments,
                 registry or engine._dispatcher_for(device).backend.registry,
+                target=target,
             )
-        _lower(captured, lowering)
+        _lower(
+            captured,
+            lowering,
+            target,
+            engine=engine,
+            device=next(
+                a.data.device for a in arguments if isinstance(a, Ciphertext)
+            ),
+            requirement=requirement,
+        )
+        materials.update(captured.materials)
+    if execute and _declared(
+        [t for value in materials.values() for t in _payload(value)]
+    ):
+        raise ValueError(
+            "a call cannot run on declared keys; obtain required_keys(), generate or select those layouts, then prepare the call"
+        )
     check_key_coverage(captured, key_uses(captured))
     timings["lower"] = time.perf_counter() - start
 
@@ -381,7 +552,7 @@ def _compile_captured(
 class _Results:
     """What :func:`._link._wrap` reads to rebuild the output structure."""
 
-    config: Any
+    parameters: Any
     outputs: list[tuple[int, ValueState]]
     structure: Any
 
@@ -435,6 +606,13 @@ def _copy_into(old: object, new: object, shared: set[int]) -> bool:
     return True
 
 
+def _device_words(words: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """``words`` copied to ``device`` on its default stream while the host waits, so the copy is complete for every stream, including one that captures a CUDA Graph."""
+    with torch.cuda.stream(torch.cuda.default_stream(device)):
+        table = words.to(device)
+    return table
+
+
 def _expired(
     owner: weakref.ref, symbols: dict[int, str], reference: weakref.ref
 ) -> None:
@@ -469,6 +647,7 @@ class Specialization:
         kernel_provenance: dict[str, Any] | None = None,
     ) -> None:
         self.function = function
+        self.calibration: dict[str, Any] | None = None
         # Mutable so that releasing or rebinding a material replaces only its
         # own entries.
         self.constants = list(constants)
@@ -479,6 +658,9 @@ class Specialization:
         # which keep their addresses when their members are rebound.
         self._groups: dict[str, Mapping[str, Any]] = {}
         self._tables: dict[str, torch.Tensor] = {}
+        # The device tables of each plaintext table by their words
+        # (:func:`._link.plaintext_words`), one per binding of its members.
+        self._bound_tables: dict[str, dict[bytes, torch.Tensor]] = {}
         for index, (kind, item, _) in enumerate(recipes):
             if kind == "material":
                 self._indices.setdefault(cast(str, item), []).append(index)
@@ -489,6 +671,7 @@ class Specialization:
                 self._tables[group["symbol"]] = cast(
                     torch.Tensor, self.constants[index]
                 )
+                self._bound_tables[group["symbol"]] = {}
         self.preparation = preparation
         self.guard = guard
         self.results = results
@@ -498,6 +681,14 @@ class Specialization:
         self.calls = 0
         self.rebinds = 0
         self.refreshes = 0
+        # Where a compiled specialization was lowered and linked:
+        # "subprocess", "background" or "foreground"; None for a cache load.
+        self.compiled_in: str | None = None
+        # Why a specialization compiled aside did not compile in the compile
+        # process.
+        self.fallback_reason: str | None = None
+        # The facts that a capture of a call of this specialization reads.
+        self.planned: Planned | None = None
         arguments = frozenset(
             symbol
             for symbol, (root, _) in guard.locations.items()
@@ -548,7 +739,8 @@ class Specialization:
         """Source operations and direct device launches of this specialization.
 
         ``entries`` lists program entries in execution order, each with its
-        operation and ordered members (operation name and MLIR location).
+        operation and ordered members (operation name and the MLIR
+        locations of its source operations).
         ``kernels`` maps a device kernel symbol to all its ``entry`` and
         ``launch`` indices. Entry indices are local to this specialization;
         launch indices count the entry's direct kernel launches. Native
@@ -602,6 +794,7 @@ class Specialization:
         )
         for item in released:
             self._held.pop(item, None)
+            self._bound_tables.get(item, {}).clear()
         if self.compiled is not None:
             for item in released:
                 self.compiled.captured.materials.pop(item, None)
@@ -715,7 +908,8 @@ class Specialization:
             self._versions = versions
         if self._groups:
             # Tables of rebound members, or released with one, are rewritten
-            # at their addresses, which captured Graphs keep reading.
+            # at their addresses, which captured Graphs keep reading, by a
+            # device copy from the table of the binding.
             constants, indices = self.constants, self._indices
             materials = self.materials
             for name, group in self._groups.items():
@@ -723,7 +917,15 @@ class Specialization:
                     constants[indices[name][0]] is not None
                 ):
                     continue
-                plaintext_table(group, materials, out=self._tables[name])
+                table = self._tables[name]
+                words = plaintext_words(group, materials)
+                bound = self._bound_tables[name]
+                key = words.numpy().tobytes()
+                found = bound.get(key)
+                if found is None:
+                    found = bound[key] = _device_words(words, table.device)
+                found.record_stream(torch.cuda.current_stream(table.device))
+                table.copy_(found)
                 touched.add(name)
         if touched:
             tables = self._tables
@@ -754,12 +956,13 @@ class Specialization:
 def ready_categories(timings: Mapping[str, float]) -> dict[str, float]:
     """Split the preparation seconds of a specialization into ready-time categories.
 
-    ``ready`` sums the top-level stages of ``timings``. ``data`` is the preparation program that derives prepared materials (``prepare``), the operation tables of the link (``link.tables``) and the binding of stored constants (``constants``); ``environment`` constructs the Runner of the first call (``first.build``); ``compute`` is its execution (``first.run``); ``guard`` constructs the MaterialGuard. ``compile`` holds the remaining stages: source identification, capture, cache lookup and store, the pass pipeline, lowering, the rest of the link, schedule translation and planning.
+    ``ready`` sums the top-level stages of ``timings``. ``remote`` measures the compile-process call; its child stages use the ``remote.`` prefix. ``data`` is the preparation program that derives prepared materials (``prepare``), the operation tables of the local or remote link (``link.tables`` and ``remote.link.tables``) and the binding of stored constants (``constants``); ``environment`` constructs the Runner of the first call (``first.build``); ``compute`` is its execution (``first.run``); ``guard`` constructs the MaterialGuard. ``compile`` holds the remaining stages: source identification, capture, cache lookup and store, the pass pipeline, lowering, the rest of the link, schedule translation and planning.
     """
     ready = sum(v for k, v in timings.items() if "." not in k)
     parts = {
         "data": timings.get("prepare", 0.0)
         + timings.get("link.tables", 0.0)
+        + timings.get("remote.link.tables", 0.0)
         + timings.get("constants", 0.0),
         "environment": timings.get("first.build", 0.0),
         "compute": timings.get("first.run", 0.0),
@@ -827,6 +1030,11 @@ class Options:
     root: object
     cache: _cache.DiskCache | None
     lowering: Pipeline | None = None
+    target: Target | None = None
+    requirement: Requirement | None = None
+    provision_keys: Callable[[CapturedFunction, torch.device], None] | None = (
+        None
+    )
     extra: dict[str, object] = field(default_factory=dict)
 
     @property
@@ -846,6 +1054,7 @@ class Options:
             ],
             **self.extra,
             "graph": self.graph,
+            "requirement": dict(self.requirement or Requirement()),
             "names": sorted(self.names.values()),
         }
 
@@ -869,6 +1078,35 @@ class Lowered:
     timings: dict[str, float]
 
 
+def _capture_planned(
+    function, engine, arguments, options, target, *, nested=True
+):
+    """Capture with the compilation's automatic linear planning policy."""
+    from fhelium.algorithms.linear._planning import planning
+
+    from .._linear_policy import LinearPolicy
+    from ._key_policy import key_planning, mark_implicit_keys
+
+    like = next(a for a in arguments if isinstance(a, Ciphertext))
+    policy = LinearPolicy(engine, like, target, options.requirement)
+    with (
+        planning(policy),
+        key_planning(engine, options.requirement) as declarations,
+    ):
+        captured = capture(
+            function, engine, arguments, names=options.names, nested=nested
+        )
+    mark_implicit_keys(captured, declarations)
+    if policy.selections:
+        from ._ir import attribute as _attr
+
+        with captured.context:
+            captured.module.operation.attributes[
+                "fhelium.strategy.linear_plans"
+            ] = _attr(policy.selections)
+    return captured
+
+
 def lower(
     function: Callable[..., object],
     engine: Engine,
@@ -881,28 +1119,43 @@ def lower(
 
     With ``nested=False`` the compiled callables that ``function`` calls are captured inline (:func:`capture`), so their key switches are part of the lowered program.
 
-    Keys missing from ``engine.keys`` are declared without data at the depth of the operation that selects them (:meth:`fhelium.eager.Engine.declare_key`), the layout that :meth:`fhelium.eager.Engine.create_keys` generates for that depth; nothing is generated or executed.
+    Keys missing from ``engine.keys`` are declared without data for the Q basis of the operation that selects them (:meth:`fhelium.eager.Engine.declare_key`), the layout that :meth:`fhelium.eager.Engine.create_keys` generates for that basis; nothing is generated or executed.
     """
     timings: dict[str, float] = {}
     device = next(a.data.device for a in arguments if isinstance(a, Ciphertext))
+    target = resolve_target(options, device)
     with engine._declaring_keys():
         start = time.perf_counter()
-        captured = capture(
-            function, engine, arguments, names=options.names, nested=nested
+        captured = _capture_planned(
+            function, engine, arguments, options, target, nested=nested
         )
         timings["capture"] = time.perf_counter() - start
         start = time.perf_counter()
-        _run_pipeline(captured, options.pipeline, engine, device)
+        _run_pipeline(
+            captured,
+            options.pipeline,
+            engine,
+            device,
+            target,
+            options.requirement,
+        )
         program = _cache.bytecode(captured.module)
         timings["pipeline"] = time.perf_counter() - start
     start = time.perf_counter()
+    target = resolve_target(options, device)
     _lower(
         captured,
         options.lowering
         or default_lowering(
             arguments,
             options.registry or engine._dispatcher_for(device).backend.registry,
+            target=target,
+            requirement=options.requirement,
         ),
+        target,
+        engine=engine,
+        device=device,
+        requirement=options.requirement,
     )
     timings["lower"] = time.perf_counter() - start
     start = time.perf_counter()
@@ -927,6 +1180,32 @@ def specialize(
 
     ``source`` is the source key of the call (:func:`._cache.source_key`), or None when the source is not identified before capture. Keys declared without data (:meth:`fhelium.eager.Engine.declare_key`) compile only without ``execute``; a later call binds keys of their layouts. ``lowered`` is a lowering of an earlier call (:func:`lower`); when this call's program after placement equals the one it lowered, its lowered module replaces the lowering stage.
     """
+    found, rest = begin_specialize(
+        function,
+        engine,
+        arguments,
+        options,
+        source=source,
+        execute=execute,
+        lowered=lowered,
+    )
+    return found if rest is None else rest()[1]()
+
+
+def begin_specialize(
+    function: Callable[..., object],
+    engine: Engine,
+    arguments: Sequence[object],
+    options: Options,
+    *,
+    source: str | None = None,
+    execute: bool = True,
+    lowered: Lowered | None = None,
+) -> tuple[Any, Callable[..., tuple[Planned, Callable[..., Any]]] | None]:
+    """Run the stages of :func:`specialize` that execute the source function: return its result when the source key finds a cached specialization, and otherwise None with a function that compiles the captured program as :func:`specialize` does.
+
+    The returned function runs the pass pipeline and returns the :class:`~._nested.Planned` facts of the specialization with the function that finishes it (:func:`_specialize_captured`). Neither runs Python code of ``function``, and both may run on another thread; they read the Torch execution modes and the CUDA stream of the thread that calls them. Called with ``remote=True``, the finishing function lowers and links the program in the compile process (:mod:`._process`) when the specialization qualifies (:func:`_remote_request`).
+    """
     timings: dict[str, float] = {}
     positions = _ciphertexts(arguments)
     device = cast(Ciphertext, arguments[positions[0]]).data.device
@@ -945,52 +1224,218 @@ def specialize(
             execute,
         )
         if found is not None:
-            return found
+            return found, None
 
     start = time.perf_counter()
-    captured = capture(function, engine, arguments, names=options.names)
+    target = resolve_target(options, device)
+    captured = _capture_planned(function, engine, arguments, options, target)
     timings["capture"] = time.perf_counter() - start
-    if execute and _declared(
-        [t for value in captured.materials.values() for t in _payload(value)]
-    ):
-        raise ValueError(
-            "a call cannot run on declared keys; prepare or export it, then bind keys of the same layouts"
-        )
-    trace_key = None
-    placed = reused = False
-    pipelined: list[bytes] = []
+    return None, functools.partial(
+        _specialize_captured,
+        captured,
+        engine,
+        arguments,
+        options,
+        timings,
+        positions,
+        device,
+        resources,
+        source,
+        execute,
+        lowered,
+    )
+
+
+def _planned(
+    captured: CapturedFunction,
+    positions: tuple[int, ...],
+    located: Mapping[str, Any],
+) -> Planned:
+    """The :class:`~._nested.Planned` facts of ``captured`` after its pass pipeline, whose materials ``located`` are found in the call arguments."""
+    from ._ir import value_state
+
+    function = captured.function
+    states = [
+        value_state(t)
+        for t in ir.FunctionType(
+            ir.TypeAttr(function.attributes["function_type"]).value
+        ).results
+    ]
+    preparation = Preparation.of(captured)
+    skipped = (
+        None
+        if preparation is None
+        else ir.StringAttr(preparation.function.attributes["sym_name"]).value
+    )
+    reads: set[str] = set()
+
+    for function in captured.module.body.operations:
+        if ir.StringAttr(function.attributes["sym_name"]).value != skipped:
+            reads.update(
+                ir.StringAttr(op.attributes["symbol"]).value
+                for op in fhelium_ckks.operations(
+                    function.operation, "fhelium_ckks.material"
+                )
+            )
+    return Planned(
+        positions,
+        _Results(
+            captured.parameters, list(enumerate(states)), captured.outputs
+        ),
+        {s: p for s, p in located.items() if s in captured.materials},
+        frozenset(reads),
+        preparation,
+        captured.materials,
+    )
+
+
+def _specialize_captured(
+    captured: CapturedFunction,
+    engine: Engine,
+    arguments: Sequence[object],
+    options: Options,
+    timings: dict[str, float],
+    positions: tuple[int, ...],
+    device: torch.device,
+    resources: Any,
+    source: str | None,
+    execute: bool,
+    lowered: Lowered | None,
+    *,
+    remote: bool = False,
+) -> tuple[Planned, Callable[..., tuple[Specialization, Any]]]:
+    """Run the pass pipeline of ``captured`` and return its :class:`~._nested.Planned` facts with the function that finishes the specialization: it loads the entry of the trace key or lowers, links and stores the program, in the compile process with ``remote``.
+
+    The finishing function first waits for the specializations that ``captured`` calls. With ``copy=True`` it compiles a copy of the module in a new MLIR context, so a capture may run the preparation function of the Planned facts on another thread meanwhile.
+    """
+    if remote and device.type == "cuda":
+        from . import _process
+
+        # The compile process starts while the pass pipeline runs.
+        _process.start()
+    reused = False
+    target = resolve_target(options, device)
     lowering = options.lowering or default_lowering(
         arguments,
         options.registry or engine._dispatcher_for(device).backend.registry,
+        target=target,
+        requirement=options.requirement,
     )
-    if cache is not None or lowered is not None:
-        # The trace key reads the module after placement, whose key materials
-        # carry the layouts of the keys bound to them.
+    # The trace key and the Planned facts read the module after placement,
+    # whose key materials carry the layouts of the keys bound to them.
+    start = time.perf_counter()
+    _run_pipeline(
+        captured,
+        options.pipeline,
+        engine,
+        device,
+        target,
+        options.requirement,
+    )
+    program = _cache.bytecode(captured.module)
+    timings["pipeline"] = time.perf_counter() - start
+    planned = _planned(captured, positions, captured.sources)
+    if lowered is not None and lowered.program == program:
+        # Equal programs bind materials of equal symbols and layouts.
+        captured.context = lowered.captured.context
+        captured.module = lowered.captured.module
+        from ._key_policy import bind_selected_keys
+
+        bind_selected_keys(captured, engine, device)
+        reused = True
+    if options.provision_keys is not None:
         start = time.perf_counter()
-        _run_pipeline(captured, options.pipeline, engine, device)
-        placed = True
-        pipelined.append(_cache.bytecode(captured.module))
-        timings["pipeline"] = time.perf_counter() - start
-        if lowered is not None and lowered.program == pipelined[0]:
-            # Equal programs bind materials of equal symbols and layouts.
-            captured.context = lowered.captured.context
-            captured.module = lowered.captured.module
-            reused = True
+        options.provision_keys(captured, device)
+        from ._key_policy import bind_selected_keys
+
+        bind_selected_keys(captured, engine, device)
+        timings["keys"] = time.perf_counter() - start
+
+    def finish(*, copy: bool = False) -> tuple[Specialization, Any]:
+        work = captured
+        if copy:
+            context = create_context()
+            with context:
+                module = ir.Module.parse(_cache.bytecode(captured.module))
+            work = replace(
+                captured,
+                context=context,
+                module=module,
+                materials=dict(captured.materials),
+            )
+        try:
+            result = _finish_specialization(
+                work,
+                engine,
+                arguments,
+                options,
+                timings,
+                positions,
+                device,
+                resources,
+                source,
+                execute,
+                lowered,
+                reused,
+                program,
+                lowering,
+                target,
+                remote,
+            )
+        except BaseException as error:
+            planned.future.set_exception(error)
+            raise
+        result[0].planned = planned
+        planned.future.set_result(result[0])
+        return result
+
+    return planned, finish
+
+
+def _finish_specialization(
+    captured: CapturedFunction,
+    engine: Engine,
+    arguments: Sequence[object],
+    options: Options,
+    timings: dict[str, float],
+    positions: tuple[int, ...],
+    device: torch.device,
+    resources: Any,
+    source: str | None,
+    execute: bool,
+    lowered: Lowered | None,
+    reused: bool,
+    program: bytes,
+    lowering: Pipeline,
+    target: Target | None,
+    remote: bool,
+) -> tuple[Specialization, Any]:
+    cache = options.cache
+    trace_key = None
+    key = {
+        **options.key,
+        # The lowering, including the hoisting memory limit, and the Target and Requirement fields it reads select the entry.
+        "lowering": [
+            entry if isinstance(entry, str) else None
+            for entry in lowering.passes
+        ],
+    }
+    if captured.calls:
+        start = time.perf_counter()
+        for call in captured.calls.values():
+            call.planned.future.result()
+        timings["callees"] = time.perf_counter() - start
+        for call in captured.calls.values():
+            captured.materials.update(call.held())
+        # The schedule reads the constants of the called schedules by their
+        # recipes, so the entry is selected with them.
+        key["callees"] = {
+            symbol: call.abi.digest for symbol, call in captured.calls.items()
+        }
     if cache is not None:
         start = time.perf_counter()
         trace_key = _cache.trace_key(
-            pipelined[0],
-            arguments,
-            captured.materials,
-            # The lowering, including the default hoisting memory limit of the device, selects the entry.
-            {
-                **options.key,
-                "lowering": [
-                    entry if isinstance(entry, str) else None
-                    for entry in lowering.passes
-                ],
-            },
-            device,
+            program, arguments, captured.materials, key, device
         )
         entry = cache.load(
             trace_key, device, graphs=_graph_mode(options, device)
@@ -1022,6 +1467,33 @@ def specialize(
                 captured,
             )
 
+    reason = None
+    if remote:
+        found = _compile_remote(
+            captured,
+            engine,
+            arguments,
+            options,
+            timings,
+            positions,
+            device,
+            resources,
+            source,
+            trace_key,
+            program,
+            lowering,
+            target,
+            lowered,
+        )
+        if not isinstance(found, str):
+            found[0].compiled_in = "subprocess"
+            return found
+        reason = found
+        logger = knobs.logger("compile")
+        if logger is not None:
+            logger.info(
+                "%s compiles in this process: %s", captured.name, reason
+            )
     compiled, outputs = _compile_captured(
         captured,
         engine,
@@ -1031,11 +1503,12 @@ def specialize(
         schedule=True,
         lowering=lowering,
         registry=options.registry,
-        pipelined=pipelined,
         execute=execute,
         graph=_graph_mode(options, device),
-        placed=placed,
+        placed=True,
         lowered=reused,
+        target=target,
+        requirement=options.requirement,
     )
     linked = compiled.linked
     # Later schedules read only the layouts of the first call's arguments.
@@ -1050,13 +1523,15 @@ def specialize(
         materials,
         Preparation.of(compiled.captured),
         guard,
-        _Results(linked.config, list(linked.outputs), linked.structure),
+        _Results(linked.parameters, list(linked.outputs), linked.structure),
         "compiled",
         positions,
         timings,
         derived=compiled.captured.derived,
         compiled=compiled,
     )
+    specialization.compiled_in = "background" if remote else "foreground"
+    specialization.fallback_reason = reason
     if cache is not None and trace_key is not None:
         start = time.perf_counter()
         locations = _locations(guard, materials, device)
@@ -1064,7 +1539,7 @@ def specialize(
             trace_key,
             scheduled,
             device=device,
-            program=pipelined[0],
+            program=program,
             recipes=linked.constant_sources,
             states=[state for _, state in linked.outputs],
             structure=linked.structure,
@@ -1081,6 +1556,265 @@ def specialize(
             cache.alias(source, trace_key)
         timings["store"] = time.perf_counter() - start
     return specialization, outputs
+
+
+def _compile_remote(
+    captured: CapturedFunction,
+    engine: Engine,
+    arguments: Sequence[object],
+    options: Options,
+    timings: dict[str, float],
+    positions: tuple[int, ...],
+    device: torch.device,
+    resources: Any,
+    source: str | None,
+    trace_key: str | None,
+    program: bytes,
+    lowering: Pipeline,
+    target: Target | None,
+    lowered: Lowered | None,
+) -> tuple[Specialization, Any] | str:
+    """Lower, link and store the placed program of ``captured`` in the compile process and load the stored entry, or return why the specialization compiles in this process: it runs on a CPU device, reuses an earlier lowering or selects an operation-implementation registry, its request does not pickle (:func:`_remote_request`), its schedule cannot be stored or the compile process exited. Preparation and key binding read this process's Engine, so materials are prepared here and only their layouts are sent; a call of another specialization is sent with that specialization's ABI (:meth:`~._nested.NestedCall.detached`), whose Runner the loaded entry calls."""
+    from . import _process
+
+    if device.type != "cuda":
+        return "it runs on a CPU device"
+    if lowered is not None:
+        return "it reuses an earlier lowering"
+    if options.registry is not None:
+        return "it selects an operation-implementation registry"
+    start = time.perf_counter()
+    materials, preparation = _prepared_materials(captured, engine)
+    timings["prepare"] = time.perf_counter() - start
+    guard = _guard(captured, options, engine, device, timings)
+    locations = _locations(guard, materials, device)
+    cache = options.cache
+    directory = (
+        tempfile.mkdtemp(prefix="fhelium-compile-")
+        if cache is None
+        else str(cache.directory)
+    )
+    key = trace_key or uuid.uuid4().hex
+    request = _remote_request(
+        captured,
+        engine,
+        arguments,
+        options,
+        device,
+        program,
+        lowering,
+        target,
+        materials,
+        locations,
+        directory,
+        key,
+    )
+    try:
+        if isinstance(request, str):
+            return request
+        start = time.perf_counter()
+        try:
+            reply = _process.compile(request)
+        except _process.ProcessExit as error:
+            return str(error)
+        timings.update(
+            {
+                f"remote.{name}": value
+                for name, value in reply["timings"].items()
+            }
+        )
+        timings["remote"] = time.perf_counter() - start
+        if not reply["stored"]:
+            return "its schedule cannot be stored"
+        start = time.perf_counter()
+        entry = _cache.DiskCache(directory).load(
+            key, device, graphs=_graph_mode(options, device)
+        )
+        timings["cache_load"] = time.perf_counter() - start
+    finally:
+        if cache is None:
+            shutil.rmtree(directory, ignore_errors=True)
+    if (
+        cache is not None
+        and source is not None
+        and locations is not None
+        and not captured.calls
+    ):
+        cache.alias(source, key)
+    return _loaded(
+        cast(_cache.Entry, entry),
+        engine,
+        materials,
+        preparation,
+        guard,
+        resources,
+        arguments,
+        positions,
+        timings,
+        "compiled",
+        False,
+        captured,
+    )
+
+
+def _remote_request(
+    captured: CapturedFunction,
+    engine: Engine,
+    arguments: Sequence[object],
+    options: Options,
+    device: torch.device,
+    program: bytes,
+    lowering: Pipeline,
+    target: Target | None,
+    materials: dict[str, object],
+    locations: Any,
+    directory: str,
+    key: str,
+) -> bytes | str:
+    """The pickled request of :func:`compile_request` for ``captured``, or why it does not pickle, such as a Python pass defined in a function or a process-group resource."""
+    from ._process import layouts
+
+    try:
+        # One conversion, so that a material in both dictionaries becomes one
+        # meta value and pickles once.
+        captured_materials, ciphertexts, prepared = layouts(
+            (
+                captured.materials,
+                [arguments[i] for i in _ciphertexts(arguments)],
+                materials,
+            )
+        )
+        return pickle.dumps(
+            {
+                "device": str(device),
+                "knobs": {
+                    name: getattr(knobs, name)
+                    for name in (
+                        "cache_dir",
+                        "calibration",
+                        "compile_workers",
+                        "compile_priority",
+                    )
+                },
+                "engine": {
+                    "parameters": engine.parameters,
+                    "ntt_backend": engine._ntt_backend,
+                    "rns_dtype": engine.dtype,
+                    "expand_keys": engine._expand_keys,
+                },
+                "program": program,
+                "captured": {
+                    "parameters": captured.parameters,
+                    "materials": captured_materials,
+                    "outputs": captured.outputs,
+                    "name": captured.name,
+                    "arguments": captured.arguments,
+                    "sources": captured.sources,
+                    "units": captured.units,
+                    "termwise": captured.termwise,
+                    "plaintext_sums": captured.plaintext_sums,
+                    "calls": {
+                        symbol: call.detached()
+                        for symbol, call in captured.calls.items()
+                    },
+                },
+                "arguments": ciphertexts,
+                "materials": prepared,
+                "lowering": lowering,
+                "target": None if target is None else target.dumps(),
+                "requirement": options.requirement,
+                "graph": _graph_mode(options, device),
+                "locations": locations,
+                "directory": directory,
+                "key": key,
+            }
+        )
+    except Exception as error:
+        return f"its options or materials do not pickle ({error})"
+
+
+def compile_request(request: bytes) -> dict[str, Any]:
+    """Lower, link and store one specialization in the compile process (:mod:`._process`) and return its stage timings and whether the entry was stored.
+
+    ``request`` is pickled by :func:`_remote_request`: the placed program, the materials and Ciphertext arguments as layouts on the ``meta`` device, and the options. Linking reads only the layouts of the materials, as for declared keys, and of the arguments, which become uninitialized Tensors on the execution device.
+    """
+    fields = pickle.loads(request)
+    # Callers whose programs agree send requests of one trace key; the later
+    # ones wait for the first to store the entry.
+    entry = (fields["directory"], fields["key"])
+    with _requests_lock:
+        first = entry not in _requests
+        future = _requests.setdefault(entry, Future())
+    if not first:
+        return {"timings": {}, "stored": future.result()}
+    try:
+        reply = _compile_request(fields)
+    except BaseException as error:
+        future.set_exception(error)
+        raise
+    finally:
+        with _requests_lock:
+            del _requests[entry]
+    future.set_result(reply["stored"])
+    return reply
+
+
+# The requests in progress in the compile process, by cache directory and
+# trace key.
+_requests: dict[tuple[str, str], Future] = {}
+_requests_lock = threading.Lock()
+
+
+def _compile_request(fields: dict[str, Any]) -> dict[str, Any]:
+    from ._process import engine_for, on_device
+
+    device = torch.device(fields["device"])
+    torch.cuda.set_device(device)
+    for name, value in fields["knobs"].items():
+        setattr(knobs, name, value)
+    engine = engine_for(fields["engine"])
+    context = create_context()
+    with context:
+        module = ir.Module.parse(fields["program"])
+    captured = CapturedFunction(context, module, **fields["captured"])
+    timings: dict[str, float] = {}
+    graph = fields["graph"]
+    compiled, _ = _compile_captured(
+        captured,
+        engine,
+        on_device(fields["arguments"], device),
+        timings,
+        pipeline=None,
+        schedule=True,
+        lowering=fields["lowering"],
+        execute=False,
+        graph=graph,
+        placed=True,
+        target=None
+        if fields["target"] is None
+        else Target.parse(fields["target"]),
+        requirement=fields["requirement"],
+        materials=fields["materials"],
+    )
+    linked = compiled.linked
+    start = time.perf_counter()
+    cache = _cache.DiskCache(fields["directory"])
+    cache.store(
+        fields["key"],
+        _graphed(compiled.schedule, graph, device),
+        device=device,
+        program=fields["program"],
+        recipes=linked.constant_sources,
+        states=[state for _, state in linked.outputs],
+        structure=linked.structure,
+        locations=fields["locations"],
+        kernel_provenance=linked.kernel_provenance,
+    )
+    timings["store"] = time.perf_counter() - start
+    return {
+        "timings": timings,
+        "stored": cache._entry_path(fields["key"]).is_file(),
+    }
 
 
 def _layouts(tensors: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
@@ -1147,9 +1881,11 @@ def _loaded(
         # The captured group material; None binds the default group.
         loaded.bind_group(symbol, group_name(materials.get(symbol)))
     calls = {} if captured is None else captured.calls
+    provenance = entry.kernel_provenance
     for call in calls.values():
         # The entry calls the called specializations by their declared names.
         loaded.artifact.bind_callee(f"extern:{call.symbol}", call.runner())
+        provenance["callees"][call.symbol] = call.kernel_provenance
     specialization = Specialization(
         entry.function,
         constants,
@@ -1158,7 +1894,7 @@ def _loaded(
         preparation,
         guard,
         _Results(
-            engine.config,
+            engine.parameters,
             [(index, state) for index, state in enumerate(entry.states)],
             entry.structure,
         ),
@@ -1166,9 +1902,14 @@ def _loaded(
         positions,
         timings,
         () if captured is None else captured.derived,
-        kernel_provenance=entry.kernel_provenance,
+        kernel_provenance=provenance,
     )
     specialization.capture_safe = entry.capture_safe
+    if captured is not None:
+        # The Planned facts share the captured materials; as for a compiled
+        # specialization, they hold no argument materials.
+        for symbol in specialization._arguments:
+            captured.materials.pop(symbol, None)
     if not execute:
         return specialization, None
     start = time.perf_counter()
@@ -1254,7 +1995,7 @@ def _from_source(
         if entry.execution != device:
             _relocate(module.operation, entry.execution, device)
     captured = CapturedFunction(
-        context, module, engine.config, dict(materials), entry.structure
+        context, module, engine.parameters, dict(materials), entry.structure
     )
     timings["locate"] = time.perf_counter() - start
     start = time.perf_counter()
@@ -1263,7 +2004,12 @@ def _from_source(
     guard = MaterialGuard.at(
         located, captured.materials, cast(Any, options.root), engine, device
     )
-    return _loaded(
+    planned = _planned(
+        captured,
+        positions,
+        {s: path for s, (root, path) in located.items() if root == "arguments"},
+    )
+    result = _loaded(
         entry,
         engine,
         materials,
@@ -1275,7 +2021,11 @@ def _from_source(
         timings,
         "source",
         execute,
+        captured,
     )
+    result[0].planned = planned
+    planned.future.set_result(result[0])
+    return result
 
 
 __all__ = [

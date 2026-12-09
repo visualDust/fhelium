@@ -1,6 +1,6 @@
 # Use multiparty CKKS
 
-The `fhelium-mpc` plugin runs CKKS with a secret key shared among several parties. $N$ parties hold additive shares $s_i$ of a joint secret key $s=\sum_i s_i$; they generate the joint public key and the evaluation keys by exchanging messages, a server evaluates the encrypted program with ordinary FHElium keys, and any $t$ of the parties decrypt the result, re-encrypt it under another public key, or refresh it to a higher depth. This guide simulates three parties with threshold $t=2$ in one process and walks through each protocol.
+The `fhelium-mpc` plugin runs CKKS with a secret key shared among several parties. $N$ parties hold additive shares $s_i$ of a joint secret key $s=\sum_i s_i$; they generate the joint public key and the evaluation keys by exchanging messages, a server evaluates the encrypted program with ordinary FHElium keys, and any $t$ of the parties decrypt the result, re-encrypt it under another public key, or refresh it to a higher level. This guide simulates three parties with threshold $t=2$ in one process and walks through each protocol.
 
 ::: warning Experimental
 `fhelium-mpc` is an Experimental plugin whose interface can change between releases. Its security model is semi-honest parties of which at most $t-1$ collude. It does not authenticate parties or messages, detect malicious shares, or transport messages.
@@ -19,13 +19,13 @@ import math
 import secrets
 import torch
 import fhelium_mpc as mpc
-from fhelium import CkksConfig
+from fhelium import Ring, assemble_chain
 from fhelium.eager import Engine, flooding_profile
 
-config = CkksConfig.catalog_suffix_chain(logN=14, scale_bits=50, depth=4, p_count=2)
-server = Engine(config, allow_automatic_key_generation=False)
+parameters = assemble_chain(ring=Ring(logN=14), rescales=(50,) * 4, terminal=50, auxiliary=(2, 60), scale=2.0**50)
+server = Engine(parameters, allow_automatic_key_generation=False)
 desc = mpc.Descriptor(server, parties=["A", "B", "C"], threshold=2, crs_seed=secrets.token_bytes(32))
-parties = {name: mpc.Party(Engine(config), desc, name, device="cuda:0") for name in desc.parties}
+parties = {name: mpc.Party(Engine(parameters), desc, name, device="cuda:0") for name in desc.parties}
 ```
 
 Every message records the descriptor digest, and the aggregation functions reject messages of another instance. `mpc.encode(message)` converts a message to bytes in the FHElium value container format and `mpc.decode(data, device=...)` restores it; the application carries the bytes between parties.
@@ -99,14 +99,14 @@ switched = mpc.combine_public_key_switch(server, desc, result, shares)
 
 ## 7. Refresh instead of bootstrapping
 
-Collective refresh moves a ciphertext at depth $\ell$ and scale $\Delta_{\mathrm{in}}$ to a target depth and scale $\Delta_{\mathrm{out}}$ with one round of messages. Party $i$ samples a mask $M_i$ uniform on $[-2^b,2^b)$ and sends $h_{0,i}=c_1s'_i-M_i+e^{\mathrm{flood}}_i$ modulo the input primes $q_\ell$ and $h_{1,i}=-as'_i+\lfloor rM_i\rceil+e_i$ modulo the target primes, with $r=\Delta_{\mathrm{out}}/\Delta_{\mathrm{in}}$. The combiner reconstructs the integer $x=c_0+\sum_ih_{0,i}$ and outputs $(\lfloor rx\rceil+\sum_ih_{1,i},\,a)$, whose phase is $r(\Delta_{\mathrm{in}}m+e+\sum_ie^{\mathrm{flood}}_i)$.
+Collective refresh moves a ciphertext on Q basis $B_\ell$ and scale $\Delta_{\mathrm{in}}$ to a target basis and scale $\Delta_{\mathrm{out}}$ with one round of messages. Party $i$ samples a mask $M_i$ uniform on $[-2^b,2^b)$ and sends $h_{0,i}=c_1s'_i-M_i+e^{\mathrm{flood}}_i$ modulo the input primes $q_\ell$ and $h_{1,i}=-as'_i+\lfloor rM_i\rceil+e_i$ modulo the target primes, with $r=\Delta_{\mathrm{out}}/\Delta_{\mathrm{in}}$. The combiner reconstructs the integer $x=c_0+\sum_ih_{0,i}$ and outputs $(\lfloor rx\rceil+\sum_ih_{1,i},\,a)$, whose phase is $r(\Delta_{\mathrm{in}}m+e+\sum_ie^{\mathrm{flood}}_i)$.
 
 ```python
 shares = [
     parties[n].refresh_share(result, nonce=0, message_bits=math.log2(result.scale), flooding=profile, active=online)
     for n in online
 ]
-refreshed = mpc.combine_refresh(server, desc, result, shares)  # depth 0, configured scale
+refreshed = mpc.combine_refresh(server, desc, result, shares)  # highest-level chain basis, configured scale
 ```
 
-`message_bits` bounds $\log_2|\Delta_{\mathrm{in}}m+e|$. The mask width $b$ exceeds this bound and the flooding noise bound by `statistical_security` bits, and the reconstruction requires $q_\ell>2^{b+1}|T|$: the input depth must retain about $\lambda$ bits of modulus beyond the message. The refreshed precision equals that of a flooded decryption. Each refresh uses a new `nonce`, which selects its CRS polynomial $a$; a party rejects a reused nonce.
+`message_bits` bounds $\log_2|\Delta_{\mathrm{in}}m+e|$. The mask width $b$ exceeds this bound and the flooding noise bound by `statistical_security` bits, and the reconstruction requires $q_\ell>2^{b+1}|T|$: the input level must retain about $\lambda$ bits of modulus beyond the message. The refreshed precision equals that of a flooded decryption. Each refresh uses a new `nonce`, which selects its CRS polynomial $a$; a party rejects a reused nonce.

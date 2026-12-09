@@ -4,8 +4,10 @@
 // other use. A tree whose leaves are single-use plaintext products becomes
 // `sum_plaintext_products`; trees over the same ciphertexts form one grouped
 // operation. A tree of single-use rotations of distinct sources, possibly
-// with unrotated terms, becomes `rotation_sum`. Matching is local: each `add`
-// belongs to one tree, so the pass is linear in the number of operations.
+// with unrotated terms, becomes `rotation_sum`. A recovered operation's
+// location fuses the locations of the operations it replaces. Matching is
+// local: each `add` belongs to one tree, so the pass is linear in the number of
+// operations.
 
 #include "fhelium-compiler/Dialect/CKKS/Transforms/Passes.h"
 
@@ -112,6 +114,20 @@ struct Products {
   Tree tree;
   SmallVector<MultiplyPlaintextOp> terms;
 };
+
+// The locations of the sums of `tree`, root first, and of the leaf
+// operations `terms` that the recovered operation replaces.
+Location fused(Tree& tree, ArrayRef<Operation*> terms) {
+  SmallVector<Location> locations;
+  for (AddOp sum : tree.sums) locations.push_back(sum.getLoc());
+  for (Operation* term : terms) locations.push_back(term->getLoc());
+  return FusedLoc::get(tree.root.getContext(), locations);
+}
+
+Location fused(Tree& tree, ArrayRef<MultiplyPlaintextOp> terms) {
+  SmallVector<Operation*> operations(terms.begin(), terms.end());
+  return fused(tree, operations);
+}
 
 // Erase a tree whose root has no uses left.
 void erase(Tree& tree) {
@@ -223,12 +239,13 @@ struct RecoverStructuredSumsPass
       ciphertexts.push_back(term.getCiphertext());
       plaintexts.push_back(term.getPlaintext());
     }
-    auto sum = builder.create<SumPlaintextProductsOp>(member.tree.root.getLoc(),
-                                                      ciphertexts,
-                                                      plaintexts,
-                                                      StringAttr(),
-                                                      IntegerAttr(),
-                                                      IntegerAttr());
+    auto sum =
+        builder.create<SumPlaintextProductsOp>(fused(member.tree, member.terms),
+                                               ciphertexts,
+                                               plaintexts,
+                                               StringAttr(),
+                                               IntegerAttr(),
+                                               IntegerAttr());
     if (sum.getType() != member.tree.root.getType()) {
       sum->erase();
       return;
@@ -253,9 +270,11 @@ struct RecoverStructuredSumsPass
         plaintexts.push_back(pending[ciphertext].pop_back_val());
     }
     OpBuilder builder(anchor);
-    Location location = members.front()->tree.root.getLoc();
+    SmallVector<Location> locations;
+    for (Products* member : members)
+      locations.push_back(fused(member->tree, member->terms));
     auto sum = builder.create<SumPlaintextProductsOp>(
-        location,
+        builder.getFusedLoc(locations),
         ciphertexts,
         plaintexts,
         StringAttr(),
@@ -263,8 +282,8 @@ struct RecoverStructuredSumsPass
         builder.getI64IntegerAttr(members.size()));
     SmallVector<SelectBatchOp> selected;
     for (size_t index = 0; index < members.size(); ++index)
-      selected.push_back(
-          builder.create<SelectBatchOp>(location, sum.getResult(), index, 0));
+      selected.push_back(builder.create<SelectBatchOp>(
+          locations[index], sum.getResult(), index, 0));
     if (selected.front().getType() != members.front()->tree.root.getType()) {
       for (SelectBatchOp select : selected) select->erase();
       sum->erase();
@@ -294,6 +313,7 @@ struct RecoverStructuredSumsPass
     Type type = tree.root.getType();
     SmallVector<Value> sources, keys;
     SmallVector<int64_t> steps;
+    SmallVector<Operation*> rotations;
     llvm::SmallPtrSet<Value, 8> rotated;
     RotateOp first;
     for (Value leaf : tree.leaves) {
@@ -319,6 +339,7 @@ struct RecoverStructuredSumsPass
                 return attribute(rotation, name) != attribute(first, name);
               }))
         return;
+      rotations.push_back(rotation);
       sources.push_back(rotation.getSource());
       keys.push_back(rotation.getKey());
       steps.push_back(rotation.getStep());
@@ -328,19 +349,16 @@ struct RecoverStructuredSumsPass
       return;
     // Unrotated terms join the sources, which share one state.
     for (Value source : sources)
-      if (source.getType() != first.getSource().getType()) return;
+      if (source.getType() != type) return;
     OpBuilder builder(tree.root);
-    auto sum = builder.create<RotationSumOp>(tree.root.getLoc(),
+    auto sum = builder.create<RotationSumOp>(fused(tree, rotations),
+                                             type,
                                              sources,
                                              keys,
                                              steps,
                                              false,
                                              first.getModdownRounding(),
                                              first.getBasisConversion());
-    if (sum.getType() != type) {
-      sum->erase();
-      return;
-    }
     tree.root.getResult().replaceAllUsesWith(sum.getResult());
     erase(tree);
     ++rotationSums;

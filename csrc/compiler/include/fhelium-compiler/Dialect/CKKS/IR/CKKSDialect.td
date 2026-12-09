@@ -7,11 +7,12 @@ include "mlir/IR/OpBase.td"
 
 def CKKS_Dialect : Dialect {
   let name = "fhelium_ckks";
-  let summary = "CKKS values and operations over an RNS modulus chain";
+  let summary = "CKKS values and operations over RNS prime bases";
   let description = [{
-    A ciphertext at depth $d$ has residues modulo the Q primes of the
-    chain's basis at $d$. Its type records depth, actual scale $\Delta$,
-    polynomial domain, residue representation and component count.
+    A ciphertext has residues modulo the primes of its Q basis, a list of
+    prime ids of the module's `fhelium_ckks.primes` pool. Its type records
+    the basis, actual scale $\Delta$, polynomial domain, residue
+    representation and component count.
   }];
   let cppNamespace = "::fhelium::ckks";
   let useDefaultAttributePrinterParser = 1;

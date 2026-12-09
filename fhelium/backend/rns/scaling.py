@@ -77,7 +77,7 @@ class ScaledBasisConversion:
         source = tuple(int(i) for i in source_prime_ids)
         target = tuple(int(i) for i in target_prime_ids)
         conversion = conversion_prime_ids(
-            context.config.moduli, target, magnitude_bits
+            context.parameters.primes, target, magnitude_bits
         )
         work = target + conversion
         tensors, _ = rescale_tables(context, work, target)
@@ -98,7 +98,7 @@ class ScaledBasisConversion:
     def divisor(self) -> int:
         """Return the conversion product $D$."""
 
-        moduli = self.context.config.moduli
+        moduli = self.context.parameters.primes
         return math.prod(moduli[i] for i in self.conversion_prime_ids)
 
     def multiplier(self, ratio: Fraction | int | float) -> int:
@@ -113,7 +113,7 @@ class ScaledBasisConversion:
         r"""Return standard residues ``[*batch, len(B), N]`` of $\lfloor Kx/D\rceil$ for standard residues ``[*batch, len(A), N]`` of $x$."""
 
         multiplier = self.multiplier(ratio)
-        moduli = self.context.config.moduli
+        moduli = self.context.parameters.primes
         radix = self.context.montgomery_parameters.R
         work = self.target_prime_ids + self.conversion_prime_ids
         scalars = torch.tensor(

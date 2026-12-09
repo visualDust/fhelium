@@ -42,6 +42,7 @@ struct PlaceCkksManagementPass
   std::optional<Materials> materials;
   OpBuilder* builder = nullptr;
   LocationAttr location;
+  Parameters parameters;
 
   // The managed form of `value`; values that no managed operation produced
   // are used without in-place updates.
@@ -55,22 +56,30 @@ struct PlaceCkksManagementPass
   Value relinearize(Value source, bool rescale) {
     auto op =
         builder->create<RelinearizeOp>(location,
+                                       source.getType(),
                                        source,
                                        materials->relinearization(),
                                        builder->getStringAttr("coefficient"));
     if (rescale) {
       op.setRescale(true);
-      reinferResultTypes(op);
       ++rescaled;
     } else {
       ++relinearized;
     }
+    reinferResultTypes(op);
+    return op.getResult();
+  }
+
+  // Rescale `source` onto the next chain basis.
+  Value nextBasis(Value source) {
+    auto op = builder->create<RescaleOp>(location, source.getType(), source);
+    reinferResultTypes(op);
     return op.getResult();
   }
 
   Value rescale(Value source) {
     ++rescaled;
-    return builder->create<RescaleOp>(location, source);
+    return nextBasis(source);
   }
 
   // Apply a pending relinearization; a pending rescale stays.
@@ -107,34 +116,36 @@ struct PlaceCkksManagementPass
     return value.current;
   }
 
-  // Align two 2-component values to one depth and actual scale, or to one
-  // depth only for a ciphertext product.
+  // Align two 2-component values to one basis and actual scale, or to one
+  // basis only for a ciphertext product.
   LogicalResult align(Operation* op, Value& lhs, Value& rhs, bool product) {
     std::string error;
     FailureOr<logical::Alignment> plan = logical::planAlignment(
-        ciphertextType(lhs), ciphertextType(rhs), error, product);
+        parameters, ciphertextType(lhs), ciphertextType(rhs), error, product);
     if (failed(plan)) return op->emitOpError(error);
     if (plan->kind == logical::Alignment::Kind::none) return success();
     ++aligned;
     Value& moved = plan->adjusted ? rhs : lhs;
     Value& other = plan->adjusted ? lhs : rhs;
-    auto modSwitch = [&](Value value, int64_t depth) -> Value {
+    auto modSwitch = [&](Value value, int64_t target) -> Value {
       return builder->create<ModSwitchOp>(
-          location, value, builder->getI64IntegerAttr(depth));
+          location,
+          switchedType(ciphertextType(value), parameters.chain, target),
+          value);
     };
     if (plan->kind == logical::Alignment::Kind::modSwitch) {
       moved = modSwitch(moved, plan->target);
       return success();
     }
     if (plan->switchOther) other = modSwitch(other, plan->target);
-    if (plan->preSwitch) moved = modSwitch(moved, plan->target - 1);
+    if (plan->preSwitch) moved = modSwitch(moved, plan->target + 1);
     moved = builder->create<MultiplyIntegerScalarOp>(
         location,
         moved,
         builder->getIntegerAttr(
             builder->getIntegerType(plan->multiplier.getBitWidth()),
             plan->multiplier));
-    moved = builder->create<RescaleOp>(location, moved);
+    moved = nextBasis(moved);
     if (ciphertextType(moved).getScaleValue() != plan->scale)
       moved = builder->create<ReinterpretScaleOp>(
           location, moved, builder->getF64FloatAttr(plan->scale));
@@ -143,6 +154,12 @@ struct PlaceCkksManagementPass
 
   static bool sameState(const Managed& a, const Managed& b) {
     return a.pending == b.pending && a.current.getType() == b.current.getType();
+  }
+
+  // The chain's default scale of the basis of `type`.
+  double defaultScale(CiphertextType type) const {
+    return parameters.chain
+        .getScales()[*parameters.chain.level(type.getPrimeIds())];
   }
 
   // The state of `op`'s result after its operands were placed.
@@ -155,8 +172,7 @@ struct PlaceCkksManagementPass
            right = ciphertextType(multiply.getRhs());
       if (left && right)
         return CiphertextType::get(
-            left.getChain(),
-            left.getDepth(),
+            left.getPrimeIds(),
             builder->getF64FloatAttr(left.getScaleValue() *
                                      right.getScaleValue()),
             Domain::ntt,
@@ -164,13 +180,13 @@ struct PlaceCkksManagementPass
             3,
             left.getModulusBasis(),
             left.getBatchShape());
-      return lhs.withScale(builder->getF64FloatAttr(
-          lhs.getScaleValue() * lhs.getChain().getScales()[lhs.getDepth()]));
+      return lhs.withScale(
+          builder->getF64FloatAttr(lhs.getScaleValue() * defaultScale(lhs)));
     }
     if (auto scalar = dyn_cast<logical::MultiplyScalarOp>(op);
         scalar && isa<FloatAttr>(scalar.getScalarAttr()))
-      return lhs.withScale(builder->getF64FloatAttr(
-          lhs.getScaleValue() * lhs.getChain().getScales()[lhs.getDepth()]));
+      return lhs.withScale(
+          builder->getF64FloatAttr(lhs.getScaleValue() * defaultScale(lhs)));
     return lhs;
   }
 
@@ -207,11 +223,8 @@ struct PlaceCkksManagementPass
     bool pending = false;
     Value value;
     auto roll = dyn_cast<logical::RollOp>(op);
-    if (roll &&
-        logical::normalizeStep(
-            roll.getShift(),
-            ciphertextType(source.current).getChain().getRingDimension()) ==
-            0) {
+    if (roll && logical::normalizeStep(roll.getShift(),
+                                       parameters.ringDimension()) == 0) {
       value = source.current;
       pending = source.pending;
     } else if (isa<logical::RollOp, logical::SumOp>(op)) {
@@ -230,7 +243,7 @@ struct PlaceCkksManagementPass
       pending = source.pending;
     } else {
       // Tensor and scalar arithmetic encode at the operand's actual scale or
-      // the default scale of its depth, after everything pending.
+      // the default scale of its basis, after everything pending.
       value = ready(source);
       pending = isa<logical::MultiplyOp, logical::MultiplyScalarOp>(op);
     }
@@ -296,6 +309,7 @@ struct PlaceCkksManagementPass
     func::FuncOp function = getOperation();
     Block& body = function.getBody().front();
     values.clear();
+    parameters = parametersOf(function.getOperation());
     materials.emplace(function);
     OpBuilder local(&getContext());
     builder = &local;
