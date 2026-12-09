@@ -319,7 +319,7 @@ After validation, `torch.ops.load_library` installs the schemas and backend regi
 1. whether this binary is ABI-compatible with the running Python and Torch;
 2. whether it contains an implementation for the requested tensor device.
 
-The separate `fhelium.native.cuda.cuda_info` extension reports CUDA device and peer-topology properties for inspection. Torch operator execution uses the `_ops` extension described above.
+The independent `fhelium.native.runtime_info` extension reports CPU/GPU hardware and topology and measures CPU capabilities and memory transfers. Torch operator execution uses the `_ops` extension described above.
 
 ## Execution properties
 

@@ -52,28 +52,30 @@ struct AssignCkksScalesPass
     ++assigned;
   }
 
-  // The chain default at the depth of a placed, unscaled encode.
+  // The chain default of the basis of a placed, unscaled encode.
   void placeDefault(Operation* op) {
-    int64_t depth = op->getAttrOfType<IntegerAttr>("depth").getInt();
-    if (depth < 0 || op->getAttrOfType<FloatAttr>("scale").getValueAsDouble())
+    auto basis = op->getAttrOfType<DenseI64ArrayAttr>("prime_ids");
+    std::optional<int64_t> position = chain.level(basis.asArrayRef());
+    if (!position || op->getAttrOfType<FloatAttr>("scale").getValueAsDouble())
       return;
-    auto chain = op->getAttrOfType<ChainAttr>("chain");
     op->setAttr("scale",
                 FloatAttr::get(Float64Type::get(&getContext()),
-                               chain.getScales()[depth]));
+                               chain.getScales()[*position]));
     reinferResultTypes(op);
     ++assigned;
   }
 
   void runOnOperation() override {
     func::FuncOp function = getOperation();
+    chain = parametersOf(function.getOperation()).chain;
     Block& body = function.getBody().front();
     for (BlockArgument argument : body.getArguments()) {
       auto type = dyn_cast<CiphertextType>(argument.getType());
-      if (!type || type.getDepth() < 0 || type.getScaleValue() != 0.0) continue;
-      double scale = entryScale > 0.0
-                         ? double(entryScale)
-                         : type.getChain().getScales()[type.getDepth()];
+      std::optional<int64_t> position =
+          type ? chain.level(type.getPrimeIds()) : std::nullopt;
+      if (!position || type.getScaleValue() != 0.0) continue;
+      double scale =
+          entryScale > 0.0 ? double(entryScale) : chain.getScales()[*position];
       argument.setType(type.withScale(
           FloatAttr::get(Float64Type::get(&getContext()), scale)));
       ++assigned;
@@ -106,6 +108,8 @@ struct AssignCkksScalesPass
     function.setType(FunctionType::get(
         &getContext(), body.getArgumentTypes(), terminator.getOperandTypes()));
   }
+
+  ChainAttr chain;
 
   LogicalResult check(Operation& op) {
     if (!isa<AddOp, SubtractOp, AddPlaintextOp>(op)) return success();

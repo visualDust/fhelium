@@ -30,7 +30,7 @@ const tabs: readonly UsageTab[] = [
 import fhelium as fh
 from fhelium.eager import Engine
 
-engine = Engine(fh.Preset.slots8192_scale40_depth7)
+engine = Engine(fh.Preset.slots8192_scale40_levels7)
 secret = engine.create_secret_key()
 public = engine.create_public_key(secret)
 rotation = engine.create_rotation_key(1, secret)
@@ -44,7 +44,7 @@ product = engine.multiply(
     engine.coefficient_domain_to_ntt_domain(rotated),
 )
 y = engine.relinearize(product, relin, rescale=True)
-print(y.depth, y.scale)`,
+print(len(y.prime_ids), y.scale)`,
   },
   {
     id: 'compile',
@@ -77,7 +77,7 @@ print(len(layer.specializations))`,
       'The artifact stores schedules, kernel images, and constants. The serving process supplies the keys and runs without capture or compilation.',
     link: 'Open tutorial',
     href: '/tutorial/export-and-load',
-    code: `fc.export(layer, "layer.fhelium", signatures=[(x,)])
+    code: `fc.export(layer, "layer.fhelium", signatures={"layer": (x,)})
 fh.save_value(rotation, "rotation.fhelium")
 fh.save_value(relin, "relin.fhelium")
 

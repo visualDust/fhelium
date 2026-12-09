@@ -5,7 +5,7 @@ import math
 import pytest
 import torch
 
-from fhelium import CkksConfig, Preset
+from fhelium import CkksParameters, Preset
 from fhelium.backend.rns.context import RnsContext
 from fhelium.native.tables import table_slots
 from fhelium.native.wrapper import rns_ops
@@ -15,20 +15,23 @@ from fhelium.native.wrapper import rns_ops
 def test_modup_digit_matches_integer_reference_across_workspace_sizes(device):
     if device.startswith("cuda") and not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
-    base = CkksConfig.parse(Preset.slots32768_scale40_depth34)
+    base = CkksParameters.parse(Preset.slots32768_scale40_levels34)
     for width in (16, 17, 18):
-        config = CkksConfig.suffix_chain(
-            q_depth_groups=tuple((q,) for q in base.q_moduli[:width]),
-            scale=base.scale_at(0),
-            p_moduli=(*base.q_moduli[width:], *base.p_moduli),
-            logN=base.logN,
+        parameters = CkksParameters.suffix_chain(
+            ring=base.ring,
+            groups=tuple((q,) for q in base.moduli_of(base.chain[-1])[:width]),
+            auxiliary=(
+                *base.moduli_of(base.chain[-1])[width:],
+                *base.moduli_of(base.spare_prime_ids),
+            ),
+            scale=base.chain.scales[-1],
         )
-        context = RnsContext(config, device=device)
+        context = RnsContext(parameters, device=device)
         ids = tuple(range(width))
-        assert context.rns_layout.digit_rows(0) == (ids,)
-        parameters = context.row_parameters(ids)
-        qp_ids = context.rns_layout.prime_ids(0, include_p=True)
-        modulus = math.prod(config.q_moduli)
+        assert context.rns_layout.digit_rows(ids) == (ids,)
+        rns_parameters = context.row_parameters(ids)
+        qp_ids = context.rns_layout.qp_prime_ids
+        modulus = math.prod(parameters.moduli_of(parameters.chain[-1]))
         # Include negative centered integers and lazy input representatives.
         integers = [0, 1, modulus - 1, modulus // 2, 10**100]
         integers += [modulus - i**17 for i in range(1, 28)]
@@ -38,7 +41,7 @@ def test_modup_digit_matches_integer_reference_across_workspace_sizes(device):
                     value % q + (q if j % 2 else 0)
                     for j, value in enumerate(integers)
                 ]
-                for q in config.q_moduli
+                for q in parameters.moduli_of(parameters.chain[-1])
             ],
             dtype=context.dtype,
             device=device,
@@ -46,13 +49,13 @@ def test_modup_digit_matches_integer_reference_across_workspace_sizes(device):
         original = source.clone()
         tables = {
             "qp_parameters": context.rns_parameters_for_prime_ids(qp_ids),
-            "digit0_normalizers": parameters.mixed_radix_normalizers,
-            "digit0_propagation": parameters.mixed_radix_propagation_coefficients,
-            "digit0_extension": parameters.basis_extension_coefficients,
+            "digit0_normalizers": rns_parameters.mixed_radix_normalizers,
+            "digit0_propagation": rns_parameters.mixed_radix_propagation_coefficients,
+            "digit0_extension": rns_parameters.basis_extension_coefficients,
             **{
                 f"digit0_reduction{i}": tensor
                 for i, tensor in enumerate(
-                    parameters.montgomery_reduction_parameters
+                    rns_parameters.montgomery_reduction_parameters
                 )
             },
         }
@@ -62,7 +65,7 @@ def test_modup_digit_matches_integer_reference_across_workspace_sizes(device):
         radix = context.montgomery_parameters.R
         expected = torch.tensor(
             [
-                [(value * radix) % config.moduli[i] for value in integers]
+                [(value * radix) % parameters.primes[i] for value in integers]
                 for i in qp_ids
             ],
             dtype=context.dtype,

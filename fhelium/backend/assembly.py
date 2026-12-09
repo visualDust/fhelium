@@ -11,6 +11,8 @@ from .ckks.codec._periodic import NativePrepareCompressedPlaintextImplementation
 from fhelium.backend.memory import TorchMemoryTransferImplementation
 from .distributed.operations import (
     TorchBroadcastImplementation,
+    TorchAllGatherImplementation,
+    TorchGatherImplementation,
     TorchCiphertextAllReduceImplementation,
     TorchProcessGroupQueryImplementation,
 )
@@ -45,6 +47,7 @@ from .rns.moddown import NativeModDownImplementation
 from .rns.key_product import NativeKeySwitchDigitProductImplementation
 from .rns.automorphism import NativeCoefficientAutomorphismImplementation
 from .rns.rescale import NativeRescaleImplementation
+from .rns.scalar_products import IntegerScalarProductsImplementation
 from .ntt.operations import NativeNttImplementation
 from .ntt.automorphism import NativeNttAutomorphismImplementation
 from .rns.operations import (
@@ -85,12 +88,7 @@ def create_builtin_operation_registry(
         from .triton._weighted_sum import TritonWeightedSumImplementation
 
         weighted = (TritonWeightedSumImplementation(),)
-        generated = (
-            TritonFusionImplementation(),
-            TritonFusionImplementation(
-                name="triton-ntt-fused", include_ntt=True
-            ),
-        )
+        generated = (TritonFusionImplementation(),)
     return OperationImplementationRegistry(
         (
             *generated,
@@ -99,6 +97,8 @@ def create_builtin_operation_registry(
             TorchMemoryTransferImplementation(),
             TorchProcessGroupQueryImplementation(),
             TorchBroadcastImplementation(),
+            TorchAllGatherImplementation(),
+            TorchGatherImplementation(),
             TorchCiphertextAllReduceImplementation(),
             NativeRnsLinearImplementation(),
             NativeBatchSumImplementation(),
@@ -135,6 +135,7 @@ def create_builtin_operation_registry(
             NativeScalarArithmeticImplementation(),
             NativeEncryptImplementation(),
             NativeDecryptImplementation(),
+            IntegerScalarProductsImplementation(),
         )
     )
 

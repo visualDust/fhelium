@@ -27,7 +27,6 @@ def _ciphertext(device: str = "cpu") -> Ciphertext:
             dtype=torch.int64,
             device=device,
         ).reshape(3, 2, 3, 8),
-        depth=1,
         scale=2.0**40,
         prime_ids=(1, 2, 3),
     )
@@ -36,7 +35,6 @@ def _ciphertext(device: str = "cpu") -> Ciphertext:
 def _prepared_plaintext(device: str = "cpu") -> Plaintext:
     return Plaintext(
         message=None,
-        depth=1,
         scale=2.0**40,
         data=torch.arange(
             3 * 8,
@@ -60,7 +58,6 @@ def _sparse_plaintext(device: str = "cpu") -> CompressedPlaintext:
         ).reshape(3, 4),
         ring_dimension=16,
         compression_layout="strided_sparse",
-        depth=1,
         scale=2.0**40,
         polynomial_domain="coefficient",
         modulus_basis="Q",
@@ -84,6 +81,7 @@ def _rotation_key(device: str = "cpu") -> RotationKey:
         prime_ids=(0, 1, 2),
         digit_prime_ids=((0,), (1,)),
         rotation_step=1,
+        distribution={"name": "sparse_ternary", "hamming_weight": 4},
     )
 
 
@@ -133,12 +131,10 @@ def test_value_envelope_is_a_path_independent_representation() -> None:
                 [1.0 + 2.0j, 3.0 - 4.0j],
                 dtype=torch.complex128,
             ),
-            depth=2,
             scale=2.0**35,
         ),
         Plaintext(
             message=None,
-            depth=1,
             scale=2.0**40,
             data=torch.arange(8, dtype=torch.float64),
             representation="approximate_coefficients",
@@ -204,6 +200,7 @@ def test_secret_key_file_requires_explicit_unencrypted_opt_in(
     secret_key = SecretKey(
         data=torch.arange(3 * 8, dtype=torch.int64).reshape(3, 8),
         prime_ids=(0, 1, 2),
+        distribution={"name": "uniform_ternary", "hamming_weight": None},
     )
     path = tmp_path / "secret.safetensors"
 

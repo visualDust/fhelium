@@ -20,6 +20,6 @@ void DistDialect::initialize() {
 #define GET_TYPEDEF_LIST
 #include "fhelium-compiler/Dialect/Dist/IR/DistTypes.cpp.inc"
       >();
-  addOperations<AllReduceAddCiphertextOp>();
+  addOperations<AllReduceAddCiphertextOp, BroadcastOp, AllGatherOp, GatherOp>();
 }
 }  // namespace fhelium::dist

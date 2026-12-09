@@ -20,7 +20,6 @@ def _dense_plaintext(
 ) -> fh.Plaintext:
     return fh.Plaintext(
         message=None,
-        depth=0,
         scale=2.0**40,
         data=data,
         representation="rns",
@@ -76,7 +75,6 @@ def test_compressed_plaintext_rejects_unknown_physical_layout() -> None:
             data=torch.tensor([[11, 13], [17, 19]], dtype=torch.int64),
             ring_dimension=8,
             compression_layout="diagonal",  # type: ignore[arg-type]
-            depth=0,
             scale=2.0**40,
             polynomial_domain="ntt",
             modulus_basis="Q",
@@ -118,7 +116,6 @@ def test_serialization_rejects_unknown_compressed_format_version() -> None:
         data=torch.tensor([[11, 13], [17, 19]], dtype=torch.int64),
         ring_dimension=8,
         compression_layout="cyclic",
-        depth=0,
         scale=2.0**40,
         polynomial_domain="ntt",
         modulus_basis="Q",
@@ -157,7 +154,7 @@ def engine(request: pytest.FixtureRequest) -> Iterator[Engine]:
     # Random rounding makes a coefficient that encodes to zero up to roundoff
     # nonzero with small probability; a fixed seed makes the encodings, and the
     # exact-representability assertions on them, reproducible.
-    instance = Engine(fh.Preset.slots8192_scale40_depth7, rng_seed=7)
+    instance = Engine(fh.Preset.slots8192_scale40_levels7, rng_seed=7)
     yield instance
     torch.set_default_device(previous_device)
     del instance
@@ -186,7 +183,6 @@ def _with_repeated_encoded_axis(
         )
     dense = fh.Plaintext(
         message=None,
-        depth=plaintext.depth,
         scale=plaintext.scale,
         data=dense_data,
         representation="rns",
@@ -284,7 +280,6 @@ def test_coefficient_compressed_plaintext_is_not_a_multiply_operand(
     dense_data[..., :: prepared.data.size(-1) // unique_count] = compact
     dense = fh.Plaintext(
         message=None,
-        depth=prepared.depth,
         scale=prepared.scale,
         data=dense_data,
         representation="rns",
@@ -379,6 +374,24 @@ def test_real_periodic_slots_compress_and_multiply_numerically(
     assert max_error < 4e-5
 
 
+def test_full_period_message_prepares_dense_plaintext(engine: Engine) -> None:
+    slot_index = torch.arange(engine.num_slots, dtype=torch.float64)
+    factor = 0.03 * torch.cos(slot_index * 0.7)
+    plain = engine.prepare_compressed_plaintext(factor)
+    assert isinstance(plain, fh.Plaintext)
+
+    message = 0.01 * torch.sin(slot_index * 0.013)
+    ciphertext = engine.coefficient_domain_to_ntt_domain(
+        engine.encrypt_message(message)
+    )
+    product = engine.multiply_plaintext(ciphertext, plain)
+    decoded = engine.decrypt_message(
+        engine.ntt_domain_to_coefficient_domain(product), is_real=True
+    ).cpu()
+    max_error = torch.max(torch.abs(decoded - (message * factor).cpu())).item()
+    assert max_error < 4e-5
+
+
 @pytest.mark.gpu
 def test_strided_add_consumes_exact_nonzero_implicit_values(
     engine: Engine,
@@ -393,9 +406,9 @@ def test_strided_add_consumes_exact_nonzero_implicit_values(
     encoded = engine.prepare_plaintext_for_addition(engine.encode(addend))
     assert encoded.data is not None
     modified_data = encoded.data.clone()
-    support_stride = engine.config.N // unique_count
+    support_stride = engine.parameters.ring.N // unique_count
     support = torch.zeros(
-        engine.config.N,
+        engine.parameters.ring.N,
         dtype=torch.bool,
         device=torch.get_default_device(),
     )
@@ -403,7 +416,6 @@ def test_strided_add_consumes_exact_nonzero_implicit_values(
     modified_data[..., ~support] += 1
     dense = fh.Plaintext(
         message=None,
-        depth=encoded.depth,
         scale=encoded.scale,
         data=modified_data,
         representation="rns",
@@ -420,9 +432,11 @@ def test_strided_add_consumes_exact_nonzero_implicit_values(
 
     index = torch.arange(engine.num_slots, dtype=torch.float64)
     ciphertext = engine.encrypt_message(0.01 * torch.sin(index * 0.013))
-    rns_context = RnsContext(engine.config, device=torch.get_default_device())
+    rns_context = RnsContext(
+        engine.parameters, device=torch.get_default_device()
+    )
     moduli = torch.tensor(
-        rns_context.moduli_for_basis(ciphertext.depth),
+        rns_context.moduli_for_basis(ciphertext.prime_ids),
         dtype=ciphertext.data.dtype,
         device=torch.get_default_device(),
     )

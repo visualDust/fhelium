@@ -1,9 +1,13 @@
 add_mlir_dialect_library(
   FHEliumCKKSTransforms
-  AssignCkksDepths.cpp
+  AssignCkksBases.cpp
   AssignCkksScales.cpp
+  FusingCse.cpp
+  GroupPlaintextOperands.cpp
   HoistRotations.cpp
   OutlinePreparation.cpp
+  RecoverStructuredSums.cpp
+  SelectKeyLayouts.cpp
   SinkModSwitch.cpp
   DEPENDS
   FHEliumCKKSIncGen
@@ -12,6 +16,8 @@ add_mlir_dialect_library(
   PUBLIC
   FHEliumCKKSDialect
   FHEliumCKKSUtils
+  FHEliumCostGraph
   MLIRFuncDialect
   MLIRIR
-  MLIRPass)
+  MLIRPass
+  MLIRTransforms)

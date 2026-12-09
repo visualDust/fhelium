@@ -17,7 +17,7 @@ import argparse
 import torch
 from common import print_table
 
-from fhelium import CkksConfig, Preset, compile as fc
+from fhelium import CkksParameters, Preset, compile as fc
 from fhelium import distributed as dist
 from fhelium.eager import Engine
 from fhelium.values import Ciphertext
@@ -36,8 +36,8 @@ def main() -> None:
             raise ValueError(
                 f"world_size={world_size} exceeds size={args.size}"
             )
-        config = CkksConfig.parse(Preset.slots8192_scale40_depth7)
-        engine = Engine(config, rng_seed=23)
+        parameters = CkksParameters.parse(Preset.slots8192_scale40_levels7)
+        engine = Engine(parameters, rng_seed=23)
         # Rank 0 holds the secret key; it creates every rotation key and
         # broadcasts each one, which only the rank owning that step keeps.
         secret_key = (
@@ -56,7 +56,7 @@ def main() -> None:
                 keys[step] = key
 
         clear_x = torch.linspace(
-            -0.5, 0.5, config.num_slots, dtype=torch.float64
+            -0.5, 0.5, parameters.ring.num_slots, dtype=torch.float64
         )
         encrypted = (
             engine.encrypt_message(

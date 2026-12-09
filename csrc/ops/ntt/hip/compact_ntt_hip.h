@@ -6,24 +6,29 @@
 // with validated compact tables; see compact_ntt_phases.hpp for the schedule.
 
 enum class CompactForwardInput { Montgomery, Standard };
-enum class CompactInverseResult { Montgomery, StandardLazy, Standard, Centered };
+enum class CompactInverseResult {
+  Montgomery,
+  StandardLazy,
+  Standard,
+  Centered
+};
 
 void compact_forward_ntt_hip(const torch::Tensor& source,
-                              torch::Tensor destination,
-                              const torch::Tensor& forward_twiddles,
-                              const torch::Tensor& rns_params,
-                              CompactForwardInput input);
+                             torch::Tensor destination,
+                             const torch::Tensor& forward_twiddles,
+                             const torch::Tensor& rns_params,
+                             CompactForwardInput input);
 
 void compact_inverse_ntt_hip(torch::Tensor residues,
-                              const torch::Tensor& inverse_twiddles,
-                              const torch::Tensor& rns_params,
-                              CompactInverseResult result);
+                             const torch::Tensor& inverse_twiddles,
+                             const torch::Tensor& rns_params,
+                             CompactInverseResult result);
 
 void compact_forward_ntt_add_scaled_hip(torch::Tensor source,
-                                         const torch::Tensor& addend,
-                                         const torch::Tensor& multiplier,
-                                         const torch::Tensor& forward_twiddles,
-                                         const torch::Tensor& rns_params);
+                                        const torch::Tensor& addend,
+                                        const torch::Tensor& multiplier,
+                                        const torch::Tensor& forward_twiddles,
+                                        const torch::Tensor& rns_params);
 
 void compact_forward_ntt_keyswitch_accumulate_hip(
     torch::Tensor coefficient_digit_qp,
@@ -33,4 +38,6 @@ void compact_forward_ntt_keyswitch_accumulate_hip(
     torch::Tensor accumulator0_qp,
     torch::Tensor accumulator1_qp,
     int64_t key_row_start,
-    int64_t key_p_row_start);
+    int64_t key_p_row_start,
+    int64_t skip_row_start,
+    int64_t skip_row_count);

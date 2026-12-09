@@ -1,6 +1,6 @@
 """Workload and sampling definitions for the local-device benchmark suite.
 
-The suite covers the product of sampled input depths, leading batch sizes,
+The suite covers the product of sampled input levels, leading batch sizes,
 and task sizes. The same cells and arithmetic plans apply on CPU and CUDA.
 A run owns the complete cell inventory, including cells that cannot execute.
 """
@@ -10,17 +10,22 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass
+from typing import Any
 
-from fhelium.config import CkksConfig
+from fhelium.config import CkksParameters, Ring, assemble_chain
 
 from .polynomial import METHODS, POLYNOMIAL, definition as polynomial_definition
 
-CONFIGURATIONS = {
+CONFIGURATIONS: dict[str, dict[str, Any]] = {
     "slots32768-scale50-depth27-int64": dict(
-        logN=16, scale_bits=50, depth=27, p_count=4
+        ring=Ring(logN=16),
+        rescales=(50,) * 27,
+        terminal=50,
+        auxiliary=(4, 60),
+        scale=2.0**50,
     ),
 }
-"""Suite configurations: single-prime 50-bit suffix chains from the prime catalog."""
+"""Suite configurations: single-prime 50-bit suffix chains."""
 BATCHES = (1, 2, 4, 8, 16)
 MATRIX_SIZES = (16, 32, 64)
 OPERATIONS = (
@@ -35,7 +40,7 @@ OPERATIONS = (
     "add",
     "sum_plaintext_products",
     "multiply_coefficient",
-    "advance_depth",
+    "consume_level",
 )
 MATRIX_WORKLOADS = ("matrix_ptct", "matrix_ctct")
 NTT_PLANS = ("radix2_indexed", "radix2_compact")
@@ -58,40 +63,40 @@ class SuiteCell:
 
     config: str
     workload: str
-    depth: int
+    level: int
     batch: int
     size: int | None
     plan: str
 
     @property
     def id(self) -> str:
-        return f"{self.config}/{self.workload}/d{self.depth}/b{self.batch}/n{self.size or 0}/{self.plan}"
+        return f"{self.config}/{self.workload}/l{self.level}/b{self.batch}/n{self.size or 0}/{self.plan}"
 
 
-def configurations() -> dict[str, CkksConfig]:
+def configurations() -> dict[str, CkksParameters]:
     return {
-        name: CkksConfig.catalog_suffix_chain(**options)
+        name: assemble_chain(**options)
         for name, options in CONFIGURATIONS.items()
     }
 
 
-def entry_depths(config: CkksConfig) -> tuple[int, ...]:
+def entry_levels(parameters: CkksParameters) -> tuple[int, ...]:
     """Sample every fourth nonterminal input basis."""
-    return tuple(range(0, config.max_depth, 4))
+    return tuple(range(len(parameters.chain) - 1, 0, -4))
 
 
 def cells() -> tuple[SuiteCell, ...]:
     inventory = []
-    for name, config in configurations().items():
+    for name, parameters in configurations().items():
         # Products and rescaling use the nonterminal input bases.
         for op in OPERATIONS:
-            for depth in entry_depths(config):
+            for level in entry_levels(parameters):
                 for batch in BATCHES:
                     inventory.append(
                         SuiteCell(
                             name,
                             op,
-                            depth,
+                            level,
                             batch,
                             None,
                             "shared" if op == "rotate_many" else "direct",
@@ -99,30 +104,30 @@ def cells() -> tuple[SuiteCell, ...]:
                     )
         for workload in MATRIX_WORKLOADS:
             for size in MATRIX_SIZES:
-                for depth in entry_depths(config):
+                for level in entry_levels(parameters):
                     for batch in BATCHES:
                         for plan in ("independent", "shared"):
                             inventory.append(
                                 SuiteCell(
                                     name,
                                     workload,
-                                    depth,
+                                    level,
                                     batch,
                                     size,
                                     plan,
                                 )
                             )
         for plan, evaluator in METHODS.items():
-            required = evaluator.required_depths(POLYNOMIAL)
-            for depth in entry_depths(config):
-                if depth + required > config.max_depth:
+            required = evaluator.consumed_levels(POLYNOMIAL)
+            for level in entry_levels(parameters):
+                if required > level:
                     continue
                 for batch in BATCHES:
                     inventory.append(
                         SuiteCell(
                             name,
                             "polynomial",
-                            depth,
+                            level,
                             batch,
                             None,
                             plan,
@@ -131,13 +136,13 @@ def cells() -> tuple[SuiteCell, ...]:
         for workload in PRIMITIVE_WORKLOADS:
             plans = NTT_PLANS if workload.startswith("ntt_") else ("direct",)
             for plan in plans:
-                for depth in entry_depths(config):
+                for level in entry_levels(parameters):
                     for batch in BATCHES:
                         inventory.append(
                             SuiteCell(
                                 name,
                                 workload,
-                                depth,
+                                level,
                                 batch,
                                 None,
                                 plan,
@@ -157,7 +162,8 @@ def specification() -> dict[str, object]:
         "timing": "synchronized-wall-ms",
         "execution": "eager",
         "configurations": {
-            name: config.dumps() for name, config in configurations().items()
+            name: parameters.dumps()
+            for name, parameters in configurations().items()
         },
         "cells": [{"id": cell.id, **asdict(cell)} for cell in cells()],
         "polynomial": polynomial_definition(),
@@ -183,8 +189,8 @@ def specification() -> dict[str, object]:
             "square": "same encrypted operand on both sides; CT2 x CT2 -> CT3",
             "sum_plaintext_products": "eight prepared CT2/PT pairs summed in NTT; no rescale",
             "multiply_coefficient": "encoded scalar -0.3 times CT2, followed by one rescale",
-            "advance_depth": "multiply by encoded one and rescale to the next arithmetic target scale",
-            "add": "two CT2 NTT inputs at the same depth and scale",
+            "consume_level": "multiply by encoded one and rescale to the next arithmetic target scale",
+            "add": "two CT2 NTT inputs at the same level and scale",
         },
         "primitives": {
             "layout": "one polynomial per task; [batch, active Q prime, coefficient or NTT index]",

@@ -40,4 +40,20 @@ void sum_standard_batch_out(const at::Tensor& source,
   rns_sum_standard_batch_out_hip(source, dim, rns_params, out);
 }
 
+void moddown_rescale_numerator_out(const at::Tensor& base,
+                                   const at::Tensor& products,
+                                   const at::Tensor& p_times_base,
+                                   const at::Tensor& q_parameters,
+                                   int64_t drop_count,
+                                   at::Tensor& numerator,
+                                   at::Tensor& dropped) {
+  rns_moddown_rescale_numerator_out_hip(base,
+                                        products,
+                                        p_times_base,
+                                        q_parameters,
+                                        drop_count,
+                                        numerator,
+                                        dropped);
+}
+
 }  // namespace fhelium::rns::gpu

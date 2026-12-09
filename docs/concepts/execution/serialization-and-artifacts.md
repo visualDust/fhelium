@@ -5,7 +5,7 @@ Persistence records a value or computation so it can be reconstructed in another
 | Form | Contents | Reconstructed as | Keys |
 | --- | --- | --- | --- |
 | Value file | Type, value metadata, Tensor payloads | A live value on a chosen device | A key file holds one key |
-| Compiled artifact | Runner schedules, kernel images, constants, table recipes, embedded materials, call signatures | A callable that runs without capture or linking | Recorded by role and layout, bound by the loading process |
+| Compiled artifact | Runner schedules, kernel images, constants, table recipes, embedded materials, named entries | Fixed programs that run without capture or linking | Recorded by role and layout, bound by the loading process |
 | Value store entry | One value file under a logical name | The stored value, checked against its generation | As in the stored value |
 
 ## Direct value files
@@ -31,7 +31,7 @@ One versioned safetensors value file contains:
 - named tensor payloads;
 - enough information to reconstruct the typed value.
 
-Key files retain the actual ordered `prime_ids`, `digit_prime_ids` and operation specialization together with the key Tensor. Loading reconstructs the stored digit planes and physical rows. Applications preserve the `CkksConfig` association and secret relations beside the file, then assemble loaded evaluation keys into their shared inventory. Inventory selection uses those restored facts for the consuming operation.
+Key files retain the actual ordered `prime_ids`, `digit_prime_ids` and operation specialization together with the key Tensor. Loading reconstructs the stored digit planes and physical rows. Applications preserve the `CkksParameters` association and secret relations beside the file, then assemble loaded evaluation keys into their shared inventory. Inventory selection uses those restored facts for the consuming operation.
 
 ```mermaid
 graph LR
@@ -47,6 +47,27 @@ graph LR
 
 `ValueEnvelope` is the internal structural representation shared by signatures and serialization. Most users should prefer the public file functions.
 
+## Byte strings and file objects
+
+A value file is also a byte string. `fh.dumps(value)` returns the bytes that `fh.save_value` writes for the value, and `fh.loads(data)` reconstructs the value from them; `save_value` and `load_value` accept a binary file object in place of a path. A value therefore travels over a socket, a message queue or an in-memory buffer in the same format as on disk:
+
+```python
+data = fh.dumps(ciphertext)
+received = fh.loads(data, device="cuda:0", parameters=engine)
+```
+
+Messages that are not one FHElium value, such as the intermediate shares of a protocol, use `fhelium.serialization.dump_tensors(tensors, metadata)` and `load_tensors(data)`: the same container holding named Tensors and a JSON metadata object under its own format name.
+
+## Parameter digest
+
+The residues of a stored value are meaningful only under the parameters that produced them. The *parameter digest* `CkksParameters.parameter_digest(rns_dtype)`, also available as `Engine.parameter_digest`, is a SHA-256 over the facts that fix this meaning: the ring degree $N$, the modulus of every prime ID, the primitive $2N$-th root of unity of the NTT for each prime, and the residue dtype and Montgomery radix. Two configurations with equal digests interpret every prime ID, polynomial domain, residue representation and rotation step identically; scales, level groups and the secret distribution do not enter the digest.
+
+A value file records the digest when the writer supplies `parameters`, an Engine or configuration; a ciphertext produced by an Engine records that Engine's digest by default. Loading with `parameters` compares the recorded digest and raises `ParameterDigestMismatchError` when they differ. `check_parameters=False` skips the comparison, and a file without a digest loads without it.
+
+## Seed-generated components
+
+Some values have a uniform component that is the deterministic expansion of a seed: key-switching keys and public keys whose $k_1$ was generated from a seed, and secret-key ciphertexts whose $c_1$ was. The stored form of such a value holds its first component and its seed rows, about half of the full payload. Loading regenerates the uniform component, so a loaded value is an ordinary value. A secret-key ciphertext keeps this property only while its `data` is the original encryption; any operation result or in-place modification is stored in full. `fh.dumps(value, compact=False)` stores the full payload of any value.
+
 ## Inspection without full materialization
 
 `inspect_value(...)` allows a caller to examine type, stored metadata, and payload description before allocating all tensors on a target device. This is useful for:
@@ -60,7 +81,7 @@ Loading allocates the reconstructed value on the selected device. The stored ari
 
 ## Compiled artifacts
 
-A compiled artifact stores, for each exported call signature, the specialization's exec schedule planned without and with CUDA Graph segments, the kernel images it launches for one or more GPU architectures, its link-time constants, the argument structure and conditions that select it, and the value type and metadata of its results. It records the identity of the producing native library and Triton version, and a loader with a different identity rejects it. Each material of the schedules has a binding:
+A compiled artifact stores named entries, one per example call that `fc.export(fn, path, signatures={name: example_call})` received. Each entry holds the exec schedule of that call planned without and with CUDA Graph segments, the positions of the Ciphertext arguments it reads, the CKKS states of its inputs and results, and the value types of its results; the entries share the kernel images, launched for one or more GPU architectures, the link-time constants, the tables and the key materials of the file. `fc.load(path)` returns a mapping from entry name to `LoadedFunction`, or the function itself when the file has one entry. A loaded function is a fixed program: a call passes the payloads of its Ciphertext arguments, given as Ciphertexts or as payload Tensors, to the entry without reading their state, and wraps its results as Ciphertexts in the recorded result states. `LoadedFunction.states` reports the input and output states of an entry. It records the identity of the producing native library and Triton version, and a loader with a different identity rejects it. Each material of the schedules has a binding:
 
 | Binding | Supplied by |
 | --- | --- |
@@ -68,12 +89,13 @@ A compiled artifact stores, for each exported call signature, the specialization
 | `built` | Builder calls stored in the artifact, run once at load on fresh Backend resources: NTT, RNS, and key-switching tables. |
 | `embedded` | Tensors stored in the file: the prepared materials computed by a preparation function that reads only materials of the function, the other non-key materials the entry reads, and tables that builder calls do not reproduce. |
 | `prepare` | The outputs of the signature's per-call preparation entry, computed from Tensors of the call arguments. |
+| `table` | The loader: the addresses of the plaintext items that one weighted sum reads, written from the bound plaintext materials and rewritten when one of them is bound again. |
 
 When the preparation function reads a material located in the call arguments, such as a weight or mask Tensor that the function encodes, the artifact stores that function as the per-call preparation entry of the signature. The entry reads the caller's Tensors and the embedded materials and writes the `prepare` materials; the loaded callable runs it before a call when one of the Tensors it reads was replaced or modified since its last run. Its encoding advances the artifact's rounding stream, so with a load seed it draws the stream that an Engine with that `rng_seed` draws on the device. A material located in the call arguments that the schedule itself reads is embedded, and the loaded callable binds the corresponding argument of each call in its place; `LoadedFunction.bind` replaces other embedded materials.
 
 An artifact therefore depends neither on the source of the compiled function nor on the compiler; it contains no key data and may contain application weights and encoded plaintexts. Export compiles the example calls without running them, so the example calls may read keys declared by role and layout without key data; compact keys are rejected.
 
-The persistent compile cache stores each specialization in the same container format, with the MLIR bytecode of its pipelined module beside it. A cache entry records the locations of its materials instead of their contents, so a hit binds the current materials of the source and reruns the preparation function on them.
+The persistent compile cache of `fc.compile` stores each specialization in the same container format, with the MLIR bytecode of its pipelined module beside it. A cache entry records the locations of its materials instead of their contents, so a hit binds the current materials of the source and reruns the preparation function on them.
 
 ## Deployment-managed persistence policy
 

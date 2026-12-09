@@ -1,4 +1,4 @@
-// CKKS passes: depth and actual-scale assignment, mod_switch sinking,
+// CKKS passes: basis and actual-scale assignment, mod_switch sinking,
 // rotation hoisting and outlining of the ciphertext-independent preparation.
 #pragma once
 

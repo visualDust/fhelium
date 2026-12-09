@@ -46,7 +46,7 @@ rank
 collective function
 src/dst/root
 value type and shape
-depth, prime IDs, polynomial domain, modulus basis
+level, prime IDs, polynomial domain, modulus basis
 ```
 
 The last phase entered by all ranks and the first phase entered by only some ranks usually identify the control-flow divergence.
@@ -71,7 +71,7 @@ Compare the descriptor fields on every rank:
 - concrete value/key type;
 - tensor shapes and dtypes;
 - context;
-- depth and scale;
+- level and scale;
 - prime IDs;
 - polynomial domain, modulus basis, and residue representation;
 - rotation step or key specialization.

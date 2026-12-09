@@ -24,7 +24,15 @@ def _fake_fhelium_ckks_ops_add__compressed__plaintext(
     layout: str,
     polynomial_domain: str,
 ) -> torch.Tensor:
-    return torch.empty_like(ciphertext)
+    return ciphertext.new_empty(
+        (
+            *ciphertext.shape[:1],
+            *torch.broadcast_shapes(
+                ciphertext.shape[1:-2], compressed.shape[:-2]
+            ),
+            *ciphertext.shape[-2:],
+        )
+    )
 
 
 @torch.library.register_fake("fhelium_ckks_ops::add_compressed_plaintext_")
@@ -60,7 +68,14 @@ def _fake_fhelium_ckks_ops_add__contiguous__compressed__plaintext__component(
     compressed_plaintext: torch.Tensor,
     rns_params: torch.Tensor,
 ) -> torch.Tensor:
-    return torch.empty_like(ciphertext_component)
+    return ciphertext_component.new_empty(
+        (
+            *torch.broadcast_shapes(
+                ciphertext_component.shape[:-2], compressed_plaintext.shape[:-2]
+            ),
+            *ciphertext_component.shape[-2:],
+        )
+    )
 
 
 @torch.library.register_fake(
@@ -94,7 +109,14 @@ def _fake_fhelium_ckks_ops_add__cyclic__compressed__plaintext__component(
     compressed_plaintext: torch.Tensor,
     rns_params: torch.Tensor,
 ) -> torch.Tensor:
-    return torch.empty_like(ciphertext_component)
+    return ciphertext_component.new_empty(
+        (
+            *torch.broadcast_shapes(
+                ciphertext_component.shape[:-2], compressed_plaintext.shape[:-2]
+            ),
+            *ciphertext_component.shape[-2:],
+        )
+    )
 
 
 @torch.library.register_fake(
@@ -138,7 +160,14 @@ def _fake_fhelium_ckks_ops_add__prepared__plaintext__component(
     prepared_plaintext: torch.Tensor,
     rns_params: torch.Tensor,
 ) -> torch.Tensor:
-    return torch.empty_like(ciphertext_component)
+    return ciphertext_component.new_empty(
+        (
+            *torch.broadcast_shapes(
+                ciphertext_component.shape[:-2], prepared_plaintext.shape[:-2]
+            ),
+            *ciphertext_component.shape[-2:],
+        )
+    )
 
 
 @torch.library.register_fake(
@@ -173,7 +202,14 @@ def _fake_fhelium_ckks_ops_add__strided__plaintext__component(
     implicit_plaintext: torch.Tensor,
     rns_params: torch.Tensor,
 ) -> torch.Tensor:
-    return torch.empty_like(ciphertext_component)
+    return ciphertext_component.new_empty(
+        (
+            *torch.broadcast_shapes(
+                ciphertext_component.shape[:-2], strided_plaintext.shape[:-2]
+            ),
+            *ciphertext_component.shape[-2:],
+        )
+    )
 
 
 @torch.library.register_fake(
@@ -321,9 +357,10 @@ def _fake_fhelium_ckks_ops_encode(
     twister: torch.Tensor,
     seed: torch.Tensor,
     scale: float,
+    coefficient_bound: float,
 ) -> torch.Tensor:
     return message.new_empty(
-        (*message.shape[:-1], twister.size(-1)), dtype=torch.int64
+        (*message.shape[:-1], twister.size(-1)), dtype=torch.float64
     )
 
 
@@ -498,6 +535,7 @@ def _fake_fhelium_ckks_ops_keyswitch__moddown__qp__to__q__out(
     rounding: str,
     out: torch.Tensor,
     p_scratch: torch.Tensor | None = None,
+    addend: torch.Tensor | None = None,
 ) -> None:
     pass
 
@@ -510,7 +548,15 @@ def _fake_fhelium_ckks_ops_multiply__compressed__plaintext(
     parameters: torch.Tensor,
     layout: str,
 ) -> torch.Tensor:
-    return torch.empty_like(ciphertext)
+    return ciphertext.new_empty(
+        (
+            *ciphertext.shape[:1],
+            *torch.broadcast_shapes(
+                ciphertext.shape[1:-2], compressed.shape[:-2]
+            ),
+            *ciphertext.shape[-2:],
+        )
+    )
 
 
 @torch.library.register_fake("fhelium_ckks_ops::multiply_compressed_plaintext_")
@@ -546,7 +592,15 @@ def _fake_fhelium_ckks_ops_multiply__two__component__ntt__montgomery(
     rhs_components: torch.Tensor,
     rns_params: torch.Tensor,
 ) -> torch.Tensor:
-    return lhs_components.new_empty((3, *lhs_components.shape[1:]))
+    return lhs_components.new_empty(
+        (
+            3,
+            *torch.broadcast_shapes(
+                lhs_components.shape[1:-2], rhs_components.shape[1:-2]
+            ),
+            *lhs_components.shape[-2:],
+        )
+    )
 
 
 @torch.library.register_fake(
@@ -1065,6 +1119,8 @@ def _fake_fhelium_ntt_ops_forward__ntt__montgomery__compact__keyswitch__accumula
     accumulator1_qp: torch.Tensor,
     key_row_start: int,
     key_p_row_start: int = -1,
+    skip_row_start: int = 0,
+    skip_row_count: int = 0,
 ) -> None:
     pass
 
@@ -1477,14 +1533,19 @@ def _fake_fhelium_random_ops_sample__uniform__residues(
 def _fake_fhelium_random_ops_stochastic__round(
     seed: torch.Tensor, values: torch.Tensor, word_stride: int = 1
 ) -> torch.Tensor:
-    return values.new_empty(values.shape, dtype=torch.int64)
+    return values.new_empty(values.shape, dtype=torch.float64)
 
 
 @torch.library.register_fake("fhelium_rns_ops::add_lazy")
 def _fake_fhelium_rns_ops_add__lazy(
     lhs: torch.Tensor, rhs: torch.Tensor, rns_params: torch.Tensor
 ) -> torch.Tensor:
-    return torch.empty_like(lhs)
+    return lhs.new_empty(
+        (
+            *torch.broadcast_shapes(lhs.shape[:-2], rhs.shape[:-2]),
+            *lhs.shape[-2:],
+        )
+    )
 
 
 @torch.library.register_fake("fhelium_rns_ops::add_lazy_out")
@@ -1501,7 +1562,12 @@ def _fake_fhelium_rns_ops_add__lazy__out(
 def _fake_fhelium_rns_ops_add__lazy__with__twice__modulus(
     lhs: torch.Tensor, rhs: torch.Tensor, twice_modulus: torch.Tensor
 ) -> torch.Tensor:
-    return torch.empty_like(lhs)
+    return lhs.new_empty(
+        (
+            *torch.broadcast_shapes(lhs.shape[:-2], rhs.shape[:-2]),
+            *lhs.shape[-2:],
+        )
+    )
 
 
 @torch.library.register_fake("fhelium_rns_ops::add_lazy_with_twice_modulus_out")
@@ -1518,7 +1584,12 @@ def _fake_fhelium_rns_ops_add__lazy__with__twice__modulus__out(
 def _fake_fhelium_rns_ops_add__standard(
     lhs: torch.Tensor, rhs: torch.Tensor, rns_params: torch.Tensor
 ) -> torch.Tensor:
-    return torch.empty_like(lhs)
+    return lhs.new_empty(
+        (
+            *torch.broadcast_shapes(lhs.shape[:-2], rhs.shape[:-2]),
+            *lhs.shape[-2:],
+        )
+    )
 
 
 @torch.library.register_fake("fhelium_rns_ops::add_standard_")
@@ -1594,6 +1665,8 @@ def _fake_fhelium_rns_ops_crt__basis__extend__out(
     source_reciprocals: torch.Tensor | None,
     target_offsets: torch.Tensor | None,
     out: torch.Tensor,
+    skip_row_start: int = 0,
+    skip_row_count: int = 0,
 ) -> None:
     pass
 
@@ -1803,11 +1876,29 @@ def _fake_fhelium_rns_ops_moddown__qp__to__q__out(
     pass
 
 
+@torch.library.register_fake("fhelium_rns_ops::moddown_rescale_numerator_out")
+def _fake_fhelium_rns_ops_moddown__rescale__numerator__out(
+    base: torch.Tensor,
+    products: torch.Tensor,
+    p_times_base: torch.Tensor,
+    q_parameters: torch.Tensor,
+    drop_count: int,
+    numerator: torch.Tensor,
+    dropped: torch.Tensor,
+) -> None:
+    pass
+
+
 @torch.library.register_fake("fhelium_rns_ops::montgomery_mul")
 def _fake_fhelium_rns_ops_montgomery__mul(
     lhs: torch.Tensor, rhs: torch.Tensor, rns_params: torch.Tensor
 ) -> torch.Tensor:
-    return torch.empty_like(lhs)
+    return lhs.new_empty(
+        (
+            *torch.broadcast_shapes(lhs.shape[:-2], rhs.shape[:-2]),
+            *lhs.shape[-2:],
+        )
+    )
 
 
 @torch.library.register_fake(
@@ -1816,7 +1907,12 @@ def _fake_fhelium_rns_ops_montgomery__mul(
 def _fake_fhelium_rns_ops_montgomery__mul__contiguous__compressed(
     lhs: torch.Tensor, compressed_rhs: torch.Tensor, rns_params: torch.Tensor
 ) -> torch.Tensor:
-    return torch.empty_like(lhs)
+    return lhs.new_empty(
+        (
+            *torch.broadcast_shapes(lhs.shape[:-2], compressed_rhs.shape[:-2]),
+            *lhs.shape[-2:],
+        )
+    )
 
 
 @torch.library.register_fake(
@@ -1837,7 +1933,12 @@ def _fake_fhelium_rns_ops_montgomery__mul__contiguous__compressed__out(
 def _fake_fhelium_rns_ops_montgomery__mul__cyclic__compressed(
     lhs: torch.Tensor, compressed_rhs: torch.Tensor, rns_params: torch.Tensor
 ) -> torch.Tensor:
-    return torch.empty_like(lhs)
+    return lhs.new_empty(
+        (
+            *torch.broadcast_shapes(lhs.shape[:-2], compressed_rhs.shape[:-2]),
+            *lhs.shape[-2:],
+        )
+    )
 
 
 @torch.library.register_fake(
@@ -1894,6 +1995,8 @@ def _fake_fhelium_rns_ops_montgomery__mul__row__scalars__standard__out(
 def _fake_fhelium_rns_ops_montgomery__weighted__sum(
     ciphertexts: list[torch.Tensor],
     plaintexts: list[torch.Tensor],
+    layouts: list[str],
+    implicit: list[torch.Tensor],
     rns_params: torch.Tensor,
 ) -> torch.Tensor:
     return ciphertexts[0].new_empty(ciphertexts[0].shape)
@@ -1903,6 +2006,8 @@ def _fake_fhelium_rns_ops_montgomery__weighted__sum(
 def _fake_fhelium_rns_ops_montgomery__weighted__sum__out(
     ciphertexts: list[torch.Tensor],
     plaintexts: list[torch.Tensor],
+    layouts: list[str],
+    implicit: list[torch.Tensor],
     rns_params: torch.Tensor,
     out: torch.Tensor,
 ) -> None:
@@ -1913,6 +2018,8 @@ def _fake_fhelium_rns_ops_montgomery__weighted__sum__out(
 def _fake_fhelium_rns_ops_montgomery__weighted__sums(
     ciphertexts: list[torch.Tensor],
     plaintexts: list[torch.Tensor],
+    layouts: list[str],
+    implicit: list[torch.Tensor],
     group_count: int,
     rns_params: torch.Tensor,
 ) -> torch.Tensor:
@@ -1925,6 +2032,68 @@ def _fake_fhelium_rns_ops_montgomery__weighted__sums(
 def _fake_fhelium_rns_ops_montgomery__weighted__sums__out(
     ciphertexts: list[torch.Tensor],
     plaintexts: list[torch.Tensor],
+    layouts: list[str],
+    implicit: list[torch.Tensor],
+    group_count: int,
+    rns_params: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    pass
+
+
+@torch.library.register_fake(
+    "fhelium_rns_ops::montgomery_weighted_sums_stacked"
+)
+def _fake_fhelium_rns_ops_montgomery__weighted__sums__stacked(
+    ciphertexts: list[torch.Tensor],
+    plaintexts: torch.Tensor,
+    layout: str,
+    implicit: torch.Tensor | None,
+    rns_params: torch.Tensor,
+) -> torch.Tensor:
+    return ciphertexts[0].new_empty(
+        (ciphertexts[0].size(0), plaintexts.size(0), *ciphertexts[0].shape[1:])
+    )
+
+
+@torch.library.register_fake(
+    "fhelium_rns_ops::montgomery_weighted_sums_stacked_out"
+)
+def _fake_fhelium_rns_ops_montgomery__weighted__sums__stacked__out(
+    ciphertexts: list[torch.Tensor],
+    plaintexts: torch.Tensor,
+    layout: str,
+    implicit: torch.Tensor | None,
+    rns_params: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    pass
+
+
+@torch.library.register_fake("fhelium_rns_ops::montgomery_weighted_sums_table")
+def _fake_fhelium_rns_ops_montgomery__weighted__sums__table(
+    ciphertexts: list[torch.Tensor],
+    table: torch.Tensor,
+    layout: str,
+    extent: int,
+    plaintext_batch: int,
+    group_count: int,
+    rns_params: torch.Tensor,
+) -> torch.Tensor:
+    return ciphertexts[0].new_empty(
+        (ciphertexts[0].size(0), group_count, *ciphertexts[0].shape[1:])
+    )
+
+
+@torch.library.register_fake(
+    "fhelium_rns_ops::montgomery_weighted_sums_table_out"
+)
+def _fake_fhelium_rns_ops_montgomery__weighted__sums__table__out(
+    ciphertexts: list[torch.Tensor],
+    table: torch.Tensor,
+    layout: str,
+    extent: int,
+    plaintext_batch: int,
     group_count: int,
     rns_params: torch.Tensor,
     out: torch.Tensor,
@@ -2018,7 +2187,12 @@ def _fake_fhelium_rns_ops_shift__residues__positive__(
 def _fake_fhelium_rns_ops_sub__lazy(
     lhs: torch.Tensor, rhs: torch.Tensor, rns_params: torch.Tensor
 ) -> torch.Tensor:
-    return torch.empty_like(lhs)
+    return lhs.new_empty(
+        (
+            *torch.broadcast_shapes(lhs.shape[:-2], rhs.shape[:-2]),
+            *lhs.shape[-2:],
+        )
+    )
 
 
 @torch.library.register_fake("fhelium_rns_ops::sub_lazy_out")
@@ -2035,7 +2209,12 @@ def _fake_fhelium_rns_ops_sub__lazy__out(
 def _fake_fhelium_rns_ops_sub__standard(
     lhs: torch.Tensor, rhs: torch.Tensor, rns_params: torch.Tensor
 ) -> torch.Tensor:
-    return torch.empty_like(lhs)
+    return lhs.new_empty(
+        (
+            *torch.broadcast_shapes(lhs.shape[:-2], rhs.shape[:-2]),
+            *lhs.shape[-2:],
+        )
+    )
 
 
 @torch.library.register_fake("fhelium_rns_ops::sub_standard_")
@@ -2074,3 +2253,16 @@ def _fake_fhelium_rns_ops_to__montgomery__(
     standard_residues: torch.Tensor, rns_params: torch.Tensor
 ) -> None:
     pass
+
+
+@torch.library.register_fake("fhelium_rns_ops::weighted_sum_plaintext_table")
+def _fake_fhelium_rns_ops_weighted__sum__plaintext__table(
+    members: list[torch.Tensor],
+    items: list[int],
+    layout: str,
+    implicit: list[torch.Tensor],
+    group_count: int,
+) -> torch.Tensor:
+    return torch.empty(0, dtype=torch.int64).new_empty(
+        (len(items) * (2 if layout == 'strided_sparse' else 1),)
+    )

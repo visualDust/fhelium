@@ -1,6 +1,6 @@
 """Lower a ``fhelium_ckks`` function to RNS/NTT operations and link it to Backend fragments.
 
-``fhelium-lower-ckks-to-rns`` (dialects loaded by :func:`register_backend`) replaces CKKS arithmetic and representation transitions by ``fhelium_rns``/``fhelium_ntt`` operations whose numerical tables are ``fhelium_rns.table`` values described by the modulus chain. With its ``key-switches`` option, rotations of coefficient ciphertexts and relinearizations with rescale become hybrid key switches over the key's digits with ``key_switch`` table groups of the depth and key layout; the remaining key switches (``rotate_many``, ``conjugate``, NTT-input rotations and undeclared key layouts) are whole operations whose tables follow from the input depth and the key layout.
+``fhelium-lower-ckks-to-rns`` (dialects loaded by :func:`register_backend`) replaces CKKS arithmetic and representation transitions by ``fhelium_rns``/``fhelium_ntt`` operations whose numerical tables are ``fhelium_rns.table`` values described by the modulus chain. With its ``key-switches`` option, rotations of coefficient ciphertexts and relinearizations with rescale become hybrid key switches over the key's digits with ``key_switch`` table groups of the source basis and key layout; the remaining key switches (``rotate_many``, ``conjugate``, NTT-input rotations and undeclared key layouts) are whole operations whose tables follow from the input basis and the key layout.
 
 :func:`link` groups the operations by lowering key (operation name, attributes, operand and result types) in one native call, lowers one Backend fragment per key and layout, and returns a :class:`LinkedFunction` whose call runs the fragments in program order.
 """
@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import time
 import weakref
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
@@ -37,12 +37,18 @@ from fhelium.backend.lowering import (
     compile_fragment,
 )
 from fhelium import knobs
-from fhelium.config import CkksConfig
+from fhelium.config import CkksParameters
 from fhelium.eager import Engine
 from fhelium.values import Ciphertext, CompressedPlaintext, Plaintext
 
 from ._capture import CapturedFunction
 from ._ir import value_state
+from ._nested import (
+    NestedCall,
+    layout as _nested_layout,
+    sample as _nested_sample,
+)
+from ._provenance import kernel_provenance, source_entries
 
 backend_extension.register_passes()
 
@@ -140,7 +146,6 @@ def _material_token(value: object) -> object:
                 "digit_prime_ids",
                 "generated_rounds",
                 "is_expanded",
-                "depth",
                 "polynomial_domain",
                 "residue_representation",
             )
@@ -210,6 +215,66 @@ def _payload(value: object) -> tuple[object, ...]:
     return (data, seed)
 
 
+def plaintext_group(op: Any) -> dict[str, object]:
+    """The description of the plaintext table that the ``fhelium_ckks.material`` ``op`` with ``members`` (``fhelium-group-plaintext-operands``) names.
+
+    ``members`` and ``items`` list the material and batch item (-1 for the whole material) of each row-major group and term item; ``layout`` and ``groups`` are the plaintext layout and group count of the weighted sum that reads it, which a table passed to a called function records as attributes of its own, and ``type`` is the material type.
+    """
+    attributes = _attributes(op)
+    result = op.results[0]
+    if "layout" not in attributes:
+        # Passed to a called function, the material records these itself.
+        reader = _attributes(next(iter(result.uses)).owner)
+        attributes["layout"] = cast(
+            tuple[str, ...], reader.get("plaintext_layouts", ("dense",))
+        )[0]
+        attributes["groups"] = reader.get("group_count", 1)
+    return {
+        "symbol": attributes["symbol"],
+        "members": list(cast(tuple[str, ...], attributes["members"])),
+        "items": list(cast(tuple[int, ...], attributes["items"])),
+        "layout": attributes["layout"],
+        "groups": int(cast(int, attributes["groups"])),
+        "type": str(result.type),
+    }
+
+
+def plaintext_words(
+    group: Mapping[str, object], materials: Mapping[str, object]
+) -> torch.Tensor:
+    """The CPU int64 words of the table of item addresses of the plaintext ``group`` (:func:`plaintext_group`) for the bound ``materials``.
+
+    The words depend only on the addresses, items, layout and group count of the members, so equal words describe the same table.
+    """
+    from fhelium.native.wrapper import rns_ops
+
+    members = cast(list[str], group["members"])
+    payloads = [_payload(materials[symbol]) for symbol in members]
+    layout = cast(str, group["layout"])
+    return rns_ops.weighted_sum_plaintext_table(
+        [cast(torch.Tensor, p[0]) for p in payloads],
+        cast(list[int], group["items"]),
+        layout,
+        [cast(torch.Tensor, p[1]) for p in payloads]
+        if layout == "strided_sparse"
+        else [],
+        cast(int, group["groups"]),
+    )
+
+
+def plaintext_table(
+    group: Mapping[str, object], materials: Mapping[str, object]
+) -> torch.Tensor:
+    """The device table of item addresses of the plaintext ``group`` (:func:`plaintext_group`) for the bound ``materials``, on the device of its first member.
+
+    The table holds addresses, so its member materials must stay allocated while it is read.
+    """
+    member = _payload(materials[cast(list[str], group["members"])[0]])[0]
+    return plaintext_words(group, materials).to(
+        cast(torch.Tensor, member).device
+    )
+
+
 @dataclass
 class _Table:
     tensors: tuple[torch.Tensor, ...]
@@ -231,11 +296,11 @@ def _table(resources, description: Mapping[str, object]) -> _Table:
             (resources.rns_context.rns_parameters_for_prime_ids(ids),)
         )
     if kind == "integer_scalar":
-        ids = list(cast(Sequence[int], description["prime_ids"]))
+        ids = tuple(cast(Sequence[int], description["prime_ids"]))
         rows = resources.rns_context.integer_scalar_parameters(
-            int(cast(int, description["scalar"]))
+            int(cast(int, description["scalar"])), ids
         )
-        return _Table((rows[ids],))
+        return _Table((rows,))
     if kind == "ntt_operands":
         ids = tuple(cast(Sequence[int], description["prime_ids"]))
         context = resources.ntt_context
@@ -276,14 +341,14 @@ def _galois_table(resources, description: Mapping[str, object]) -> _Table:
 
     With ``domain: "ntt"`` the table is the evaluation gather ``(ntt_indices,)``; otherwise it is the coefficient gather ``(indices, signs)``.
     """
-    from fhelium.backend.ckks.rotation._galois import rotation_galois_element
+    from fhelium.utils.rotation import rotation_galois_element
 
-    config = resources.rns_context.config
+    parameters = resources.rns_context.parameters
     element = (
-        2 * config.N - 1
+        2 * parameters.ring.N - 1
         if description.get("conjugate")
         else rotation_galois_element(
-            config.N, cast(int, description["step"]), config.galois_generator
+            parameters.ring.N, cast(int, description["step"])
         )
     )
     ntt, indices, signs = resources.galois_tables(element)
@@ -294,12 +359,11 @@ def _galois_table(resources, description: Mapping[str, object]) -> _Table:
 
 def _galois_elements(resources, steps: Sequence[int]) -> list[int]:
     """Galois elements of rotation ``steps`` under the configuration's generator."""
-    from fhelium.backend.ckks.rotation._galois import rotation_galois_element
+    from fhelium.utils.rotation import rotation_galois_element
 
-    config = resources.config
+    parameters = resources.parameters
     return [
-        rotation_galois_element(config.N, int(step), config.galois_generator)
-        for step in steps
+        rotation_galois_element(parameters.ring.N, int(step)) for step in steps
     ]
 
 
@@ -324,7 +388,7 @@ def _monomial_table(resources, description: Mapping[str, object]) -> _Table:
 
     With $s = e \bmod N$, result coefficient $j$ is $\sigma_j a_{(j-s) \bmod N}$ with $\sigma_j=-1$ for $j<s$ and $1$ otherwise, and every sign is negated for $N \le e < 2N$ since $X^N=-1$.
     """
-    n = resources.rns_context.config.N
+    n = resources.rns_context.parameters.ring.N
     exponent = int(cast(int, description["exponent"])) % (2 * n)
     device = resources.rns_context.rns_parameter_tensor.device
     key = (n, exponent, device)
@@ -359,17 +423,29 @@ _JOINT_FACTS = (
 )
 
 
-def _key_switch_table(resources, description: Mapping[str, object]) -> _Table:
-    """One table group of a hybrid key switch at one depth and key layout."""
+def key_rows(
+    key_ids: Sequence[int], facts: Mapping[str, object]
+) -> tuple[int, ...]:
+    """The rows of a QP value of a key switch: ``q_count`` key rows from ``key_row_start`` and ``p_count`` from ``key_p_row_start``, or all key rows without these facts."""
+    if "q_count" not in facts or "p_count" not in facts:
+        return tuple(key_ids)
+    q_start = int(cast(int, facts.get("key_row_start", 0)))
+    p_start = int(cast(int, facts["key_p_row_start"]))
+    return (
+        *key_ids[q_start : q_start + int(cast(int, facts["q_count"]))],
+        *key_ids[p_start : p_start + int(cast(int, facts["p_count"]))],
+    )
+
+
+def key_switch_resources(resources, description: Mapping[str, object]):
+    """The tables and facts of ``resources`` for the key switch of a ``key_switch`` table description."""
     offsets = tuple(cast(Sequence[int], description["digit_offsets"]))
     ids = tuple(cast(Sequence[int], description["digit_ids"]))
-    rescale = bool(description.get("rescale", False))
-    rounding = str(description.get("moddown_rounding", "nearest"))
-    tensors, facts = resources.key_switch_operands(
-        cast(int, description["depth"]),
-        moddown_rounding=rounding,
+    return resources.key_switch_operands(
+        tuple(cast(Sequence[int], description["source_ids"])),
+        moddown_rounding=str(description.get("moddown_rounding", "nearest")),
         basis_conversion=str(description.get("basis_conversion", "exact")),
-        rescale=rescale,
+        rescale=bool(description.get("rescale", False)),
         rescale_rounding=str(description.get("rescale_rounding", "nearest")),
         output_domain=str(description.get("output_domain", "coefficient")),
         key_prime_ids=tuple(cast(Sequence[int], description["key_prime_ids"])),
@@ -377,6 +453,14 @@ def _key_switch_table(resources, description: Mapping[str, object]) -> _Table:
             ids[offsets[i] : offsets[i + 1]] for i in range(len(offsets) - 1)
         ),
     )
+
+
+def _key_switch_table(resources, description: Mapping[str, object]) -> _Table:
+    """One table group of a hybrid key switch for one source basis and key layout."""
+    offsets = tuple(cast(Sequence[int], description["digit_offsets"]))
+    ids = tuple(cast(Sequence[int], description["digit_ids"]))
+    rounding = str(description.get("moddown_rounding", "nearest"))
+    tensors, facts = key_switch_resources(resources, description)
     part = description["part"]
     common = {name: facts[name] for name in _KEY_SWITCH_FACTS if name in facts}
     if facts.get("key_q_rows"):
@@ -393,7 +477,7 @@ def _key_switch_table(resources, description: Mapping[str, object]) -> _Table:
         )
     if part in {"sum_pad", "sum_quotient"}:
         sums = resources.rotation_sum_tables(
-            cast(int, description["depth"]),
+            tuple(cast(Sequence[int], description["source_ids"])),
             rescale=False,
             rounding=rounding,
             basis_conversion=str(description.get("basis_conversion", "exact")),
@@ -520,19 +604,22 @@ class LinkedFunction:
     def __init__(
         self,
         *,
-        config: CkksConfig,
+        parameters: CkksParameters,
         slots: int,
         initial: dict[int, object],
         arguments: Sequence[int],
-        program: Sequence[tuple[Fragment, tuple[int, ...], tuple[int, ...]]],
+        program: Sequence[
+            tuple[Fragment | NestedCall, tuple[int, ...], tuple[int, ...]]
+        ],
         releases: Sequence[tuple[int, ...]],
         outputs: Sequence[tuple[int, Any]],
         structure: Any,
         fragments: Mapping[object, Fragment],
         statistics: LinkStatistics,
         sources: Mapping[int, tuple[str, object, int]],
+        entries: list[dict[str, Any]],
     ) -> None:
-        self.config = config
+        self.parameters = parameters
         self.slots = slots
         self.initial = initial
         self.arguments = tuple(arguments)
@@ -543,14 +630,22 @@ class LinkedFunction:
         self.fragments = fragments
         self.statistics = statistics
         self.sources = dict(sources)
+        self.entries = entries
         self.samples: tuple[torch.Tensor, ...] = ()
         # Layouts on the execution device of the materials on the meta device, by slot.
         self.declared: dict[int, torch.Tensor] = {}
         # The result layouts, as Tensors on the meta device.
         self.result_layouts: tuple[torch.Tensor, ...] = ()
-        self.constants: tuple[object, ...] = ()
+        self.constants: Sequence[object] = ()
         self.constant_sources: tuple[tuple[str, object, int], ...] = ()
+        # The declarations of the called specializations, by callee symbol.
+        self.declarations: dict[str, str] = {}
         self._schedules: dict[object, Any] = {}
+
+    @cached_property
+    def kernel_provenance(self) -> dict[str, Any]:
+        """Source entries and direct kernel symbols, with every launch site."""
+        return kernel_provenance(self.entries, self.program)
 
     def run(self, payloads: Sequence[object]) -> list[torch.Tensor]:
         """Run the program on the argument payload Tensors and return the result Tensors."""
@@ -612,8 +707,21 @@ class LinkedFunction:
         for slot in initial:
             ids[slot] = len(ids)
         calls: list[int] = []
+        # Declared functions of the called specializations, which their own
+        # Runners execute.
+        callees: dict[str, int] = {}
+        declarations: list[str] = []
+        externals: dict[str, object] = {}
         for fragment, inputs, outputs in self.program:
-            calls.append(indices[id(fragment)])
+            if isinstance(fragment, NestedCall):
+                index = callees.get(fragment.symbol)
+                if index is None:
+                    index = callees[fragment.symbol] = len(callees)
+                    declarations.append(self.declarations[fragment.symbol])
+                    externals[fragment.symbol] = fragment.callee
+                calls.append(-(index + 1))
+            else:
+                calls.append(indices[id(fragment)])
             calls.append(len(inputs))
             calls.extend(ids[slot] for slot in inputs)
             calls.append(len(outputs))
@@ -628,7 +736,9 @@ class LinkedFunction:
             )
         ]
         with context, ir.Location.unknown(context):
-            module = ir.Module.parse("module {\n" + "\n".join(bodies) + "}")
+            module = ir.Module.parse(
+                "module {\n" + "\n".join((*bodies, *declarations)) + "}"
+            )
             instantiate(
                 module,
                 name,
@@ -636,6 +746,7 @@ class LinkedFunction:
                 [f"fragment_{index}" for index in range(len(bodies))],
                 np.asarray(calls, dtype=np.int64).tobytes(),
                 [ids[slot] for slot, _ in self.outputs],
+                callees=list(callees),
                 read_in_place=[False] * len(self.arguments)
                 + [True] * len(initial),
                 materials=[""] * len(self.arguments)
@@ -647,7 +758,9 @@ class LinkedFunction:
                     else list(constants)
                 ),
             )
-            functions = schedule_functions(module, table, names=[name])
+            functions = schedule_functions(
+                module, table, names=[name], externals=externals
+            )
         self.module = module
         self.constants = tuple(self.initial[s] for s in initial)
         self.constant_sources = tuple(self.sources[s] for s in initial)
@@ -671,13 +784,16 @@ def link(
 
     Links of one process share traced fragments and prepared operation lowerings whose operation content, root facts and argument layouts are equal.
 
-    Fragments are lowered for the layouts of ``arguments`` and the materials; a material Tensor on the ``meta`` device, such as the data of a declared key (:meth:`fhelium.eager.Engine.declare_key`), is lowered as a Tensor of its layout on the arguments' device. Their Triton kernels compile concurrently before the first execution, which runs the planned schedule (:meth:`LinkedFunction.schedule`) or its Graph form and returns the outputs. Returns the linked function and those outputs, or None without ``execute``.
+    Fragments are lowered for the layouts of ``arguments`` and the materials; a material Tensor on the ``meta`` device, such as the data of a declared key (:meth:`fhelium.eager.Engine.declare_key`), is lowered as a Tensor of its layout on the arguments' device. Their Triton kernels compile in the compilation pool before the first execution, which runs the planned schedule (:meth:`LinkedFunction.schedule`) or its Graph form and returns the outputs. Returns the linked function and those outputs, or None without ``execute``.
     """
 
     statistics = LinkStatistics()
     start = time.perf_counter()
     function = captured.function.operation
     materials = captured.materials if materials is None else materials
+    from ._key_policy import check_key_layouts
+
+    check_key_layouts(captured, materials)
     calls_bytes, keys, roots, argument_count, output_ids = (
         backend_extension.link_plan(function)
     )
@@ -689,7 +805,15 @@ def link(
     payloads = [
         a.data for a in arguments if isinstance(a, (Ciphertext, Plaintext))
     ]
-    device = cast(torch.Tensor, payloads[0]).device
+    # The arguments' device, or the materials' without value arguments.
+    device = next(
+        tensor.device
+        for tensor in (
+            *payloads,
+            *(t for value in materials.values() for t in _payload(value)),
+        )
+        if isinstance(tensor, torch.Tensor) and tensor.device.type != "meta"
+    )
     resources = engine._dispatcher_for(device).device_resources
     if registry is None:
         registry = engine._dispatcher_for(device).backend.registry
@@ -702,6 +826,7 @@ def link(
     initial: dict[int, object] = {}
     root_attributes: dict[int, dict[str, object]] = {}
     root_kinds: dict[int, str] = {}
+    root_symbols: dict[int, str] = {}
     # Per root value id, the content that a shared fragment key records.
     root_tokens: dict[int, object] = {}
     # Per root value id, the facts that preparing an operation reads from it: a table's attributes, such as a key switch's digit layout, or a material's token.
@@ -714,12 +839,11 @@ def link(
     tensor_slots: dict[int, int] = {}
     # The device's rounding state, which encoding and real-scalar arithmetic advance, has its own recipe.
     rounding = resources.rng.seed
-    # Per constant slot, how a new process obtains its Tensor: ("table", description, index), ("material", symbol, index), or (kind, request, index) for the tables of a whole operation (:func:`operation_tables`).
+    # Per constant slot, how a new process obtains its Tensor: ("table", description, index), ("material", symbol, index), ("plaintexts", group, 0) for a plaintext table (:func:`plaintext_group`), or (kind, request, index) for the tables of a whole operation (:func:`operation_tables`).
     sources: dict[int, tuple[str, object, int]] = {}
     for root in roots:
         if root.name == "fhelium_rns.table":
             description = cast(dict, _python(root.attributes["description"]))
-            description.pop("chain", None)
             token = repr(sorted(description.items()))
             table = table_cache.get(token)
             if table is None:
@@ -735,8 +859,17 @@ def link(
                 else token
             )
             origin: tuple[str, object] = ("table", dict(description))
+        elif "members" in root.attributes:
+            group = plaintext_group(root)
+            tensors = (plaintext_table(group, materials),)
+            root_tokens[len(slot_of)] = root_facts[len(slot_of)] = (
+                "plaintexts",
+                group["layout"],
+            )
+            origin = ("plaintexts", group)
         else:
             symbol = ir.StringAttr(root.attributes["symbol"]).value
+            root_symbols[len(slot_of)] = symbol
             tensors = _payload(materials[symbol])
             root_tokens[len(slot_of)] = root_facts[len(slot_of)] = (
                 _material_token(materials[symbol])
@@ -768,17 +901,20 @@ def link(
         for slot, tensor in initial.items()
         if isinstance(tensor, torch.Tensor) and tensor.device.type == "meta"
     ]
-    if declared:
+
+    def declare(slot: int) -> None:
         # Fragments read only the layouts of declared materials.
+        tensor = cast(torch.Tensor, initial[slot])
         with FakeTensorMode():
-            for slot in declared:
-                tensor = cast(torch.Tensor, initial[slot])
-                values[slot] = torch.empty_strided(
-                    tuple(tensor.shape),
-                    tuple(tensor.stride()),
-                    dtype=tensor.dtype,
-                    device=device,
-                )
+            values[slot] = torch.empty_strided(
+                tuple(tensor.shape),
+                tuple(tensor.stride()),
+                dtype=tensor.dtype,
+                device=device,
+            )
+
+    for slot in declared:
+        declare(slot)
     device_slots: dict[tuple[int, torch.device], int] = {}
 
     def _device_slot(slot: int, target: torch.device) -> int:
@@ -823,13 +959,33 @@ def link(
     shared_fragments = _SHARED_FRAGMENTS.setdefault(
         registry, weakref.WeakValueDictionary()
     )
-    program: list[tuple[Fragment, tuple[int, ...], tuple[int, ...]]] = []
+    program: list[
+        tuple[Fragment | NestedCall, tuple[int, ...], tuple[int, ...]]
+    ] = []
     lower_time = 0.0
     count = len(calls)
     # An alias result shares its operand's slots.
     aliases = {
         index for index, op in enumerate(keys) if op.name == "fhelium_rns.alias"
     }
+    nested: dict[int, NestedCall] = {}
+    # The declaration of each called function, from its first call site.
+    declarations: dict[str, str] = {}
+    for index, op in enumerate(keys):
+        if op.name != "fhelium_ckks.call":
+            continue
+        call = nested[index] = captured.calls[
+            ir.StringAttr(op.attributes["callee"]).value
+        ]
+        types = tuple(
+            str(operand.type)
+            for operand in list(op.operands)[: call.ciphertexts]
+        )
+        if types != call.types:
+            raise ValueError(
+                f"the call of {call.name} passes Ciphertexts of types "
+                f"{types}, but the called specialization takes {call.types}"
+            )
     position = 0
     while position < count:
         key = calls[position]
@@ -843,6 +999,69 @@ def link(
             while len(slot_of) <= result_ids[0]:
                 slot_of.append(())
             slot_of[result_ids[0]] = slot_of[operand_ids[0]]
+            continue
+        if key in nested:
+            # A call of a separately compiled specialization reads the
+            # Ciphertext payloads and the varying constants of its call site.
+            call = nested[key]
+            ciphertexts = call.ciphertexts
+            inputs = [slot_of[i][0] for i in operand_ids[:ciphertexts]]
+            operand_of = dict(
+                zip(call.materials, operand_ids[ciphertexts:], strict=True)
+            )
+            for j in call.varying:
+                kind, item, part = call.abi.recipes[j]
+                if kind == "material":
+                    inputs.append(slot_of[operand_of[cast(str, item)]][part])
+                    continue
+                # A plaintext table of the call site's members and of the
+                # members that the specialization binds itself.
+                group = cast(dict[str, Any], item)
+                site = {
+                    **group,
+                    "symbol": f"{call.symbol}/{key}/{group['symbol']}",
+                    "members": [
+                        root_symbols[operand_of[member]]
+                        if member in operand_of
+                        else f"{call.symbol}/{member}"
+                        for member in group["members"]
+                    ],
+                }
+                table = plaintext_table(site, materials)
+                initial[next_slot] = values[next_slot] = table
+                sources[next_slot] = ("plaintexts", site, 0)
+                if table.device.type == "meta":
+                    declared.append(next_slot)
+                    declare(next_slot)
+                inputs.append(next_slot)
+                next_slot += 1
+            if call.symbol not in declarations:
+                declarations[call.symbol] = call.declaration(
+                    [
+                        _nested_layout(cast(torch.Tensor, values[slot]))
+                        for slot in inputs[ciphertexts:]
+                    ]
+                )
+            for index, (slot, item) in enumerate(
+                zip(inputs[:ciphertexts], call.arguments, strict=True)
+            ):
+                tensor = cast(torch.Tensor, values[slot])
+                if tuple(tensor.shape) != item[0] or tensor.dtype != item[2]:
+                    raise ValueError(
+                        f"argument {index} of the call of {call.name} has "
+                        f"shape {tuple(tensor.shape)}, but the called "
+                        f"specialization takes {item[0]}"
+                    )
+            outputs = tuple(range(next_slot, next_slot + result_count))
+            next_slot += result_count
+            for result_id, slot, item in zip(
+                result_ids, outputs, call.results, strict=True
+            ):
+                while len(slot_of) <= result_id:
+                    slot_of.append(())
+                slot_of[result_id] = (slot,)
+                values[slot] = _nested_sample(item)
+            program.append((call, tuple(inputs), outputs))
             continue
 
         # An operation runs on the device of its data operands and reads tables prepared for that device.
@@ -903,9 +1122,10 @@ def link(
                         values,
                         root_attributes,
                         root_kinds,
+                        root_symbols,
                         materials,
                     ),
-                    captured.config,
+                    captured.parameters,
                     op_resources,
                     registry,
                 )
@@ -985,9 +1205,10 @@ def link(
                             values,
                             root_attributes,
                             root_kinds,
+                            root_symbols,
                             materials,
                         ),
-                        captured.config,
+                        captured.parameters,
                         op_resources,
                         registry,
                     )[0]
@@ -1037,7 +1258,7 @@ def link(
         ).results
     ]
     linked = LinkedFunction(
-        config=captured.config,
+        parameters=captured.parameters,
         slots=next_slot,
         initial=initial,
         arguments=range(argument_count),
@@ -1048,7 +1269,9 @@ def link(
         fragments=fragments,
         statistics=statistics,
         sources=sources,
+        entries=source_entries(function),
     )
+    linked.declarations = declarations
     linked.samples = tuple(cast(torch.Tensor, p) for p in payloads)
     linked.result_layouts = tuple(
         torch.empty_strided(
@@ -1086,33 +1309,23 @@ def link(
 def _compile_kernels(
     fragments: Iterable[Fragment], device: torch.device
 ) -> int:
-    """Compile the Triton kernels the fragments launch concurrently; return the number of new compilations."""
-    from triton.runtime import _async_compile
+    """Compile in the compilation pool the Triton kernels the fragments launch; return the number of new compilations."""
+    from fhelium.backend.triton._warm import compile_records
 
-    from fhelium.backend.triton._warm import _executor
-
-    compiled = 0
-    seen: set[object] = set()
-    with (
-        torch.cuda.device(device),
-        _async_compile.AsyncCompileMode(_executor()),
-    ):
-        for fragment in fragments:
-            for kernel, signature in fragment.builder.launches:
-                key = (id(kernel), signature)
-                if key not in seen:
-                    seen.add(key)
-                    compiled += kernel.warm(*signature)
-    return compiled
+    with torch.cuda.device(device):
+        return compile_records(
+            launch
+            for fragment in fragments
+            for launch in fragment.builder.launches
+        )
 
 
 def _wrap(linked: LinkedFunction, data: list[torch.Tensor]) -> Any:
     results = [
         Ciphertext._from_fields(
             data=tensor,
-            depth=state.depth,
             scale=state.scale,
-            prime_ids=linked.config.q_prime_ids(state.depth),
+            prime_ids=state.prime_ids,
             polynomial_domain=cast(Any, state.polynomial_domain),
             modulus_basis="Q",
             residue_representation=cast(Any, state.residue_representation),
@@ -1129,11 +1342,13 @@ def _structure(item: Any, results: list[Ciphertext]) -> Any:
     return type(item)(_structure(entry, results) for entry in item)
 
 
-def _prime_ids(config: CkksConfig, type_: ir.Type) -> tuple[int, ...] | None:
+def _prime_ids(
+    parameters: CkksParameters, type_: ir.Type
+) -> tuple[int, ...] | None:
     state = value_state(type_)
-    if state.kind is None or state.depth < 0:
+    if state.kind is None or not state.prime_ids:
         return None
-    return config.q_prime_ids(state.depth)
+    return state.prime_ids
 
 
 @dataclass
@@ -1144,6 +1359,7 @@ class _Bindings:
     values: dict[int, object]
     root_attributes: Mapping[int, dict[str, object]]
     root_kinds: Mapping[int, str]
+    root_symbols: Mapping[int, str]
     materials: Mapping[str, object]
 
 
@@ -1174,7 +1390,7 @@ def _prepare_key(
     op: ir.Operation,
     operand_ids: Sequence[int],
     bindings: _Bindings,
-    config: CkksConfig,
+    parameters: CkksParameters,
     resources,
     registry,
 ) -> _Prepared:
@@ -1197,17 +1413,25 @@ def _prepare_key(
             op, bindings.materials, resources, registry
         )
     if name in {"fhelium_ckks.add_scalar", "fhelium_ckks.multiply_scalar"}:
-        return _prepare_scalar(op, config, resources, registry)
+        return _prepare_scalar(op, parameters, resources, registry)
     if name in {
         "fhelium_dist.all_reduce_add_ciphertext",
+        "fhelium_dist.broadcast",
+        "fhelium_dist.all_gather",
+        "fhelium_dist.gather",
         "fhelium_memory.transfer",
     }:
         return _prepare_resource_operation(
-            op, bindings.materials, config, registry
+            op,
+            bindings.materials,
+            parameters,
+            resources,
+            registry,
+            bindings.root_symbols.get(operand_ids[-1]),
         )
     if name == "fhelium_rns.fused":
         return _prepare_fused(
-            op, operand_ids, bindings, config, resources, registry
+            op, operand_ids, bindings, parameters, resources, registry
         )
     table_attributes: dict[str, object] = {}
     for operand_id in operand_ids:
@@ -1215,11 +1439,15 @@ def _prepare_key(
     if name == "fhelium_rns.key_switch_digit_product":
         table_attributes.update(_key_attributes(op, bindings.materials))
         return (
-            _generic_lowering(op, table_attributes, config, registry),
+            _generic_lowering(op, table_attributes, parameters, registry),
             (),
             _key_product_order,
         )
-    return _generic_lowering(op, table_attributes, config, registry), (), None
+    return (
+        _generic_lowering(op, table_attributes, parameters, registry),
+        (),
+        None,
+    )
 
 
 @dataclass
@@ -1256,13 +1484,13 @@ def _key_product_order(operand_ids, slot_of) -> list[int]:
 
 
 def _key_switch_tables(
-    resources, depth: int, attributes, key, *, rescale=False
+    resources, source: Sequence[int], attributes, key, *, rescale=False
 ):
     moddown = str(attributes.get("moddown_rounding", "nearest"))
     conversion = str(attributes.get("basis_conversion", "exact"))
     output_domain = str(attributes.get("output_domain", "coefficient"))
     request: dict[str, object] = {
-        "depth": depth,
+        "source_ids": list(source),
         "moddown_rounding": moddown,
         "basis_conversion": conversion,
         "rescale": rescale,
@@ -1283,7 +1511,7 @@ def _key_switch_tables(
 def key_switch_operands(resources, request: Mapping[str, object]):
     """The key-switch tables and facts of ``resources`` for one ``_key_switch_tables`` request."""
     return resources.key_switch_operands(
-        cast(int, request["depth"]),
+        tuple(cast(Sequence[int], request["source_ids"])),
         moddown_rounding=str(request["moddown_rounding"]),
         basis_conversion=str(request["basis_conversion"]),
         rescale=bool(request["rescale"]),
@@ -1332,14 +1560,14 @@ _ROUNDING: tuple[str, object, int] = ("rounding", {}, 0)
 
 
 def _raise_operands(kind: str, resources, request: Mapping[str, object]):
-    depth, target = (
-        cast(int, request["depth"]),
-        cast(int, request["target_depth"]),
+    source, target = (
+        tuple(cast(Sequence[int], request["source_ids"])),
+        tuple(cast(Sequence[int], request["target_ids"])),
     )
     if kind == "modulus_raise":
-        return resources.modulus_raise_operands(depth, target)
+        return resources.modulus_raise_operands(source, target)
     return resources.encapsulated_modulus_raise_operands(
-        depth,
+        source,
         target,
         tuple(cast(Sequence[int], request["low_p_moduli"])),
         int(cast(int, request["return_prime"])),
@@ -1354,10 +1582,9 @@ def _prepare_modulus_raise(op, materials, resources, registry) -> _Prepared:
     attributes.pop("implementation", None)
     encapsulated = op.name == "fhelium_ckks.encapsulated_modulus_raise"
     request: dict[str, object] = {
-        "depth": value_state(op.operands[0].type).depth,
-        "target_depth": int(cast(int, attributes.get("target_depth", 0))),
+        "source_ids": list(value_state(op.operands[0].type).prime_ids),
+        "target_ids": list(value_state(op.results[0].type).prime_ids),
     }
-    attributes["target_depth"] = request["target_depth"]
     if encapsulated:
         request.update(
             low_p_moduli=list(cast(Sequence[int], attributes["low_p_moduli"])),
@@ -1409,11 +1636,13 @@ def _prepare_modulus_raise(op, materials, resources, registry) -> _Prepared:
     )
 
 
-def _prepare_scalar(op, config, resources, registry) -> _Prepared:
+def _prepare_scalar(op, parameters, resources, registry) -> _Prepared:
     """Real-scalar addition or multiplication: the ciphertext, then its row parameters and the rounding state."""
     attributes = _attributes(op)
     attributes.pop("implementation", None)
-    prime_ids = cast(tuple[int, ...], _prime_ids(config, op.operands[0].type))
+    prime_ids = cast(
+        tuple[int, ...], _prime_ids(parameters, op.operands[0].type)
+    )
     request: dict[str, object] = {"prime_ids": list(prime_ids)}
     tensors = operation_tables("scalar", resources, request)
     invocation = OperationInvocation._from_eager(
@@ -1427,8 +1656,10 @@ def _prepare_scalar(op, config, resources, registry) -> _Prepared:
     return lower_scalar, _KeyTables(tensors, request, "scalar"), None
 
 
-def _prepare_resource_operation(op, materials, config, registry) -> _Prepared:
-    """A ciphertext all-reduce over its process-group material, or a transfer to its ``device`` attribute; the payload is the only Tensor operand."""
+def _prepare_resource_operation(
+    op, materials, parameters, resources, registry, group_symbol: str | None
+) -> _Prepared:
+    """A collective over its process-group material, or a transfer to its ``device`` attribute."""
     from fhelium.backend.distributed.resources import (
         PROCESS_GROUP_RESOURCE_KIND,
     )
@@ -1441,20 +1672,38 @@ def _prepare_resource_operation(op, materials, config, registry) -> _Prepared:
         target = torch.device(cast(str, attributes["device"]))
         bound = BoundResource(str(target), DEVICE_RESOURCE_KIND, target)
     else:
-        owner = cast(ir.Operation, op.operands[1].owner)
-        symbol = ir.StringAttr(owner.attributes["symbol"]).value
+        # The operation represents a lowering key shared by same-type
+        # calls; the current call's operand identifies its bound group.
+        symbol = cast(str, group_symbol)
         bound = BoundResource(
             symbol, PROCESS_GROUP_RESOURCE_KIND, materials[symbol]
         )
-        prime_ids = cast(
-            tuple[int, ...], _prime_ids(config, op.operands[0].type)
-        )
-        attributes["moduli"] = tuple(config.moduli[i] for i in prime_ids)
-    invocation = OperationInvocation._from_eager(op.name, 1, 1, attributes)
+        if op.name == "fhelium_dist.all_reduce_add_ciphertext":
+            prime_ids = cast(
+                tuple[int, ...], _prime_ids(parameters, op.operands[0].type)
+            )
+            attributes["moduli"] = tuple(
+                parameters.primes[i] for i in prime_ids
+            )
+        elif op.name == "fhelium_dist.broadcast" and len(op.operands) == 1:
+            _, layout = _value_state(
+                op.results[0].type, resources, parameters, None, "", ""
+            )
+            attributes.update(
+                shape=layout["shape"],
+                dtype=resources.rns_context.dtype,
+                device=resources.rns_context.device,
+            )
+    count = len(op.operands) - (op.name != "fhelium_memory.transfer")
+    invocation = OperationInvocation._from_eager(
+        op.name, count, len(op.results), attributes
+    )
     selected = registry.resolve(op.name, requested=None)
 
     def lower_resource(builder, values):
-        return selected.lower(invocation, (values[0],), (bound,), builder)
+        return selected.lower(
+            invocation, tuple(values[:count]), (bound,), builder
+        )
 
     return lower_resource, (), None
 
@@ -1479,6 +1728,12 @@ def constant_tensors(
         if tensors is None:
             if kind == "material":
                 tensors = _payload(materials[cast(str, item)])
+            elif kind == "plaintexts":
+                tensors = (
+                    plaintext_table(
+                        cast(Mapping[str, object], item), materials
+                    ),
+                )
             elif kind == "table":
                 tensors = table_tensors(
                     resources, cast(Mapping[str, object], item)
@@ -1513,10 +1768,10 @@ def _prepare_key_switch(op, materials, resources, registry) -> _Prepared:
     implementation = _KEY_SWITCHES[op.name]
     attributes = _attributes(op)
     key = _material(op.operands[1], materials)
-    depth = value_state(op.operands[0].type).depth
+    source = value_state(op.operands[0].type).prime_ids
     rescale = bool(attributes.get("rescale", False))
     tensors, facts, common, output_domain, request = _key_switch_tables(
-        resources, depth, attributes, key, rescale=rescale
+        resources, source, attributes, key, rescale=rescale
     )
     invocation_attributes: dict[str, object] = {
         **common,
@@ -1536,7 +1791,9 @@ def _prepare_key_switch(op, materials, resources, registry) -> _Prepared:
             "rescale_rounding", "nearest"
         )
     if op.name == "fhelium_ckks.conjugate":
-        request["galois_elements"] = [2 * resources.rns_context.config.N - 1]
+        request["galois_elements"] = [
+            2 * resources.rns_context.parameters.ring.N - 1
+        ]
     galois = _request_galois(resources, request)
     operand_count = 1 + len(_payload(key)) + len(galois) + len(tensors)
     invocation = OperationInvocation._from_eager(
@@ -1561,7 +1818,7 @@ def _prepare_key_switch(op, materials, resources, registry) -> _Prepared:
 def _rotation_sum_tables(resources, request: Mapping[str, object]):
     layout = request.get("key_prime_ids")
     return resources.rotation_sum_tables(
-        cast(int, request["depth"]),
+        tuple(cast(Sequence[int], request["source_ids"])),
         rescale=bool(request["rescale"]),
         rounding=str(request["moddown_rounding"]),
         basis_conversion=str(request["basis_conversion"]),
@@ -1578,14 +1835,14 @@ def _rotation_sum_tables(resources, request: Mapping[str, object]):
 
 
 def _prepare_rotation_sum(op, materials, resources, registry) -> _Prepared:
-    """A whole rotation sum: the sources, the keys of the nonzero steps, the seeds of compact keys, then the rotation-sum tables of the depth and key layout."""
+    """A whole rotation sum: the sources, the keys of the nonzero steps, the seeds of compact keys, then the rotation-sum tables of the source basis and key layout."""
     view = op.opview
     sources, key_values = list(view.sources), list(view.keys)
     keys = [_material(value, materials) for value in key_values]
     attributes = _attributes(op)
     state = value_state(sources[0].type)
     request: dict[str, object] = {
-        "depth": state.depth,
+        "source_ids": list(state.prime_ids),
         "rescale": bool(attributes.get("rescale", False)),
         "moddown_rounding": str(attributes.get("moddown_rounding", "nearest")),
         "basis_conversion": str(attributes.get("basis_conversion", "exact")),
@@ -1644,9 +1901,9 @@ def _prepare_rotate_many(op, materials, resources, registry) -> _Prepared:
     """Hoisted rotations of one source: the source, the key data, the seeds of compact keys, then the key-switch tables."""
     attributes = _attributes(op)
     keys = [_material(value, materials) for value in list(op.operands)[1:]]
-    depth = value_state(op.operands[0].type).depth
+    source = value_state(op.operands[0].type).prime_ids
     tensors, facts, common, output_domain, request = _key_switch_tables(
-        resources, depth, attributes, keys[0]
+        resources, source, attributes, keys[0]
     )
     seeds = sum(len(_payload(key)) - 1 for key in keys)
     steps = tuple(getattr(key, "rotation_step") for key in keys)
@@ -1689,18 +1946,50 @@ def _prepare_rotate_many(op, materials, resources, registry) -> _Prepared:
     )
 
 
+_BROADCASTING = frozenset(
+    (
+        "fhelium_rns.add_standard",
+        "fhelium_rns.subtract_standard",
+        "fhelium_rns.tensor_product",
+        "fhelium_rns.add_plaintext",
+        "fhelium_rns.multiply_plaintext",
+        "fhelium_rns.add_compressed_plaintext",
+        "fhelium_rns.multiply_compressed_plaintext",
+    )
+)
+"""Operations whose Tensor operands broadcast right-aligned over every axis before the prime and coefficient axes."""
+
+
+def _batch_pads(op: ir.Operation) -> tuple[int, ...]:
+    """Size-one axes to insert after the component axis of each operand of a broadcasting operation.
+
+    The result batch shape broadcasts the operand batch shapes right-aligned. An operand with a component axis and a smaller batch rank receives size-one axes after its component axis, so that the Tensor broadcast over all leading axes aligns its batch axes with the result's.
+    """
+    rank = len(value_state(op.results[0].type).batch_shape)
+    pads = []
+    for operand in op.operands:
+        state = value_state(operand.type)
+        axis = state.kind == "ciphertext" and state.component_count > 1
+        pads.append(rank - len(state.batch_shape) if axis else 0)
+    return tuple(pads) if any(pads) else ()
+
+
+def _unsqueezed(value, pad: int):
+    for _ in range(pad):
+        value = value.unsqueeze(1)
+    return value
+
+
 def _generic_lowering(
     op: ir.Operation,
     table_attributes: Mapping[str, object],
-    config: CkksConfig,
+    parameters: CkksParameters,
     registry,
 ) -> Callable:
     """Lower one RNS or NTT operation through the registry's default implementation, or the one its `implementation` attribute names."""
     name = op.name
     attributes = _attributes(op)
     requested = cast("str | None", attributes.pop("implementation", None))
-    if requested == "auto":
-        requested = _automatic_implementation(op, registry)
     attributes.update(table_attributes)
     if name in {"fhelium_ckks.stack_batch", "fhelium_ckks.select_batch"}:
         # The batch axes of a ciphertext payload follow its component axis.
@@ -1717,15 +2006,23 @@ def _generic_lowering(
         )
         attributes["dim"] = dim + (state.kind == "ciphertext")
     operand_prime_ids = tuple(
-        _prime_ids(config, operand.type) for operand in op.operands
+        _prime_ids(parameters, operand.type) for operand in op.operands
     )
     result_prime_ids = tuple(
-        _prime_ids(config, result.type) for result in op.results
+        _prime_ids(parameters, result.type) for result in op.results
     )
     selected = registry.resolve(name, requested=requested)
     result_count = len(op.results)
+    pads = _batch_pads(op) if name in _BROADCASTING else ()
 
     def lower_operation(builder, values):
+        if pads:
+            # Only ciphertext operands, which precede any expanded plaintext
+            # payloads, receive axes.
+            values = (
+                *(_unsqueezed(v, pad) for v, pad in zip(values, pads)),
+                *values[len(pads) :],
+            )
         invocation = OperationInvocation(
             operation=name,
             operand_count=len(values),
@@ -1740,25 +2037,6 @@ def _generic_lowering(
         return selected.lower(invocation, values, (), builder)
 
     return lower_operation
-
-
-_GENERATED_WEIGHTED_SUM = "triton-montgomery-weighted-sum"
-
-
-def _automatic_implementation(op: ir.Operation, registry) -> str | None:
-    """The implementation that ``implementation = "auto"`` selects: as in Eager, the Triton weighted sum for compressed plaintext terms on CUDA, and otherwise the registry default."""
-    if (
-        op.name.startswith("fhelium_rns.montgomery_weighted_sum")
-        and torch.cuda.is_available()
-        and torch.version.hip is None
-        and _GENERATED_WEIGHTED_SUM in registry.available(op.name)
-        and any(
-            value_state(operand.type).kind == "compressed_plaintext"
-            for operand in op.operands
-        )
-    ):
-        return _GENERATED_WEIGHTED_SUM
-    return None
 
 
 def _distinct_slots(operand_ids, slot_of) -> list[int]:
@@ -1781,7 +2059,7 @@ def _tensor_state(sample: torch.Tensor) -> dict[str, object]:
 def _value_state(
     type_: ir.Type,
     resources,
-    config: CkksConfig,
+    parameters: CkksParameters,
     sample: torch.Tensor | None,
     device: str,
     dtype: str,
@@ -1789,16 +2067,16 @@ def _value_state(
 ) -> tuple[Any, dict[str, object]]:
     """Fused-region kind and state of a CKKS value type.
 
-    A QP value has the rows ``qp_ids`` of the region's key, or without a key the Q primes of its depth followed by all P primes. A one-component ciphertext is a polynomial of a key switch or of componentwise arithmetic; its storage has no component axis.
+    A QP value has the rows ``qp_ids`` of the region's key, or without a key the primes of its Q basis followed by the spare pool primes. A one-component ciphertext is a polynomial of a key switch or of componentwise arithmetic; its storage has no component axis.
     """
     state = value_state(type_)
     if state.modulus_basis == "QP" and qp_ids is not None:
         prime_ids = qp_ids
     else:
         prime_ids = resources.rns_context.rns_layout.prime_ids(
-            state.depth, include_p=state.modulus_basis == "QP"
+            state.prime_ids, include_p=state.modulus_basis == "QP"
         )
-    n = 1 << config.logN
+    n = 1 << parameters.ring.logN
     fields: dict[str, object] = {
         "prime_ids": tuple(prime_ids),
         "polynomial_domain": state.polynomial_domain,
@@ -1826,7 +2104,7 @@ def _value_state(
     return kind, fields
 
 
-_PREPARED_FUSIONS: dict[tuple[object, ...], tuple[int | None, Any]] = {}
+_PREPARED_FUSIONS: dict[tuple[object, ...], Any] = {}
 _PREPARED_FUSION_LIMIT = 4096
 
 
@@ -1834,7 +2112,7 @@ def _prepare_fused(
     op: ir.Operation,
     operand_ids: Sequence[int],
     bindings: _Bindings,
-    config: CkksConfig,
+    parameters: CkksParameters,
     resources,
     registry,
 ) -> _Prepared:
@@ -1863,19 +2141,7 @@ def _prepare_fused(
             facts: dict[str, object] = {}
             for j in operand_ids:
                 facts.update(bindings.root_attributes.get(j, {}))
-            if "q_count" in facts and "p_count" in facts:
-                q_start = int(cast(int, facts.get("key_row_start", 0)))
-                p_start = int(cast(int, facts["key_p_row_start"]))
-                qp_ids = (
-                    *key_ids[
-                        q_start : q_start + int(cast(int, facts["q_count"]))
-                    ],
-                    *key_ids[
-                        p_start : p_start + int(cast(int, facts["p_count"]))
-                    ],
-                )
-            else:
-                qp_ids = key_ids
+            qp_ids = key_rows(key_ids, facts)
             break
     inputs: list[Any] = [None] * len(slots)
     expanded: set[int] = set()
@@ -1900,7 +2166,7 @@ def _prepare_fused(
                         *_value_state(
                             operand.type,
                             resources,
-                            config,
+                            parameters,
                             tensor,
                             device,
                             dtype,
@@ -1918,7 +2184,7 @@ def _prepare_fused(
                     *_value_state(
                         operand.type,
                         resources,
-                        config,
+                        parameters,
                         tensor,
                         device,
                         dtype,
@@ -1943,7 +2209,13 @@ def _prepare_fused(
                 value = RegionValue("table", _tensor_state(tensor))
             inputs[position[slot]] = value
     implementation_name = ir.StringAttr(op.attributes["implementation"]).value
-    region = FusedRegion(tuple(inputs), (), (), implementation_name)
+    region = FusedRegion(
+        tuple(inputs),
+        (),
+        (),
+        implementation_name,
+        ir.IntegerAttr(op.attributes["montgomery_sites"]).value,
+    )
     mlir_body = op.regions[0].blocks[0]
     env: dict[ir.Value, list] = {}
     order: dict[ir.Value, tuple[int, ...]] = {}
@@ -1971,14 +2243,19 @@ def _prepare_fused(
         merged: dict[str, object] = {}
         for operand in inner.operands:
             merged.update(attributes_of.get(operand, {}))
-        if inner.name.startswith("fhelium_ntt."):
+        if (
+            inner.name.startswith("fhelium_ntt.")
+            and inner.name != "fhelium_ntt.automorphism"
+        ):
             backend = cast(str, merged["ntt_backend"])
             attributes["ntt_backend"] = backend
             attributes["ntt_table_layout"] = table_layout(
                 cast(
                     Any,
                     select_policy(
-                        selected=backend, device_type="cuda", log_n=config.logN
+                        selected=backend,
+                        device_type="cuda",
+                        log_n=parameters.ring.logN,
                     ),
                 )
             )
@@ -1989,8 +2266,8 @@ def _prepare_fused(
                     _KeyView(outer_of[inner.operands[1]]), bindings.materials
                 )
             )
-            digit, key, parameters = groups
-            groups = [digit, key[:1], parameters, key[1:]]
+            digit, key, parameter_group = groups
+            groups = [digit, key[:1], parameter_group, key[1:]]
         else:
             # Only key products address the key's Q rows.
             merged.pop("key_q_rows", None)
@@ -2001,7 +2278,13 @@ def _prepare_fused(
             [v for group in groups for v in group],
             [
                 _value_state(
-                    result.type, resources, config, None, device, dtype, qp_ids
+                    result.type,
+                    resources,
+                    parameters,
+                    None,
+                    device,
+                    dtype,
+                    qp_ids,
                 )
                 for result in inner.results
             ],
@@ -2019,19 +2302,15 @@ def _prepare_fused(
     if implementation is not None:
         # Equal regions, such as those of repeated layers or heads, share one prepared fusion across links.
         cache_key = (implementation, region.key())
-        cached = _PREPARED_FUSIONS.get(cache_key)
-        if cached is None:
-            count = implementation.match_fusion(region)
-            cached = (
-                count,
-                implementation.prepare_region(region)
-                if count is not None and count >= 2
-                else None,
-            )
+        if cache_key not in _PREPARED_FUSIONS:
             if len(_PREPARED_FUSIONS) >= _PREPARED_FUSION_LIMIT:
                 _PREPARED_FUSIONS.pop(next(iter(_PREPARED_FUSIONS)))
-            _PREPARED_FUSIONS[cache_key] = cached
-        prepared = cached[1]
+            _PREPARED_FUSIONS[cache_key] = (
+                implementation.prepare_region(region)
+                if implementation.match_fusion(region)
+                else None
+            )
+        prepared = _PREPARED_FUSIONS[cache_key]
     result_count = len(yielded)
     if prepared is not None:
 
@@ -2051,7 +2330,7 @@ def _prepare_fused(
 
     # Unaccepted region: lower each operation with its default implementation.
     steps = [
-        (inner, _generic_lowering(inner, merged, config, registry))
+        (inner, _generic_lowering(inner, merged, parameters, registry))
         for inner, merged in plain
     ]
 
@@ -2063,8 +2342,8 @@ def _prepare_fused(
         for inner, lower in steps:
             groups = [produced[operand] for operand in inner.operands]
             if inner.name == "fhelium_rns.key_switch_digit_product":
-                digit, key, parameters = groups
-                groups = [digit, key[:1], parameters, key[1:]]
+                digit, key, parameter_group = groups
+                groups = [digit, key[:1], parameter_group, key[1:]]
             operands = [t for group in groups for t in group]
             results = lower(builder, operands)
             for result, tensor in zip(inner.results, results, strict=True):

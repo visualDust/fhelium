@@ -55,4 +55,4 @@ python -c "import torch, fhelium; print(torch.__version__, fhelium.__version__)"
 python -c "from fhelium.native import native_status; print(native_status())"
 ```
 
-For a CUDA or HIP build, inspect visible devices with `fhelium cuda info` and peer connectivity with `fhelium cuda topo`. Native loading checks the Python, Torch, CUDA/HIP, and C++ ABI identities recorded at build time. Import errors include the detected mismatch and rebuild guidance; `native_status()` reports the loaded extension and its enabled backends.
+For a CUDA or HIP build, inspect visible devices with `fhelium platform show` and peer connectivity with `fhelium platform show`. Native loading checks the Python, Torch, CUDA/HIP, and C++ ABI identities recorded at build time. Import errors include the detected mismatch and rebuild guidance; `native_status()` reports the loaded extension and its enabled backends.

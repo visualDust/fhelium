@@ -16,11 +16,14 @@
 //! residues modulo the prime $q_j$ described by column $j$ of `rns_params`
 //! (`fhelium/rns_parameters.h`) and the final axis holds $N$ polynomial
 //! coefficients or NTT evaluations. Ciphertext component Tensors place the
-//! component axis first. Implementations view `*batch` as one axis without
-//! copying; the only broadcast is a plaintext batch extent of one. All Tensors
-//! of one call share one integral dtype and one device. Each function states
-//! the domain (coefficient or NTT) and representation (standard or Montgomery)
-//! it consumes and produces; $R$ denotes the Montgomery radix.
+//! component axis first. The batch shapes of the two operands of a
+//! ciphertext product or plaintext addition broadcast as in
+//! `torch.broadcast_shapes`, right-aligned with missing or size-one axes
+//! repeated; the component axis does not broadcast, and the result has the
+//! broadcast batch shape. Repeated operand elements are read in place. All
+//! Tensors of one call share one integral dtype and one device. Each function
+//! states the domain (coefficient or NTT) and representation (standard or
+//! Montgomery) it consumes and produces; $R$ denotes the Montgomery radix.
 //!
 //! Functions without a trailing underscore allocate their result. A trailing
 //! underscore marks a function that mutates its first Tensor argument, or both
@@ -31,7 +34,8 @@ namespace fhelium::ckks {
 /// Multiplies two two-component ciphertexts without relinearization.
 ///
 /// `lhs_components` and `rhs_components` have shape `[2, *batch, limb, N]` with
-/// NTT-domain Montgomery residues. The result has shape `[3, *batch, limb, N]`
+/// NTT-domain Montgomery residues and broadcasting batch shapes. The result has
+/// shape `[3, *batch, limb, N]` for the broadcast batch shape,
 /// with $d_0 = a_0 b_0$, $d_1 = a_0 b_1 + a_1 b_0$, and $d_2 = a_1 b_1$, each
 /// product computed as a Montgomery product modulo $q_j$. The result stays in
 /// the NTT domain and Montgomery form, in the lazy range $[0, 2q_j)$.
@@ -52,8 +56,8 @@ FHELIUM_API void multiply_two_component_ntt_montgomery_out(
 /// Adds a prepared plaintext to one ciphertext component.
 ///
 /// `ciphertext_component` holds coefficient-domain standard residues $c$, and
-/// `prepared_plaintext` holds coefficient-domain Montgomery residues $p$ of the
-/// same shape or with a batch extent of one. The result is $c + pR^{-1} \bmod
+/// `prepared_plaintext` holds coefficient-domain Montgomery residues $p$ with a
+/// broadcasting batch shape. The result is $c + pR^{-1} \bmod
 /// q_j$, a coefficient-domain standard residue in $[0, q_j)$.
 FHELIUM_API at::Tensor add_prepared_plaintext_component(
     const at::Tensor& ciphertext_component,
@@ -131,8 +135,8 @@ FHELIUM_API void add_contiguous_compressed_plaintext_component_out(
 ///
 /// `strided_plaintext` has final extent $U$, a power of two smaller than $N$,
 /// and $r = N/U$. `implicit_plaintext` holds one Montgomery residue per
-/// plaintext batch element and limb, as a contiguous Tensor of shape
-/// `[plaintext_batch, limb]` or its flattened vector. Coefficient $k$ receives
+/// plaintext batch element and limb, with shape `[*plaintext_batch, limb]`.
+/// Coefficient $k$ receives
 /// entry $k/r$ of `strided_plaintext` when $r$ divides $k$ and the implicit
 /// value of its batch element and limb otherwise; the addition is that of
 /// `add_prepared_plaintext_component`.
@@ -233,7 +237,9 @@ FHELIUM_API at::Tensor keyswitch_moddown_qp_to_q(
 /// device of `q_residues` and overlaps neither residue input. GPU backends
 /// write the mixed-radix digits of the P rows to `p_scratch`, which has the
 /// shape, dtype and device of `p_residues` and may be `p_residues` itself;
-/// without it they allocate the digits per call.
+/// without it they allocate the digits per call. With `addend`, standard
+/// residues shaped like `out` that are `out` itself or disjoint from it, `out`
+/// receives $(a + \lfloor X / P \rceil) \bmod q_i$ in $[0, q_i)$.
 FHELIUM_API void keyswitch_moddown_qp_to_q_out(
     const at::Tensor& q_residues,
     const at::Tensor& p_residues,
@@ -242,7 +248,8 @@ FHELIUM_API void keyswitch_moddown_qp_to_q_out(
     const std::optional<at::Tensor>& moddown_half,
     c10::string_view rounding,
     at::Tensor& out,
-    const std::optional<at::Tensor>& p_scratch = std::nullopt);
+    const std::optional<at::Tensor>& p_scratch = std::nullopt,
+    const std::optional<at::Tensor>& addend = std::nullopt);
 
 /// Accumulates the product of one extended digit with one key-switching-key
 /// digit.

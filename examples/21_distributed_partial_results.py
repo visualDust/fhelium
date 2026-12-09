@@ -102,7 +102,7 @@ def main() -> None:
     parser.add_argument(
         "--preset",
         type=parse_preset,
-        default=fh.Preset.slots32768_scale40_depth34,
+        default=fh.Preset.slots32768_scale40_levels34,
     )
     args = parser.parse_args()
 
@@ -163,7 +163,7 @@ def main() -> None:
                     _cyclic_diagonal_slots(
                         matrix, rotation_step, engine.num_slots
                     ),
-                    depth=rotated.depth,
+                    basis=rotated.prime_ids,
                 )
             )
             local_terms_ntt.append(
@@ -173,9 +173,7 @@ def main() -> None:
                 )
             )
 
-        local_partial = engine.rescale_to_next_depth(
-            engine.sum_ciphertexts(local_terms_ntt)
-        )
+        local_partial = engine.rescale(engine.sum_ciphertexts(local_terms_ntt))
 
         # These are additive contributions to one result, so reduction is the
         # correct operation. Gathering would retain unnecessary per-rank objects.

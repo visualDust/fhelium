@@ -2,48 +2,61 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+import weakref
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from typing import cast
 
 import torch
 
-from fhelium.serialization import ValueEnvelope
 from fhelium.values import TensorResident
 
 
-def _tensors(value: object) -> Iterator[torch.Tensor]:
-    if isinstance(value, torch.Tensor):
-        if value.device.type == "cuda":
-            yield value
-    elif isinstance(value, TensorResident):
-        for tensor in ValueEnvelope.from_value(
-            value, compact_keys=False
-        ).tensors.values():
-            yield from _tensors(tensor)
+def _tensors(value: object, out: list[torch.Tensor]) -> list[torch.Tensor]:
+    """Append the CUDA Tensors of ``value``, a Tensor, a TensorResident value or a container of them, to ``out``."""
+    kind = type(value)
+    if kind is list or kind is tuple:
+        for item in cast(Sequence[object], value):
+            _tensors(item, out)
+    elif isinstance(value, torch.Tensor):
+        if value.is_cuda:
+            out.append(value)
+    elif issubclass(kind, TensorResident):
+        out.extend(
+            tensor
+            for tensor in cast(TensorResident, value)._resident_tensors
+            if tensor.is_cuda
+        )
     elif isinstance(value, dict):
         for item in value.values():
-            yield from _tensors(item)
+            _tensors(item, out)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            yield from _tensors(item)
+            _tensors(item, out)
+    return out
 
 
-def _collect(values: Iterable[object]) -> tuple[torch.Tensor, ...]:
-    return tuple(
-        {
-            id(tensor): tensor for value in values for tensor in _tensors(value)
-        }.values()
-    )
+def _storages(
+    values: Iterable[object],
+) -> dict[tuple[torch.device, int], list[torch.Tensor]]:
+    """The CUDA Tensors of ``values`` by device and storage address."""
+    storages: dict[tuple[torch.device, int], list[torch.Tensor]] = {}
+    for tensor in _tensors(list(values), []):
+        key = (tensor.device, tensor.untyped_storage().data_ptr())
+        storages.setdefault(key, []).append(tensor)
+    return storages
 
 
 def _record(
-    tensors: Iterable[torch.Tensor],
-) -> dict[torch.device, torch.cuda.Event]:
+    devices: Iterable[torch.device],
+) -> dict[torch.device, tuple[torch.cuda.Event, bool]]:
+    """An event recorded on the current stream of each of ``devices``, with whether that stream captures a CUDA Graph."""
     events = {}
-    for device in dict.fromkeys(tensor.device for tensor in tensors):
+    for device in devices:
         event = torch.cuda.Event()
         event.record(torch.cuda.current_stream(device))
-        events[device] = event
+        with torch.cuda.device(device):
+            events[device] = (event, torch.cuda.is_current_stream_capturing())
     return events
 
 
@@ -51,11 +64,14 @@ def _record(
 class PreparedStreams:
     """Publish prepared material readiness and track its consumer streams.
 
-    Record this object after preparation has queued its device work. Each new consumer stream waits for readiness before execution and registers material storage with the CUDA allocator. Stream references remain live with this object; allocator stream tracking protects queued material uses when the specialization is cleared. Calls to use are serialized by the owning callable.
+    Record this object after preparation has queued its device work. Each new consumer stream waits for readiness before execution; a stream that is capturing a CUDA Graph cannot wait for uncaptured work, so the host waits for readiness instead, which CUDA permits in the relaxed capture mode, while readiness recorded in the capture is waited for in the Graph. The object registers material storage with the CUDA allocator, once per storage: views of one storage, such as the items of a batch, share one registration. Material Tensors, the Tensor attributes of the bound values, are referenced weakly, so recording does not extend their lifetime; allocator stream tracking keeps the storage of a released material from reuse until the work queued on its consumer streams completes. Stream references remain live with this object. Calls to use are serialized by the owning callable.
     """
 
-    _events: dict[torch.device, torch.cuda.Event]
-    _materials: tuple[torch.Tensor, ...]
+    # The readiness event of each device and whether it was recorded in a
+    # CUDA Graph capture.
+    _events: dict[torch.device, tuple[torch.cuda.Event, bool]]
+    # The weakly referenced material Tensors of each storage.
+    _materials: tuple[tuple[weakref.ref[torch.Tensor], ...], ...]
     _consumers: dict[tuple[torch.device, int], torch.cuda.Stream] = field(
         default_factory=dict
     )
@@ -67,8 +83,18 @@ class PreparedStreams:
         material_bindings: Iterable[object],
     ) -> PreparedStreams:
         """Record preparation completion on argument and material devices."""
-        materials = _collect(material_bindings)
-        return cls(_record((*_collect(arguments), *materials)), materials)
+        materials = _storages(material_bindings)
+        devices = {device for device, _ in materials}
+        devices.update(
+            tensor.device for tensor in _tensors(list(arguments), [])
+        )
+        return cls(
+            _record(devices),
+            tuple(
+                tuple(map(weakref.ref, tensors))
+                for tensors in materials.values()
+            ),
+        )
 
     def fork(self) -> PreparedStreams:
         """Retain readiness and materials for an independently linked callable."""
@@ -76,13 +102,24 @@ class PreparedStreams:
 
     def use(self) -> None:
         """Order first use on each consumer stream and track material lifetimes."""
-        for device, event in self._events.items():
+        for device, (event, captured) in self._events.items():
             stream = torch.cuda.current_stream(device)
             identity = (device, stream.cuda_stream)
             if identity in self._consumers:
                 continue
-            stream.wait_event(event)
-            for tensor in self._materials:
-                if tensor.device == device:
-                    tensor.record_stream(stream)
+            with torch.cuda.device(device):
+                capturing = torch.cuda.is_current_stream_capturing()
+            if capturing and not captured:
+                # A capturing stream cannot wait for uncaptured work; the
+                # host waits, so the captured work follows preparation.
+                event.synchronize()
+            else:
+                stream.wait_event(event)
+            for references in self._materials:
+                for reference in references:
+                    tensor = reference()
+                    if tensor is not None:
+                        if tensor.device == device:
+                            tensor.record_stream(stream)
+                        break
             self._consumers[identity] = stream

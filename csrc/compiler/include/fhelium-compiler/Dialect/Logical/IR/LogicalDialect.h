@@ -21,12 +21,12 @@ void randomEffects(mlir::Operation* op,
                    llvm::SmallVectorImpl<mlir::SideEffects::EffectInstance<
                        mlir::MemoryEffects::Effect>>& effects);
 
-/// How a managed join aligns two materialized operands to one depth and
-/// actual scale. `modSwitch` moves operand `adjusted` to `target`. `scale`
-/// optionally moves the other operand to `target` (`switchOther`, equal
-/// depths) and operand `adjusted` to `target - 1` (`preSwitch`), multiplies
-/// it by the integer `multiplier`, rescales it to `target` and records
-/// `scale`.
+/// How a managed join aligns two materialized operands to one chain basis
+/// and actual scale; `target` is a position on the module chain.
+/// `modSwitch` moves operand `adjusted` to `target`. `scale` optionally moves
+/// the other operand to `target` (`switchOther`, equal positions) and
+/// operand `adjusted` to `target + 1` (`preSwitch`), multiplies it by the
+/// integer `multiplier`, rescales it to `target` and records `scale`.
 struct Alignment {
   enum class Kind { none, modSwitch, scale };
   Kind kind = Kind::none;
@@ -38,11 +38,12 @@ struct Alignment {
   llvm::APInt multiplier;
 };
 /// The alignment of `lhs` and `rhs`; `error` describes a failure. With
-/// `depthOnly` (ciphertext products) only the depths are aligned: the operand
-/// with the lower depth is ModSwitched to the other's depth, and `scale` is
+/// `basesOnly` (ciphertext products) only the bases are aligned: the operand
+/// earlier on the chain is ModSwitched to the other's basis, and `scale` is
 /// its scale after the switch.
-mlir::FailureOr<Alignment> planAlignment(ckks::CiphertextType lhs,
+mlir::FailureOr<Alignment> planAlignment(const ckks::Parameters& parameters,
+                                         ckks::CiphertextType lhs,
                                          ckks::CiphertextType rhs,
                                          std::string& error,
-                                         bool depthOnly = false);
+                                         bool basesOnly = false);
 }  // namespace fhelium::logical

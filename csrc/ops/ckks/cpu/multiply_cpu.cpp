@@ -15,13 +15,13 @@ void multiply_two_component_loop(
     const fhelium::ckks::TwoComponentMultiplyInputs& inputs,
     const fhelium::ckks::ThreeComponentMultiplyOutput& output,
     const torch::Tensor& params) {
-  const scalar_t* lhs0 = inputs.lhs0.data_ptr<scalar_t>();
-  const scalar_t* lhs1 = inputs.lhs1.data_ptr<scalar_t>();
-  const scalar_t* rhs0 = inputs.rhs0.data_ptr<scalar_t>();
-  const scalar_t* rhs1 = inputs.rhs1.data_ptr<scalar_t>();
-  scalar_t* d0 = output.d0.data_ptr<scalar_t>();
-  scalar_t* d1 = output.d1.data_ptr<scalar_t>();
-  scalar_t* d2 = output.d2.data_ptr<scalar_t>();
+  const scalar_t* lhs0 = inputs.lhs0.data<scalar_t>();
+  const scalar_t* lhs1 = inputs.lhs1.data<scalar_t>();
+  const scalar_t* rhs0 = inputs.rhs0.data<scalar_t>();
+  const scalar_t* rhs1 = inputs.rhs1.data<scalar_t>();
+  scalar_t* d0 = output.d0.data<scalar_t>();
+  scalar_t* d1 = output.d1.data<scalar_t>();
+  scalar_t* d2 = output.d2.data<scalar_t>();
   const scalar_t* parameters = params.data_ptr<scalar_t>();
   const int64_t batches = inputs.lhs0.size(0);
   const int64_t limbs = inputs.lhs0.size(1);
@@ -40,19 +40,19 @@ void multiply_two_component_loop(
           const int64_t limb = batch_limb % limbs;
           const int64_t batch = batch_limb / limbs;
           const int64_t coefficient = index - batch_limb * coefficients;
-          const int64_t lhs0_offset = batch * inputs.lhs0.stride(0) +
+          const int64_t lhs0_offset = inputs.lhs0.batch_offset(batch) +
                                       limb * inputs.lhs0.stride(1) +
                                       coefficient * inputs.lhs0.stride(2);
-          const int64_t lhs1_offset = batch * inputs.lhs1.stride(0) +
+          const int64_t lhs1_offset = inputs.lhs1.batch_offset(batch) +
                                       limb * inputs.lhs1.stride(1) +
                                       coefficient * inputs.lhs1.stride(2);
-          const int64_t rhs0_offset = batch * inputs.rhs0.stride(0) +
+          const int64_t rhs0_offset = inputs.rhs0.batch_offset(batch) +
                                       limb * inputs.rhs0.stride(1) +
                                       coefficient * inputs.rhs0.stride(2);
-          const int64_t rhs1_offset = batch * inputs.rhs1.stride(0) +
+          const int64_t rhs1_offset = inputs.rhs1.batch_offset(batch) +
                                       limb * inputs.rhs1.stride(1) +
                                       coefficient * inputs.rhs1.stride(2);
-          const int64_t out_offset = batch * output.d0.stride(0) +
+          const int64_t out_offset = output.d0.batch_offset(batch) +
                                      limb * output.d0.stride(1) +
                                      coefficient * output.d0.stride(2);
           const auto constants = fhelium::cpu::load_constants(

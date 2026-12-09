@@ -84,7 +84,23 @@ Compiled functions register their execution storage, the shared per-device arena
 
 ## 5. Stream tiles through reusable buffers
 
-For real host-to-device overlap, prepare pinned host copies with `fhelium.runtime.pin_value_tree`; pageable memory may require staging and does not provide fully asynchronous transfer. Keep value state stable across host and device copies: a tile at a different depth, prime layout, or rotation step needs a different signature or buffer.
+Pinned host storage supports asynchronous host-to-device transfer. Choose its allocator according to how long the host copy remains alive:
+
+| Lifetime | Interface | Allocation and release on CUDA |
+| --- | --- | --- |
+| Weights, keys or staging buffers reused across many calls | `pin_value_tree(value)` or `ReusableValueBuffer.like(value, device="cpu", pin_memory=True)` | Allocates each tensor's required storage extent directly. Releasing the last storage reference calls `cudaFreeHost` and synchronizes device work. |
+| Values pinned and released frequently | `value.pin_memory()` or Residency placement at `PINNED_HOST` | Uses PyTorch's caching host allocator, as `torch.Tensor.pin_memory()` does. Released blocks remain available for subsequent allocations; the cache can retain more bytes than the live values. |
+
+Prepare persistent host tiles once with `pin_value_tree`, then feed them into `DoubleBuffer` for repeated device transfers. Release those host trees after the workload's device work has completed. For request-local host copies or repeated Residency evictions, use the caching path so each release can return storage to the pool.
+
+```python
+from fhelium.runtime import pin_value_tree
+
+host_weights = pin_value_tree(prepared_weights)  # retained across requests
+host_request = ciphertext.pin_memory()          # transient host copy
+```
+
+Keep value state stable across host and device copies: a tile at a different level, prime layout, or rotation step needs a different signature or buffer. Pageable memory may require staging and does not provide fully asynchronous transfer.
 
 The double-buffer schedule is
 

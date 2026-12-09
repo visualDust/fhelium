@@ -118,28 +118,17 @@ struct Header {
   uint64_t data_offset = 0;  // file offset of the data section
 };
 
-Header read_header(std::ifstream& file, const std::string& path) {
-  uint8_t length_bytes[8];
-  file.read(reinterpret_cast<char*>(length_bytes), 8);
-  TORCH_CHECK_VALUE(file.good(), "Container ", path, " has no header");
-  uint64_t length = 0;
-  for (int i = 7; i >= 0; --i) length = (length << 8) | length_bytes[i];
-  file.seekg(0, std::ios::end);
-  const auto size = static_cast<uint64_t>(file.tellg());
-  TORCH_CHECK_VALUE(length <= size - 8,
-                    "Container ",
-                    path,
-                    " declares a header longer than the file");
-  file.seekg(8);
-  std::string text(length, '\0');
-  file.read(text.data(), static_cast<std::streamsize>(length));
-  TORCH_CHECK_VALUE(file.good(), "Container ", path, " header is truncated");
+// Parses the header JSON `text` of a container named `path` whose data
+// section starts at `data_offset` and holds `data_size` bytes.
+Header parse_header(const std::string& text,
+                    const std::string& path,
+                    uint64_t data_offset,
+                    uint64_t data_size) {
   Header header;
   auto parsed = nlohmann::json::parse(text, nullptr, false);
   TORCH_CHECK_VALUE(
       parsed.is_object(), "Container ", path, " header is not a JSON object");
-  header.data_offset = 8 + length;
-  const auto data_size = size - header.data_offset;
+  header.data_offset = data_offset;
   for (auto& [name, item] : parsed.items()) {
     if (name == "__metadata__") {
       TORCH_CHECK_VALUE(item.is_object(), "Container metadata is not a map");
@@ -172,6 +161,120 @@ Header read_header(std::ifstream& file, const std::string& path) {
     header.tensors[name] = std::move(item);
   }
   return header;
+}
+
+uint64_t header_length(const uint8_t* bytes) {
+  uint64_t length = 0;
+  for (int i = 7; i >= 0; --i) length = (length << 8) | bytes[i];
+  return length;
+}
+
+Header read_header(std::ifstream& file, const std::string& path) {
+  uint8_t length_bytes[8];
+  file.read(reinterpret_cast<char*>(length_bytes), 8);
+  TORCH_CHECK_VALUE(file.good(), "Container ", path, " has no header");
+  const auto length = header_length(length_bytes);
+  file.seekg(0, std::ios::end);
+  const auto size = static_cast<uint64_t>(file.tellg());
+  TORCH_CHECK_VALUE(length <= size - 8,
+                    "Container ",
+                    path,
+                    " declares a header longer than the file");
+  file.seekg(8);
+  std::string text(length, '\0');
+  file.read(text.data(), static_cast<std::streamsize>(length));
+  TORCH_CHECK_VALUE(file.good(), "Container ", path, " header is truncated");
+  return parse_header(text, path, 8 + length, size - 8 - length);
+}
+
+// The tensors of `header` as views of `data`, the data section on its
+// device, in file order.
+Container container_views(Header header, const at::Tensor& data) {
+  Container container;
+  container.metadata = std::move(header.metadata);
+  std::vector<std::pair<uint64_t, std::string>> order;
+  for (const auto& [name, item] : header.tensors.items())
+    order.emplace_back(item.at("data_offsets").at(0).get<uint64_t>(), name);
+  std::sort(order.begin(), order.end());
+  for (const auto& [begin, name] : order) {
+    const auto& item = header.tensors.at(name);
+    const auto type = scalar_type_of(item.at("dtype").get<std::string>());
+    std::vector<int64_t> shape;
+    for (const auto& extent : item.at("shape"))
+      shape.push_back(extent.get<int64_t>());
+    const auto end = item.at("data_offsets").at(1).get<int64_t>();
+    const auto element = static_cast<int64_t>(c10::elementSize(type));
+    TORCH_CHECK_VALUE(begin % element == 0,
+                      "Container tensor ",
+                      name,
+                      " is not aligned to its element size");
+    auto bytes = data.narrow(
+        0, static_cast<int64_t>(begin), end - static_cast<int64_t>(begin));
+    container.tensors.emplace_back(name, bytes.view(type).view(shape));
+  }
+  return container;
+}
+
+// The padded header JSON and the host tensors in file order of a container
+// holding `tensors` and `metadata`.
+std::pair<std::string, std::vector<std::pair<std::string, at::Tensor>>> layout(
+    const std::vector<std::pair<std::string, at::Tensor>>& tensors,
+    const std::map<std::string, std::string>& metadata) {
+  std::vector<std::pair<std::string, at::Tensor>> ordered;
+  for (const auto& [name, tensor] : tensors) {
+    TORCH_CHECK_VALUE(name != "__metadata__",
+                      "__metadata__ is not a tensor name");
+    TORCH_CHECK_VALUE(tensor.layout() == c10::kStrided,
+                      "Container tensor ",
+                      name,
+                      " is not strided");
+    dtype_of(tensor.scalar_type());
+    ordered.emplace_back(name, tensor.detach().cpu().contiguous());
+  }
+  std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
+    const auto ra = dtype_of(a.second.scalar_type()).rank;
+    const auto rb = dtype_of(b.second.scalar_type()).rank;
+    return ra != rb ? ra > rb : a.first < b.first;
+  });
+  for (size_t i = 1; i < ordered.size(); ++i)
+    TORCH_CHECK_VALUE(ordered[i].first != ordered[i - 1].first,
+                      "Container tensor name ",
+                      ordered[i].first,
+                      " repeats");
+  std::string header = "{";
+  if (!metadata.empty()) {
+    header += "\"__metadata__\":{";
+    bool first = true;
+    for (const auto& [key, value] : metadata) {
+      if (!first) header.push_back(',');
+      first = false;
+      append_string(header, key);
+      header.push_back(':');
+      append_string(header, value);
+    }
+    header += "}";
+  }
+  uint64_t offset = 0;
+  bool first = metadata.empty();
+  for (const auto& [name, tensor] : ordered) {
+    if (!first) header.push_back(',');
+    first = false;
+    append_string(header, name);
+    header += ":{\"dtype\":";
+    append_string(header, dtype_of(tensor.scalar_type()).name);
+    header += ",\"shape\":[";
+    for (int64_t d = 0; d < tensor.dim(); ++d) {
+      if (d) header.push_back(',');
+      header += std::to_string(tensor.size(d));
+    }
+    const auto bytes = static_cast<uint64_t>(tensor.nbytes());
+    header += "],\"data_offsets\":[" + std::to_string(offset) + "," +
+              std::to_string(offset + bytes) + "]}";
+    offset += bytes;
+  }
+  header.push_back('}');
+  header.append((8 - header.size() % 8) % 8, ' ');
+  return {std::move(header), std::move(ordered)};
 }
 
 // SHA-256 (FIPS 180-4).
@@ -306,60 +409,7 @@ void save_container(
                     "Container file ",
                     path,
                     " exists");
-  std::vector<std::pair<std::string, at::Tensor>> ordered;
-  for (const auto& [name, tensor] : tensors) {
-    TORCH_CHECK_VALUE(name != "__metadata__",
-                      "__metadata__ is not a tensor name");
-    TORCH_CHECK_VALUE(tensor.layout() == c10::kStrided,
-                      "Container tensor ",
-                      name,
-                      " is not strided");
-    dtype_of(tensor.scalar_type());
-    ordered.emplace_back(name, tensor.detach().cpu().contiguous());
-  }
-  std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
-    const auto ra = dtype_of(a.second.scalar_type()).rank;
-    const auto rb = dtype_of(b.second.scalar_type()).rank;
-    return ra != rb ? ra > rb : a.first < b.first;
-  });
-  for (size_t i = 1; i < ordered.size(); ++i)
-    TORCH_CHECK_VALUE(ordered[i].first != ordered[i - 1].first,
-                      "Container tensor name ",
-                      ordered[i].first,
-                      " repeats");
-  std::string header = "{";
-  if (!metadata.empty()) {
-    header += "\"__metadata__\":{";
-    bool first = true;
-    for (const auto& [key, value] : metadata) {
-      if (!first) header.push_back(',');
-      first = false;
-      append_string(header, key);
-      header.push_back(':');
-      append_string(header, value);
-    }
-    header += "}";
-  }
-  uint64_t offset = 0;
-  bool first = metadata.empty();
-  for (const auto& [name, tensor] : ordered) {
-    if (!first) header.push_back(',');
-    first = false;
-    append_string(header, name);
-    header += ":{\"dtype\":";
-    append_string(header, dtype_of(tensor.scalar_type()).name);
-    header += ",\"shape\":[";
-    for (int64_t d = 0; d < tensor.dim(); ++d) {
-      if (d) header.push_back(',');
-      header += std::to_string(tensor.size(d));
-    }
-    const auto bytes = static_cast<uint64_t>(tensor.nbytes());
-    header += "],\"data_offsets\":[" + std::to_string(offset) + "," +
-              std::to_string(offset + bytes) + "]}";
-    offset += bytes;
-  }
-  header.push_back('}');
-  header.append((8 - header.size() % 8) % 8, ' ');
+  const auto [header, ordered] = layout(tensors, metadata);
 
   const auto temporary = temporary_name(destination);
   {
@@ -408,29 +458,51 @@ Container load_container(const std::string& path, const c10::Device& device) {
   TORCH_CHECK_VALUE(
       file.good() || size == 0, "Container ", path, " data is truncated");
   if (!device.is_cpu()) data = data.to(device);
-  Container container;
-  container.metadata = std::move(header.metadata);
-  std::vector<std::pair<uint64_t, std::string>> order;
-  for (const auto& [name, item] : header.tensors.items())
-    order.emplace_back(item.at("data_offsets").at(0).get<uint64_t>(), name);
-  std::sort(order.begin(), order.end());
-  for (const auto& [begin, name] : order) {
-    const auto& item = header.tensors.at(name);
-    const auto type = scalar_type_of(item.at("dtype").get<std::string>());
-    std::vector<int64_t> shape;
-    for (const auto& extent : item.at("shape"))
-      shape.push_back(extent.get<int64_t>());
-    const auto end = item.at("data_offsets").at(1).get<int64_t>();
-    const auto element = static_cast<int64_t>(c10::elementSize(type));
-    TORCH_CHECK_VALUE(begin % element == 0,
-                      "Container tensor ",
-                      name,
-                      " is not aligned to its element size");
-    auto bytes = data.narrow(
-        0, static_cast<int64_t>(begin), end - static_cast<int64_t>(begin));
-    container.tensors.emplace_back(name, bytes.view(type).view(shape));
+  return container_views(std::move(header), data);
+}
+
+at::Tensor encode_container(
+    const std::vector<std::pair<std::string, at::Tensor>>& tensors,
+    const std::map<std::string, std::string>& metadata) {
+  const auto [header, ordered] = layout(tensors, metadata);
+  int64_t size = 8 + static_cast<int64_t>(header.size());
+  for (const auto& [name, tensor] : ordered)
+    size += static_cast<int64_t>(tensor.nbytes());
+  auto bytes = at::empty({size}, at::TensorOptions().dtype(at::kByte));
+  auto* out = static_cast<uint8_t*>(bytes.data_ptr());
+  for (int i = 0; i < 8; ++i)
+    out[i] = static_cast<uint8_t>(uint64_t(header.size()) >> (8 * i));
+  std::memcpy(out + 8, header.data(), header.size());
+  auto* cursor = out + 8 + header.size();
+  for (const auto& [name, tensor] : ordered) {
+    std::memcpy(cursor, tensor.const_data_ptr(), tensor.nbytes());
+    cursor += tensor.nbytes();
   }
-  return container;
+  return bytes;
+}
+
+Container decode_container(const at::Tensor& bytes, const c10::Device& device) {
+  TORCH_CHECK_VALUE(bytes.device().is_cpu() &&
+                        bytes.scalar_type() == at::kByte && bytes.dim() == 1,
+                    "Container bytes are a one-dimensional CPU uint8 Tensor");
+  const auto data = bytes.contiguous();
+  const auto size = static_cast<uint64_t>(data.numel());
+  const auto* in = static_cast<const uint8_t*>(data.const_data_ptr());
+  TORCH_CHECK_VALUE(size >= 8, "Container bytes have no header");
+  const auto length = header_length(in);
+  TORCH_CHECK_VALUE(length <= size - 8,
+                    "Container bytes declare a header longer than the data");
+  auto header =
+      parse_header(std::string(reinterpret_cast<const char*>(in + 8), length),
+                   "bytes",
+                   8 + length,
+                   size - 8 - length);
+  auto section = data.narrow(0,
+                             static_cast<int64_t>(8 + length),
+                             static_cast<int64_t>(size - 8 - length))
+                     .clone();
+  if (!device.is_cpu()) section = section.to(device);
+  return container_views(std::move(header), section);
 }
 
 std::pair<std::map<std::string, std::string>, std::string>

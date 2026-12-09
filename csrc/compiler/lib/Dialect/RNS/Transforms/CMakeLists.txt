@@ -11,6 +11,8 @@ add_mlir_dialect_library(
   FHEliumRNSDialect
   FHEliumNTTDialect
   FHEliumCKKSDialect
+  FHEliumCostGraph
   MLIRFuncDialect
+  MLIRAnalysis
   MLIRIR
   MLIRPass)

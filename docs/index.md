@@ -2,9 +2,19 @@
 layout: home
 ---
 
+<script setup lang="ts">
+import HomeGallery from './.vitepress/theme/components/HomeGallery.vue'
+</script>
+
 <HomeHero />
 
 <InstallCommand />
+
+## Example applications
+
+<HomeGallery />
+
+<p class="home-gallery-more"><a href="/gallery/">View all</a></p>
 
 ## Use FHElium with agents
 
@@ -28,7 +38,7 @@ The Compile, Deploy, and Serve snippets reuse the Engine, keys, and ciphertext f
 
 ## Just-in-time optimization
 
-`fhelium.compile` captures the compute flow and optimizes it at runtime: one encrypted matrix-vector product takes 3.49 ms instead of 5.20 ms in eager execution.
+FHElium compiles your application as it runs, so it gets faster the more it runs.
 
 <HomeCompileTimeline />
 

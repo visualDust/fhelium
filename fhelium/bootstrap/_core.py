@@ -21,6 +21,7 @@ from fhelium.values import (
 from fhelium.algorithms._arithmetic import Arithmetic
 from fhelium.algorithms.linear._execution import (
     _apply_linear_transform,
+    _rotate_bound_path,
 )
 
 
@@ -48,7 +49,9 @@ class _CoreMaterials:
     relinearization_keys: dict[int, RelinearizationKey] = field(
         default_factory=dict
     )
-    conjugation_keys: dict[int, ConjugationKey] = field(default_factory=dict)
+    conjugation_keys: dict[tuple[int, ...], ConjugationKey] = field(
+        default_factory=dict
+    )
     explicit_relinearization_keys: dict[int, RelinearizationKey] = field(
         default_factory=dict
     )
@@ -116,9 +119,44 @@ class _CoreAlgorithm:
             self.engine,
             coordinate,
             plan=self.plan,
-            target_depth=self.plan.raise_target_depth,
+            basis=self.plan.raise_basis,
             keys=keys,
         )
+
+    def sub_sum(self, ops, value, keys, materials, prepare):
+        r"""Return $\sum_{j<S/n}\operatorname{Rot}_{jn}(x)$ by $x\leftarrow x+\operatorname{Rot}_r(x)$ over ``sub_sum_steps``."""
+        steps = self.plan.sub_sum_steps
+        binding = (-1, "sub_sum", ops.level(value))
+        if prepare:
+            from fhelium.bootstrap._keys import _select_rotation_paths
+
+            selected = _select_rotation_paths(
+                self.engine,
+                keys,
+                ops.level(value),
+                steps,
+                "independent",
+                value.device,
+                direct_steps=steps,
+            )
+            if selected is None:
+                raise ValueError(
+                    f"Missing SubSum rotation keys for Q basis {list(value.prime_ids)}: {steps}"
+                )
+            materials.rotation_paths[binding] = selected
+        paths = materials.rotation_paths[binding]
+        for step in steps:
+            value = self.engine.add(
+                value,
+                _rotate_bound_path(
+                    self.engine,
+                    value,
+                    step,
+                    rotation_paths=paths,
+                    basis_conversion=ops.basis_conversion,
+                ),
+            )
+        return value
 
     def _linear(self, ops, stages, plan, value, keys, materials, prepare):
         return _apply_linear_transform(
@@ -144,13 +182,13 @@ class _CoreAlgorithm:
             materials,
             prepare,
         )
-        if not self.plan.normalization_depths:
+        if not self.plan.normalization_levels:
             return transformed
         return ops.multiply_scalar(transformed, self.plan.normalization_factor)
 
     def _conjugation_key(self, value, keys, materials, prepare):
         if not prepare:
-            return materials.conjugation_keys[value.depth]
+            return materials.conjugation_keys[value.prime_ids]
         assert keys is not None
         if keys is self.engine.keys:
             key = self.engine._evaluation_key(
@@ -160,15 +198,15 @@ class _CoreAlgorithm:
             key = keys.select_conjugation(
                 q_prime_ids=value.prime_ids,
                 p_prime_ids=None,
-                ring_dimension=self.engine.config.N,
+                ring_dimension=self.engine.parameters.ring.N,
                 dtype=value.data.dtype,
                 device=value.device,
             )
         if key is None:
             raise ValueError(
-                f"Missing conjugation key covering depth {value.depth}"
+                f"Missing conjugation key covering Q basis {list(value.prime_ids)}"
             )
-        materials.conjugation_keys[value.depth] = key
+        materials.conjugation_keys[value.prime_ids] = key
         return key
 
     def split(self, ops, value, keys, materials, prepare):
@@ -206,7 +244,7 @@ class _CoreAlgorithm:
         if imaginary is None:
             return real
         imaginary = ops.multiply_by_monomial(imaginary, self.engine.num_slots)
-        real, imaginary = ops.align_depths(real, imaginary)
+        real, imaginary = ops.align_levels(real, imaginary)
         return self.engine.add(real, imaginary)
 
     def slots_to_coeffs(self, ops, value, keys, materials, prepare):
@@ -245,10 +283,10 @@ class _CoreAlgorithm:
         plan = self.plan
         if (
             coordinate.scale != plan.input_scale
-            or coordinate.depth != plan.source_depth
+            or coordinate.prime_ids != plan.source_basis
         ):
             raise ValueError(
-                "Bootstrap core input must use the plan's source depth and input scale"
+                "Bootstrap core input must use the plan's source basis and input scale"
             )
         keys, prepare = evaluation_keys, prepare_materials
         ops = self.arithmetic(materials, prepare_materials=prepare)
@@ -258,6 +296,8 @@ class _CoreAlgorithm:
             )
         raised = self.raise_modulus(coordinate, materials.raise_keys)
         del coordinate
+        if plan.sub_sum_steps:
+            raised = self.sub_sum(ops, raised, keys, materials, prepare)
         value = self.coeffs_to_slots(ops, raised, keys, materials, prepare)
         del raised
         real, imaginary = self.split(ops, value, keys, materials, prepare)
@@ -273,20 +313,21 @@ class _CoreAlgorithm:
 def _entry(engine: Engine, plan, value: Ciphertext) -> tuple[Ciphertext, float]:
     """Move an input to the source basis and reinterpret it at the input scale.
 
-    An earlier depth reaches ``source_depth`` through ``mod_switch_to_depth``.
+    An input earlier on the chain reaches ``source_basis`` through ``mod_switch``.
     An input at actual scale $\\Delta_b$ is then multiplied by the integer
     $k=\\max(1,\\operatorname{round}(\\Delta_0/\\Delta_b))$, which keeps
-    depth and enlarges the message coordinate $km/q_b$ relative to EvalMod
+    the basis and enlarges the message coordinate $km/q_b$ relative to EvalMod
     error. The returned ratio $k\\Delta_b/\\Delta_0$ restores the message
     after the refresh.
     """
-    if value.depth > plan.source_depth:
+    chain = engine.parameters.chain
+    if chain.level(value.prime_ids) < chain.level(plan.source_basis):
         raise ValueError(
-            f"Bootstrap input depth {value.depth} exceeds the plan source depth "
-            f"{plan.source_depth}"
+            f"Bootstrap input basis {list(value.prime_ids)} follows the plan "
+            f"source basis {list(plan.source_basis)} on the chain"
         )
-    if value.depth != plan.source_depth:
-        value = engine.mod_switch_to_depth(value, plan.source_depth)
+    if value.prime_ids != plan.source_basis:
+        value = engine.mod_switch(value, plan.source_basis)
     lift = max(1, round(plan.input_scale / value.scale))
     if lift > 1:
         value = engine.multiply_integer_scalar(value, lift)
@@ -297,8 +338,10 @@ def _entry(engine: Engine, plan, value: Ciphertext) -> tuple[Ciphertext, float]:
 class PreparedBootstrap:
     """Caller-owned encoded constants, diagonals and selected keys for one plan.
 
-    :func:`fhelium.bootstrap.prepare` creates it for one input signature and
-    device. Calling it refreshes an input without encoding or key selection, so
+    :func:`fhelium.bootstrap.prepare` creates it for one input state (Q basis,
+    scale, components, limb and ring extents, dtype) and device; any batch
+    shape in that state shares the materials, which broadcast over the batch.
+    Calling it refreshes an input without encoding or key selection, so
     Eager execution, ``fhelium.compile`` capture and CUDA Graph replay read only
     the prepared materials. Drop the object, or call :meth:`close` after
     closing Graphs that use it, to release them.
@@ -351,9 +394,10 @@ class PreparedBootstrap:
             return cast(Ciphertext, captured)
         expected = self.input_signature
         data = dict(expected.tensors)["data"]
+        shape = value.data.shape
         if (
             any(getattr(value, key) != item for key, item in expected.metadata)
-            or tuple(value.data.shape) != data.shape
+            or (shape[0], *shape[-2:]) != (data.shape[0], *data.shape[-2:])
             or value.data.dtype != data.dtype
             or value.device != self.device
         ):
@@ -363,7 +407,7 @@ class PreparedBootstrap:
         return self.refresh(value)
 
     def refresh(self, value: Ciphertext) -> Ciphertext:
-        """Refresh ``value`` without the signature check: entry to the source depth and input scale, the core algorithm, and restoration of the entry ratio."""
+        """Refresh ``value`` without the signature check: entry to the source basis and input scale, the core algorithm, and restoration of the entry ratio."""
         algorithm, materials = self._algorithm, self._materials
         assert algorithm is not None and materials is not None
         engine = algorithm.engine

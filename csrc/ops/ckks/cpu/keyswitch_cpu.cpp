@@ -2,6 +2,7 @@
 #include <ATen/MemoryOverlap.h>
 #include <ATen/Parallel.h>
 #include <c10/util/SmallVector.h>
+#include <fhelium/rns.h>
 #include <torch/torch.h>
 
 #include <algorithm>
@@ -357,14 +358,20 @@ void keyswitch_moddown_qp_to_q_out(
     const std::optional<at::Tensor>& moddown_half,
     c10::string_view rounding,
     at::Tensor& out,
-    const std::optional<at::Tensor>&) {
+    const std::optional<at::Tensor>&,
+    const std::optional<at::Tensor>& addend) {
+  auto result = addend.has_value() ? at::empty_like(out) : out;
   ::keyswitch_moddown_cpu(q_residues,
                           p_residues,
                           moddown_p_drop_inverses_montgomery,
                           rns_params,
                           moddown_half,
                           std::string(rounding),
-                          out);
+                          result);
+  if (addend.has_value()) {
+    fhelium::rns::add_standard_out(
+        *addend, result, rns_params.narrow(1, 0, out.size(-2)), out);
+  }
 }
 
 void keyswitch_accumulate_digit_products_(

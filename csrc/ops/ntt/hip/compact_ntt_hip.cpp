@@ -77,7 +77,9 @@ void forward_ntt_montgomery_compact_keyswitch_accumulate_(
     at::Tensor& accumulator0_qp,
     at::Tensor& accumulator1_qp,
     int64_t key_row_start,
-    int64_t key_p_row_start) {
+    int64_t key_p_row_start,
+    int64_t skip_row_start,
+    int64_t skip_row_count) {
   // coefficient_digit_qp is disposable scratch with coefficient/Montgomery
   // input [*batch, QP limb, N]; its NTT values are consumed by the final pass.
   validate(coefficient_digit_qp, forward_twiddles, rns_params);
@@ -88,7 +90,9 @@ void forward_ntt_montgomery_compact_keyswitch_accumulate_(
                                                accumulator0_qp,
                                                accumulator1_qp,
                                                key_row_start,
-                                               key_p_row_start);
+                                               key_p_row_start,
+                                               skip_row_start,
+                                               skip_row_count);
 }
 
 void inverse_ntt_montgomery_compact_(at::Tensor& montgomery_residues,

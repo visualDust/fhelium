@@ -10,6 +10,7 @@ add_mlir_public_c_api_library(
   FHEliumExecIncGen
   LINK_LIBS
   PUBLIC
+  FHEliumCost
   FHEliumExecDialect
   MLIRIR
   MLIRParser

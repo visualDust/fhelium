@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 
 //! Modular arithmetic, representation conversion, and basis conversion on RNS
 //! residue Tensors.
@@ -16,9 +17,13 @@
 //! modulo the prime $q_j$ described by column $j$ of `rns_params` (row layout
 //! in `fhelium/rns_parameters.h`), and the final axis holds polynomial
 //! coefficients or NTT evaluations. Arithmetic functions preserve that domain.
-//! Implementations view `*batch` as one axis without copying, and they
-//! broadcast neither the limb axis nor the final axis. All Tensors of one call
-//! have one integral dtype (int32 or int64 residues) and one device.
+//! Two-operand elementwise functions broadcast batch shapes as in
+//! `torch.broadcast_shapes`: right-aligned, with missing or size-one axes
+//! repeated, and the result has the broadcast batch shape. Repeated operand
+//! elements are read in place; out and in-place forms write an output of the
+//! result shape. Other functions view `*batch` as one axis without copying. No
+//! function broadcasts the limb axis or the final axis. All Tensors of one
+//! call have one integral dtype (int32 or int64 residues) and one device.
 //!
 //! A standard residue represents $x$ directly; a Montgomery residue represents
 //! $x$ by $xR \bmod q_j$ with the Montgomery radix $R$ of `rns_params`.
@@ -39,61 +44,145 @@ namespace fhelium::rns {
 ///
 /// Computes $c_j = a_j b_j R^{-1} \bmod q_j$ in the lazy range. With both
 /// operands in Montgomery form, the result is the Montgomery form of the
-/// product. `rhs` has the shape of `lhs` or a batch extent of one, which is
-/// broadcast over the batch of `lhs`. The result has the shape of `lhs`.
+/// product. The batch shapes of `lhs` and `rhs` broadcast.
 FHELIUM_API at::Tensor montgomery_mul(const at::Tensor& lhs,
                                       const at::Tensor& rhs,
                                       const at::Tensor& rns_params);
 
 /// Out form of `montgomery_mul`; writes the product into `out`, which has the
-/// shape of `lhs`.
+/// result shape.
 FHELIUM_API void montgomery_mul_out(const at::Tensor& lhs,
                                     const at::Tensor& rhs,
                                     const at::Tensor& rns_params,
                                     at::Tensor& out);
 
-/// Evaluates the weighted sum $\sum_t c_t p_t$ of ciphertext and plaintext
-/// terms.
+/// Evaluates the weighted sum $y = \sum_t c_t \tilde p_t R^{-1} \bmod q_j$ of
+/// ciphertext and plaintext terms.
 ///
 /// `ciphertexts` and `plaintexts` are non-empty lists of equal length. Every
-/// ciphertext has shape `[component, *batch, limb, index]`, and every plaintext
-/// has shape `[*batch, limb, index]` and is broadcast over the component axis.
-/// For every component, batch element, limb, and index, the function computes
-/// $\sum_t c_t p_t R^{-1} \bmod q_j$ and returns it in the reduced range with
-/// the shape of `ciphertexts[0]`. Implementations may fuse the term loop.
-FHELIUM_API at::Tensor montgomery_weighted_sum(at::TensorList ciphertexts,
-                                               at::TensorList plaintexts,
-                                               const at::Tensor& rns_params);
+/// ciphertext has shape `[component, *batch, limb, N]` with power-of-two $N$
+/// and residues in $[0, 2q_j)$. Plaintext $t$ is stored as `[*batch, limb, U]`
+/// and broadcast over the component axis; $\tilde p_t$ is its expansion to $N$
+/// entries under `layouts[t]`:
+///
+/// - `dense` ($U = N$): $\tilde p[i] = p[i]$;
+/// - `cyclic`: $\tilde p[i] = p[i \bmod U]$;
+/// - `contiguous`: $\tilde p[i] = p[\lfloor iU/N \rfloor]$;
+/// - `strided_sparse`: $\tilde p[i] = p[iU/N]$ when $N/U$ divides $i$, and
+///   otherwise the per-batch, per-limb implicit value.
+///
+/// `layouts` holds one entry per plaintext, one entry shared by all
+/// plaintexts, or no entry for dense plaintexts. `implicit` holds one
+/// `[*batch, limb]` Tensor per strided-sparse plaintext in plaintext order.
+/// Compressed $U$ is a power of two below $N$. The result has the shape of
+/// `ciphertexts[0]` and reduced residues.
+FHELIUM_API at::Tensor montgomery_weighted_sum(
+    at::TensorList ciphertexts,
+    at::TensorList plaintexts,
+    c10::ArrayRef<std::string> layouts,
+    at::TensorList implicit,
+    const at::Tensor& rns_params);
 
 /// Out form of `montgomery_weighted_sum`; `out` has the shape, dtype and
 /// device of `ciphertexts[0]` and is disjoint from every term.
 FHELIUM_API void montgomery_weighted_sum_out(at::TensorList ciphertexts,
                                              at::TensorList plaintexts,
+                                             c10::ArrayRef<std::string> layouts,
+                                             at::TensorList implicit,
                                              const at::Tensor& rns_params,
                                              at::Tensor& out);
 
 /// Evaluates `group_count` weighted sums that share one list of ciphertext
-/// terms.
+/// terms: $y_g = \sum_t c_t \tilde p_{g,t} R^{-1} \bmod q_j$.
 ///
 /// `plaintexts` is a row-major matrix of `group_count` groups with one
 /// plaintext per ciphertext: group $g$ uses `plaintexts[g * T + t]` for term
-/// $t$, where $T$ is the number of ciphertexts. The result has shape
-/// `[component, group, *batch, limb, index]` with `out[:, g] =
-/// montgomery_weighted_sum(ciphertexts, plaintexts[g*T : (g+1)*T])`. Groups are
-/// evaluated in matrix order.
-FHELIUM_API at::Tensor montgomery_weighted_sums(at::TensorList ciphertexts,
-                                                at::TensorList plaintexts,
-                                                int64_t group_count,
-                                                const at::Tensor& rns_params);
+/// $t$, where $T$ is the number of ciphertexts. `layouts` and `implicit`
+/// describe the plaintexts in this order as in `montgomery_weighted_sum`.
+/// The result has shape `[component, group, *batch, limb, N]` with
+/// `out[:, g]` the weighted sum of group $g$.
+FHELIUM_API at::Tensor montgomery_weighted_sums(
+    at::TensorList ciphertexts,
+    at::TensorList plaintexts,
+    c10::ArrayRef<std::string> layouts,
+    at::TensorList implicit,
+    int64_t group_count,
+    const at::Tensor& rns_params);
 
 /// Output form of `montgomery_weighted_sums`; `out` is contiguous with shape
 /// `[component, group, *rest]` of the ciphertext terms and their dtype and
 /// device.
-FHELIUM_API void montgomery_weighted_sums_out(at::TensorList ciphertexts,
-                                              at::TensorList plaintexts,
-                                              int64_t group_count,
-                                              const at::Tensor& rns_params,
-                                              at::Tensor& out);
+FHELIUM_API void montgomery_weighted_sums_out(
+    at::TensorList ciphertexts,
+    at::TensorList plaintexts,
+    c10::ArrayRef<std::string> layouts,
+    at::TensorList implicit,
+    int64_t group_count,
+    const at::Tensor& rns_params,
+    at::Tensor& out);
+
+/// Evaluates `montgomery_weighted_sums` for plaintexts stored in one Tensor.
+///
+/// `plaintexts` has shape `[group, term, *batch, limb, U]`: item `[g, t]` is
+/// the plaintext of group $g$ and term $t$ under the shared `layout`, read in
+/// place at the strides of the two leading axes. `implicit` holds the
+/// `[group, term, *batch, limb]` implicit values of a `strided_sparse`
+/// layout. The result has shape `[component, group, *batch, limb, N]`.
+FHELIUM_API at::Tensor montgomery_weighted_sums_stacked(
+    at::TensorList ciphertexts,
+    const at::Tensor& plaintexts,
+    const std::string& layout,
+    const std::optional<at::Tensor>& implicit,
+    const at::Tensor& rns_params);
+
+/// Output form of `montgomery_weighted_sums_stacked`.
+FHELIUM_API void montgomery_weighted_sums_stacked_out(
+    at::TensorList ciphertexts,
+    const at::Tensor& plaintexts,
+    const std::string& layout,
+    const std::optional<at::Tensor>& implicit,
+    const at::Tensor& rns_params,
+    at::Tensor& out);
+
+/// Evaluates `montgomery_weighted_sums` for plaintexts listed in a table that
+/// `weighted_sum_plaintext_table` built.
+///
+/// `table` is the table on the ciphertext device. Every listed item is a
+/// `[*batch, limb, U]` Tensor with `plaintext_batch` batch elements and
+/// `extent` = $U$ under the shared `layout`. The items stay in their own
+/// storage, which must remain allocated while the table is used.
+FHELIUM_API at::Tensor montgomery_weighted_sums_table(
+    at::TensorList ciphertexts,
+    const at::Tensor& table,
+    const std::string& layout,
+    int64_t extent,
+    int64_t plaintext_batch,
+    int64_t group_count,
+    const at::Tensor& rns_params);
+
+/// Output form of `montgomery_weighted_sums_table`.
+FHELIUM_API void montgomery_weighted_sums_table_out(
+    at::TensorList ciphertexts,
+    const at::Tensor& table,
+    const std::string& layout,
+    int64_t extent,
+    int64_t plaintext_batch,
+    int64_t group_count,
+    const at::Tensor& rns_params,
+    at::Tensor& out);
+
+/// Builds the host table of `montgomery_weighted_sums_table` for the
+/// row-major `group_count` x $T$ plaintext items: item $i$ is `members[i]`
+/// when `items[i]` is negative and its batch item `items[i]` otherwise.
+/// Items are contiguous `[*batch, limb, U]` Tensors of one shape and dtype at
+/// 16-byte aligned addresses. A `strided_sparse` layout reads the implicit
+/// values of item $i$ from `implicit[i]` in the same way. The result is a CPU
+/// int64 Tensor that the caller copies to the ciphertext device.
+FHELIUM_API at::Tensor weighted_sum_plaintext_table(at::TensorList members,
+                                                    at::IntArrayRef items,
+                                                    const std::string& layout,
+                                                    at::TensorList implicit,
+                                                    int64_t group_count);
 
 /// Multiplies by a compressed right operand whose values repeat cyclically
 /// along the final axis.
@@ -101,8 +190,8 @@ FHELIUM_API void montgomery_weighted_sums_out(at::TensorList ciphertexts,
 /// `compressed_rhs` has shape `[*compressed_batch, limb, U]`, where $U$ is a
 /// power of two smaller than the final extent $N$ of `lhs`. Index $k$ of `lhs`
 /// is multiplied by index $k \bmod U$ of `compressed_rhs`, as `montgomery_mul`
-/// would with the expanded operand. The compressed batch extent, after `*batch`
-/// is collapsed, is one or equal to that of `lhs`.
+/// would with the expanded operand. The batch shapes of `lhs` and
+/// `compressed_rhs` broadcast.
 FHELIUM_API at::Tensor montgomery_mul_cyclic_compressed(
     const at::Tensor& lhs,
     const at::Tensor& compressed_rhs,
@@ -114,8 +203,8 @@ FHELIUM_API at::Tensor montgomery_mul_cyclic_compressed(
 /// `compressed_rhs` has shape `[*compressed_batch, limb, U]`, where $U$ is a
 /// power of two smaller than the final extent $N$ of `lhs`. Index $k$ of `lhs`
 /// is multiplied by index $\lfloor kU/N \rfloor$ of `compressed_rhs`, as
-/// `montgomery_mul` would with the expanded operand. The compressed batch
-/// extent, after `*batch` is collapsed, is one or equal to that of `lhs`.
+/// `montgomery_mul` would with the expanded operand. The batch shapes of `lhs`
+/// and `compressed_rhs` broadcast.
 FHELIUM_API at::Tensor montgomery_mul_contiguous_compressed(
     const at::Tensor& lhs,
     const at::Tensor& compressed_rhs,
@@ -163,14 +252,14 @@ FHELIUM_API void from_montgomery_(at::Tensor& montgomery_residues,
 
 /// Adds two residue Tensors modulo $2q_j$.
 ///
-/// Computes $a + b$ reduced to the lazy range for lazy inputs. `rhs` has the
-/// shape of `lhs` or a batch extent of one.
+/// Computes $a + b$ reduced to the lazy range for lazy inputs. The batch
+/// shapes of `lhs` and `rhs` broadcast.
 FHELIUM_API at::Tensor add_lazy(const at::Tensor& lhs,
                                 const at::Tensor& rhs,
                                 const at::Tensor& rns_params);
 
-/// Out form of `add_lazy`; writes the sum into `out`, which has the shape of
-/// `lhs`.
+/// Out form of `add_lazy`; writes the sum into `out`, which has the result
+/// shape.
 FHELIUM_API void add_lazy_out(const at::Tensor& lhs,
                               const at::Tensor& rhs,
                               const at::Tensor& rns_params,
@@ -185,8 +274,8 @@ FHELIUM_API at::Tensor add_lazy_with_twice_modulus(
     const at::Tensor& rhs,
     const at::Tensor& twice_modulus);
 
-/// Out form of `add_lazy_with_twice_modulus`; `out` has the shape of `lhs`
-/// and is `lhs` itself or disjoint from it.
+/// Out form of `add_lazy_with_twice_modulus`; `out` has the result shape and
+/// is `lhs` itself or disjoint from it.
 FHELIUM_API void add_lazy_with_twice_modulus_out(
     const at::Tensor& lhs,
     const at::Tensor& rhs,
@@ -195,14 +284,14 @@ FHELIUM_API void add_lazy_with_twice_modulus_out(
 
 /// Subtracts two residue Tensors modulo $2q_j$.
 ///
-/// Computes $a - b$ reduced to the lazy range for lazy inputs. `rhs` has the
-/// shape of `lhs` or a batch extent of one.
+/// Computes $a - b$ reduced to the lazy range for lazy inputs. The batch
+/// shapes of `lhs` and `rhs` broadcast.
 FHELIUM_API at::Tensor sub_lazy(const at::Tensor& lhs,
                                 const at::Tensor& rhs,
                                 const at::Tensor& rns_params);
 
-/// Out form of `sub_lazy`; `out` has the shape of `lhs` and is `lhs` itself
-/// or disjoint from it.
+/// Out form of `sub_lazy`; `out` has the result shape and is `lhs` itself or
+/// disjoint from it.
 FHELIUM_API void sub_lazy_out(const at::Tensor& lhs,
                               const at::Tensor& rhs,
                               const at::Tensor& rns_params,
@@ -210,9 +299,8 @@ FHELIUM_API void sub_lazy_out(const at::Tensor& lhs,
 
 /// Adds two standard residue Tensors and returns reduced residues.
 ///
-/// Computes $(a + b) \bmod q_j$ in $[0, q_j)$ for inputs in $[0, q_j)$. `rhs`
-/// has the shape of `lhs` or a batch extent of one; limb and final axes are
-/// never broadcast.
+/// Computes $(a + b) \bmod q_j$ in $[0, q_j)$ for inputs in $[0, q_j)$. The
+/// batch shapes of `lhs` and `rhs` broadcast.
 FHELIUM_API at::Tensor add_standard(const at::Tensor& lhs,
                                     const at::Tensor& rhs,
                                     const at::Tensor& rns_params);
@@ -222,7 +310,7 @@ FHELIUM_API void add_standard_(at::Tensor& lhs,
                                const at::Tensor& rhs,
                                const at::Tensor& rns_params);
 
-/// Out form of `add_standard`; `out` has the shape of `lhs` and is `lhs`
+/// Out form of `add_standard`; `out` has the result shape and is `lhs`
 /// itself or disjoint from it.
 FHELIUM_API void add_standard_out(const at::Tensor& lhs,
                                   const at::Tensor& rhs,
@@ -247,8 +335,8 @@ FHELIUM_API void sum_standard_batch_out(const at::Tensor& source,
 
 /// Subtracts two standard residue Tensors and returns reduced residues.
 ///
-/// Computes $(a - b) \bmod q_j$ in $[0, q_j)$ for inputs in $[0, q_j)$. `rhs`
-/// has the shape of `lhs` or a batch extent of one.
+/// Computes $(a - b) \bmod q_j$ in $[0, q_j)$ for inputs in $[0, q_j)$. The
+/// batch shapes of `lhs` and `rhs` broadcast.
 FHELIUM_API at::Tensor sub_standard(const at::Tensor& lhs,
                                     const at::Tensor& rhs,
                                     const at::Tensor& rns_params);
@@ -258,7 +346,7 @@ FHELIUM_API void sub_standard_(at::Tensor& lhs,
                                const at::Tensor& rhs,
                                const at::Tensor& rns_params);
 
-/// Out form of `sub_standard`; `out` has the shape of `lhs` and is `lhs`
+/// Out form of `sub_standard`; `out` has the result shape and is `lhs`
 /// itself or disjoint from it.
 FHELIUM_API void sub_standard_out(const at::Tensor& lhs,
                                   const at::Tensor& rhs,
@@ -300,6 +388,23 @@ FHELIUM_API void montgomery_mul_row_scalars_standard_out(
     const at::Tensor& rns_params,
     at::Tensor& out);
 
+/// Numerator of a joint ModDown and rescale whose dropped Q rows are a prefix.
+///
+/// For each Q row $j$ computes $v_j = [s_j \cdot b_j]_{q_j} + a_j \bmod q_j$
+/// in $[0, q_j)$, where $b$ is `base`, $a$ the first $Q$ rows of `products`
+/// and $s_j$ the Montgomery scalar `p_times_base[j]` (so $v = P b + a$ for
+/// $s_j = P R \bmod q_j$). Rows $j < d$ ($d$ = `drop_count`) are written to
+/// rows $j$ of `dropped`, rows $j \ge d$ to rows $j$ of `numerator`, and the
+/// P rows of `products` are copied to rows $d, d+1, \ldots$ of `dropped`.
+/// Rows $j < d$ of `numerator` are not written.
+FHELIUM_API void moddown_rescale_numerator_out(const at::Tensor& base,
+                                               const at::Tensor& products,
+                                               const at::Tensor& p_times_base,
+                                               const at::Tensor& q_parameters,
+                                               int64_t drop_count,
+                                               at::Tensor& numerator,
+                                               at::Tensor& dropped);
+
 /// Reduces lazy residues to the reduced range in place.
 ///
 /// Maps each residue in $[0, 2q_j)$ to $[0, q_j)$ by one conditional
@@ -324,16 +429,24 @@ FHELIUM_API void shift_residues_positive_(at::Tensor& centered_residues,
 
 /// Lifts signed integer coefficients to standard residues for every limb.
 ///
-/// `coefficients` (int32 or int64) has shape `[*batch, coefficient]`, and
-/// `twice_modulus` holds $2q_j$ for each output limb. The result has the dtype
-/// of `twice_modulus`, shape `[*batch, limb, coefficient]` and entry
-/// $c + q_j$ for $-q_j \le c < q_j$, otherwise $c \bmod q_j$; both are
-/// standard residues in the lazy range $[0, 2q_j)$. The caller orders
-/// `twice_modulus` to match the output limbs.
+/// `coefficients` (int32, int64, or integer-valued float64) has shape
+/// `[*batch, coefficient]`, and `twice_modulus` holds $2q_j$ for each output
+/// limb. The result has the dtype of `twice_modulus`, shape
+/// `[*batch, limb, coefficient]` and entry $c + q_j$ for $-q_j \le c < q_j$,
+/// otherwise $c \bmod q_j$; both are standard residues in the lazy range
+/// $[0, 2q_j)$. The caller orders `twice_modulus` to match the output limbs.
+/// A float64 coefficient $c = \pm\mu 2^e$ with $|c| < 2^{63}$ yields the
+/// residue of the equal int64 value; a larger one yields
+/// $\pm\mu\,(2^e \bmod q_j) \bmod q_j$ in $[0, q_j)$, computed from its bit
+/// pattern with integer arithmetic. The residues determine the coefficient
+/// when $|c| < \prod_j q_j / 2$; the selection is made per element on the
+/// device without reading coefficients back to the host.
 FHELIUM_API at::Tensor lift_integer_coefficients(
     const at::Tensor& coefficients, const at::Tensor& twice_modulus);
 
 /// Output form of `crt_basis_extend`; the result is written to `output`.
+/// Output rows `[skip_row_start, skip_row_start + skip_row_count)` may be left
+/// unwritten.
 FHELIUM_API void crt_basis_extend_out(
     const at::Tensor& source_residues,
     const at::Tensor& source_parameters,
@@ -343,7 +456,9 @@ FHELIUM_API void crt_basis_extend_out(
     const std::optional<at::Tensor>& source_normalizers,
     const std::optional<at::Tensor>& source_reciprocals,
     const std::optional<at::Tensor>& target_offsets,
-    at::Tensor& output);
+    at::Tensor& output,
+    int64_t skip_row_start = 0,
+    int64_t skip_row_count = 0);
 
 /// Extends standard residues to a target basis by a supplied CRT lift matrix.
 ///

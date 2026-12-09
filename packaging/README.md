@@ -23,10 +23,9 @@ python -m pytest packaging/test_release_repository.py
 - `release_dependencies.py` is the scikit-build-core metadata provider of the runtime dependencies. Wheel builders pin the Torch requirement and add configuration-specific runtime requirements through `FHELIUM_RELEASE_TORCH_REQUIREMENT` and `FHELIUM_RELEASE_RUNTIME_REQUIREMENTS`.
 - `build_wheel.py` is the workflow entry point for one declared cell. It orchestrates the platform builder and installed-wheel verification, including target-host CUDA execution for Linux CUDA cells.
 - `linux_wheel.py` builds one manylinux wheel inside its selected container.
-- `linux_wheel_check.py` checks Linux wheel metadata, ELF dependencies, native manifest, RPATH, and CUDA image declarations.
-- `windows_wheel.py` selects the declared MSVC/SDK/CUDA environment, builds one Windows wheel, and checks its metadata, PE dependencies, native manifest, local-path absence, and CUDA images.
+- `windows_wheel.py` selects the declared MSVC/SDK/CUDA environment, and builds one Windows wheel.
 
-Installed-wheel verification uses a caller-owned `--work-root`; Windows builds require the same root for their build environment. The release workflow places the physical root under the runner's temporary directory and maps it through a temporary short drive alias for Windows path-length limits. The alias is removed after the build. Standalone operators can select one dedicated task root. Each Windows matrix cell receives separate build-environment, native-build, archive-inspection, and installed-wheel verification directories below that root. FHElium's CMake configuration supplies deterministic MSVC and CUDA host-link options. Windows wheels import Torch's `libiomp5md.dll`; they must not import VCOMP.
+Installed-wheel verification uses a caller-owned `--work-root`; Windows builds require the same root for their build environment. The release workflow places the physical root under the runner's temporary directory and maps it through a temporary short drive alias for Windows path-length limits. The alias is removed after the build. Standalone operators can select one dedicated task root. Each Windows matrix cell receives separate build-environment, native-build, and installed-wheel verification directories below that root. FHElium's CMake configuration supplies deterministic MSVC and CUDA host-link options. Windows wheels import Torch's `libiomp5md.dll`; they must not import VCOMP.
 
 ## Repository preparation and publication
 

@@ -20,6 +20,8 @@
 
 #include "fhelium-compiler/Schedule/Schedule.h"
 
+#include "fhelium-compiler/Cost/Placement.h"
+
 #include <algorithm>
 #include <deque>
 #include <map>
@@ -103,10 +105,39 @@ bool isDeviceWork(Op op) {
          op == Op::Copy || op == Op::Zero || op == Op::Collective;
 }
 
+// Buffers and host registers an instruction uses. Registers are keyed 2r for
+// integer register r and 2r + 1 for float register r; an instruction whose
+// register kind the table does not record uses both keys.
 struct Access {
   std::vector<int64_t> defines, reads, writes;
   std::vector<std::pair<int64_t, int64_t>> aliases;
+  std::vector<int64_t> registerReads, registerWrites;
 };
+
+void intRegister(std::vector<int64_t>& keys, int64_t r) {
+  keys.push_back(2 * r);
+}
+
+void floatRegister(std::vector<int64_t>& keys, int64_t r) {
+  keys.push_back(2 * r + 1);
+}
+
+void anyRegister(std::vector<int64_t>& keys, int64_t r) {
+  intRegister(keys, r);
+  floatRegister(keys, r);
+}
+
+// Add the registers of register arguments to `keys`.
+void registerArguments(const Item& kinds,
+                       const Item& values,
+                       std::vector<int64_t>& keys) {
+  for (size_t position = 0; position < kinds.ints.size(); ++position) {
+    if (kinds.ints[position] == IntRegister)
+      intRegister(keys, values.items[position].i);
+    else if (kinds.ints[position] == FloatRegister)
+      floatRegister(keys, values.items[position].i);
+  }
+}
 
 // Yield the buffers of buffer and buffer-list arguments with their argument
 // positions.
@@ -148,77 +179,6 @@ size_t nodes(const std::vector<const Instruction*>& instructions,
   }
   return index;
 }
-
-// Placed arena buffers of one device, indexed by instruction lifetime: a
-// segment tree over instruction positions holds each placed interval at its
-// canonical nodes, so a query visits only the nonempty subtrees that
-// intersect its lifetime.
-class Lifetimes {
- public:
-  explicit Lifetimes(size_t positions) {
-    while (width < positions) width <<= 1;
-    items.resize(2 * width);
-    counts.assign(2 * width, 0);
-  }
-
-  void insert(int64_t start, int64_t stop, int64_t offset, int64_t end) {
-    int32_t item = placed.size();
-    placed.push_back({offset, end});
-    seen.push_back(0);
-    add(1, 0, width - 1, start, stop, item);
-  }
-
-  // Append the (offset, end) of every placed interval meeting [start, stop].
-  void overlapping(int64_t start,
-                   int64_t stop,
-                   std::vector<std::pair<int64_t, int64_t>>& out) {
-    ++query;
-    collect(1, 0, width - 1, start, stop, out);
-  }
-
- private:
-  size_t width = 1;
-  std::vector<std::vector<int32_t>> items;
-  std::vector<int32_t> counts;  // intervals stored in each subtree
-  std::vector<std::pair<int64_t, int64_t>> placed;
-  std::vector<uint32_t> seen;
-  uint32_t query = 0;
-
-  void add(size_t node,
-           int64_t low,
-           int64_t high,
-           int64_t start,
-           int64_t stop,
-           int32_t item) {
-    if (stop < low || high < start) return;
-    ++counts[node];
-    if (start <= low && high <= stop) {
-      items[node].push_back(item);
-      return;
-    }
-    int64_t middle = (low + high) / 2;
-    add(2 * node, low, middle, start, stop, item);
-    add(2 * node + 1, middle + 1, high, start, stop, item);
-  }
-
-  void collect(size_t node,
-               int64_t low,
-               int64_t high,
-               int64_t start,
-               int64_t stop,
-               std::vector<std::pair<int64_t, int64_t>>& out) {
-    if (!counts[node] || stop < low || high < start) return;
-    for (int32_t item : items[node])
-      if (seen[item] != query) {
-        seen[item] = query;
-        out.push_back(placed[item]);
-      }
-    if (low == high) return;
-    int64_t middle = (low + high) / 2;
-    collect(2 * node, low, middle, start, stop, out);
-    collect(2 * node + 1, middle + 1, high, start, stop, out);
-  }
-};
 
 class Planner {
  public:
@@ -267,6 +227,7 @@ class Planner {
     auto found = safeCallees.find(object);
     if (found != safeCallees.end()) return found->second;
     auto called = callee(object);
+    if (called->opaque) return safeCallees[object] = called->opaqueSafe;
     Planner planner(*called, module);
     bool result = std::all_of(planner.instructions.begin(),
                               planner.instructions.end(),
@@ -318,6 +279,7 @@ class Planner {
           }
         }
         result.defines = results;
+        registerArguments(a[1], a[2], result.registerReads);
         break;
       }
       case Op::Launch:
@@ -325,6 +287,7 @@ class Planner {
           result.reads.push_back(buffer);
         });
         result.writes = result.reads;
+        registerArguments(a[3], a[4], result.registerReads);
         break;
       case Op::View:
       case Op::Assign:
@@ -362,12 +325,62 @@ class Planner {
         result.defines = results;
         result.reads = arguments;
         result.writes.assign(arguments.end() - written, arguments.end());
+        for (int64_t r : a[2].ints) intRegister(result.registerReads, r);
+        for (int64_t r : a[3].ints) floatRegister(result.registerReads, r);
         break;
       }
+      case Op::GroupQuery:
+        intRegister(result.registerWrites, a[1].i);
+        break;
+      case Op::IntConstant:
+        intRegister(result.registerWrites, a[0].i);
+        break;
+      case Op::FloatConstant:
+        floatRegister(result.registerWrites, a[0].i);
+        break;
+      case Op::AssignRegister:
+        anyRegister(result.registerWrites, a[0].i);
+        anyRegister(result.registerReads, a[1].i);
+        break;
+      case Op::IntBinary:
+        intRegister(result.registerWrites, a[1].i);
+        intRegister(result.registerReads, a[2].i);
+        intRegister(result.registerReads, a[3].i);
+        break;
+      case Op::Select:
+        anyRegister(result.registerWrites, a[0].i);
+        intRegister(result.registerReads, a[1].i);
+        anyRegister(result.registerReads, a[2].i);
+        anyRegister(result.registerReads, a[3].i);
+        break;
+      case Op::BeginFor:
+        intRegister(result.registerWrites, a[0].i);
+        for (size_t i = 1; i < 4; ++i)
+          intRegister(result.registerReads, a[i].i);
+        break;
+      case Op::BeginIf:
+        intRegister(result.registerReads, a[0].i);
+        break;
       default:
         break;
     }
     return result;
+  }
+
+  // Accesses of instructions other than ordering instructions, which planning
+  // creates anew for each candidate schedule.
+  std::unordered_map<const Instruction*, Access> accesses;
+  Access ordering;
+
+  const Access& cachedAccess(const Instruction* instruction) {
+    if (isOrdering(instruction->op)) {
+      ordering = access(*instruction);
+      return ordering;
+    }
+    auto found = accesses.find(instruction);
+    if (found == accesses.end())
+      found = accesses.emplace(instruction, access(*instruction)).first;
+    return found->second;
   }
 
   // Alias groups ------------------------------------------------------------
@@ -520,6 +533,10 @@ class Planner {
 
   // Offsets ---------------------------------------------------------------
 
+  // Instruction range [first, last] in which each placed arena buffer holds
+  // its storage, as positions in the stream after place().
+  std::map<int64_t, std::pair<int64_t, int64_t>> spans;
+
   // Drop arena alloc/release instructions and assign arena offsets.
   std::map<int64_t, int64_t> place(std::vector<const Instruction*>& stream,
                                    const std::set<int64_t>& arena) {
@@ -538,7 +555,7 @@ class Planner {
     }
     std::map<int64_t, int64_t> first, last;
     for (size_t index = 0; index < kept.size(); ++index) {
-      Access a = access(*kept[index]);
+      const Access& a = cachedAccess(kept[index]);
       for (const auto* list : {&a.defines, &a.reads, &a.writes})
         for (int64_t buffer : *list) {
           int64_t root = members[buffer];
@@ -568,36 +585,23 @@ class Planner {
           }
       }
     }
-    std::map<int64_t, int64_t> sizes;
-    std::vector<int64_t> order;
-    for (auto& [buffer, start] : first) {
-      sizes[buffer] = extent(buffers[buffer]);
-      order.push_back(buffer);
-    }
-    std::stable_sort(order.begin(), order.end(), [&](int64_t x, int64_t y) {
-      if (sizes[x] != sizes[y]) return sizes[x] > sizes[y];
-      return first[x] < first[y];
-    });
-    std::map<std::string, Lifetimes> placed;
+    std::map<std::string, std::vector<int64_t>> byDevice;
+    for (auto& [buffer, start] : first)
+      byDevice[buffers[buffer].device].push_back(buffer);
     std::map<int64_t, int64_t> offsets;
-    std::vector<std::pair<int64_t, int64_t>> busy;
-    for (int64_t buffer : order) {
-      int64_t size = sizes[buffer];
-      auto found = placed.find(buffers[buffer].device);
-      if (found == placed.end())
-        found = placed.emplace(buffers[buffer].device, Lifetimes(kept.size()))
-                    .first;
-      Lifetimes& onDevice = found->second;
-      busy.clear();
-      onDevice.overlapping(first[buffer], last[buffer], busy);
-      std::sort(busy.begin(), busy.end());
-      int64_t offset = 0;
-      for (auto [begin, end] : busy) {
-        if (offset + size <= begin) break;
-        offset = std::max(offset, aligned(end));
+    for (auto& [device, members] : byDevice) {
+      std::vector<int64_t> sizes, starts, stops;
+      for (int64_t buffer : members) {
+        sizes.push_back(extent(buffers[buffer]));
+        starts.push_back(first[buffer]);
+        stops.push_back(last[buffer]);
       }
-      offsets[buffer] = offset;
-      onDevice.insert(first[buffer], last[buffer], offset, offset + size);
+      std::vector<int64_t> placed = fhelium::cost::place(
+          sizes, starts, stops, kept.size(), ARENA_ALIGNMENT);
+      for (size_t i = 0; i < members.size(); ++i) {
+        offsets[members[i]] = placed[i];
+        spans[members[i]] = {first[members[i]], last[members[i]]};
+      }
     }
     // Arena buffers never touched by an instruction need no storage.
     for (int64_t buffer : arena) offsets.try_emplace(buffer, 0);
@@ -686,6 +690,10 @@ class Planner {
           for (int64_t b : *list) item.writes.insert(find(b));
         item.defines.insert(
             item.defines.end(), a.defines.begin(), a.defines.end());
+        // Registers enter the dependency sets with negative keys, apart from
+        // buffer groups.
+        for (int64_t key : a.registerReads) item.reads.insert(-1 - key);
+        for (int64_t key : a.registerWrites) item.writes.insert(-1 - key);
         std::vector<int64_t> used;
         for (const auto* list : {&a.reads, &a.writes, &a.defines})
           used.insert(used.end(), list->begin(), list->end());
@@ -811,6 +819,9 @@ class Planner {
     std::vector<const Instruction*> declarations, out;
     int64_t events = 0, tasks = 0;
     std::vector<DeviceWait> deviceWaits;
+    // Releases of non-arena device buffers that follow the waits of the
+    // transfers and collectives using them (by item).
+    std::vector<std::pair<const Instruction*, std::set<int64_t>>> releases;
     std::vector<std::pair<std::set<int64_t>, int64_t>> hostWaits, joins;
     std::map<int64_t, int64_t> recordedIn;
     std::vector<std::pair<int64_t, int64_t>> moved;
@@ -887,9 +898,25 @@ class Planner {
       out.push_back(make(Op::HostWait, {Item::integer(event)}));
     }
 
+    void emitWait(const DeviceWait& entry) {
+      auto task = recordedIn.find(entry.wait->args[0].i);
+      if (task != recordedIn.end()) join(task->second);
+      out.push_back(entry.wait);
+      for (size_t i = 0; i < releases.size();) {
+        releases[i].second.erase(entry.item);
+        if (releases[i].second.empty()) {
+          out.push_back(releases[i].first);
+          releases.erase(releases.begin() + i);
+        } else {
+          ++i;
+        }
+      }
+    }
+
     // Emit the joins and waits that order `item` after pending work it
-    // depends on.
-    void settle(const OverlapItem& item, bool host = true) {
+    // depends on; return false when `item` is a release left to follow
+    // waits with deadlines.
+    bool settle(const OverlapItem& item, bool host = true) {
       const std::set<int64_t>& touched = item.touched;
       joinTouching(touched);
       const Instruction& first = *item.instructions[0];
@@ -910,6 +937,30 @@ class Planner {
         if (arena.count(b)) definesArena.insert(planner.buffers[b].device);
       bool arenaRelease =
           first.op == Op::Release && arena.count(first.args[0].i);
+      // A release of a device buffer that transfers or collectives with wait
+      // deadlines use follows their waits.
+      if (first.op == Op::Release && !arenaRelease &&
+          deviceType(planner.buffers[first.args[0].i].device) == "cuda") {
+        std::set<int64_t> users;
+        bool deferred = true;
+        for (const DeviceWait& entry : deviceWaits) {
+          if (!intersects(entry.accessed, touched) &&
+              !intersects(entry.written, item.writes))
+            continue;
+          if (!deadlines.count(entry.item)) deferred = false;
+          users.insert(entry.item);
+        }
+        if (deferred && !users.empty()) {
+          releases.push_back({&first, users});
+          return false;
+        }
+      }
+      // A view reads no data.
+      bool views = std::all_of(item.instructions.begin(),
+                               item.instructions.end(),
+                               [](const Instruction* instruction) {
+                                 return instruction->op == Op::View;
+                               });
       for (size_t i = 0; i < deviceWaits.size();) {
         DeviceWait& entry = deviceWaits[i];
         // Device work may read the source of a device-to-host copy and the
@@ -924,18 +975,19 @@ class Planner {
         bool due = deadline
                        ? position >= *deadline
                        : (entry.device && definesArena.count(*entry.device));
-        if (intersects(entry.accessed, touched) ||
-            (intersects(entry.written, item.writes) &&
-             !(deadline && arenaRelease)) ||
-            due) {
-          auto task = recordedIn.find(entry.wait->args[0].i);
-          if (task != recordedIn.end()) join(task->second);
-          out.push_back(entry.wait);
+        // Arena storage stays reserved until the wait, which keeps it.
+        bool conflict = !views && !(deadline && arenaRelease) &&
+                        (intersects(entry.accessed, touched) ||
+                         intersects(entry.written, item.writes));
+        if (conflict || due) {
+          DeviceWait done = std::move(entry);
           deviceWaits.erase(deviceWaits.begin() + i);
+          emitWait(done);
         } else {
           ++i;
         }
       }
+      return true;
     }
 
     void deviceWait(DeviceWait entry) {
@@ -1019,10 +1071,7 @@ class Planner {
       std::set<int64_t> accessed, written;
       for (int64_t b : outputs) accessed.insert(planner.find(b));
       for (int64_t b : inputs) written.insert(planner.find(b));
-      std::optional<std::string> held;
-      for (int64_t b : inputs)
-        if (arena.count(b)) held = device;
-      deviceWait({accessed, written, wait, held, k});
+      deviceWait({accessed, written, wait, device, k});
     }
 
     void issueAfter(int64_t j, std::optional<int64_t> task = std::nullopt) {
@@ -1125,8 +1174,7 @@ class Planner {
         position = index;
         if (item.transfer) {
           transfer(index);
-        } else {
-          settle(item);
+        } else if (settle(item)) {
           out.insert(
               out.end(), item.instructions.begin(), item.instructions.end());
         }
@@ -1135,7 +1183,9 @@ class Planner {
       }
       auto pending = joins;
       for (auto& [groups, task] : pending) join(task);
-      for (const DeviceWait& entry : deviceWaits) out.push_back(entry.wait);
+      auto remaining = std::move(deviceWaits);
+      deviceWaits.clear();
+      for (const DeviceWait& entry : remaining) emitWait(entry);
       // The caller may access its host buffers once the schedule returns.
       std::set<int64_t> visible;
       for (size_t b = 0; b < planner.buffers.size(); ++b) {
@@ -1161,8 +1211,12 @@ class Planner {
     }
   };
 
-  // Bytes each device needs: its arena plus the peak of the other buffers the
-  // schedule allocates.
+  // Bytes each device needs: its arena plus the peak of the other device
+  // buffers the schedule allocates or defines, each live from its definition
+  // to its release.
+  // Device buffers each instruction defines with storage of its own.
+  std::unordered_map<const Instruction*, std::vector<int64_t>> storage;
+
   std::map<std::string, int64_t> devicePeaks(
       std::vector<const Instruction*> stream, const std::set<int64_t>& arena) {
     std::vector<const Instruction*> all = stream;
@@ -1173,23 +1227,41 @@ class Planner {
       end = std::max(end, offset + extent(buffers[buffer]));
     }
     std::map<std::string, int64_t> live, peaks = arenas;
-    for (const Instruction* instruction : all) {
-      if (instruction->op != Op::Alloc && instruction->op != Op::Release)
-        continue;
-      int64_t buffer = instruction->args[0].i;
+    // Only device memory bounds the moves; host buffers may have sizes known
+    // only when the schedule runs.
+    auto counted = [&](int64_t buffer) {
       const BufferSpec& layout = buffers[buffer];
-      // Only device memory bounds the moves; host buffers may have sizes
-      // known only when the schedule runs.
-      if (arena.count(buffer) ||
-          (layout.storage != "internal" && layout.storage != "output") ||
-          deviceType(layout.device) != "cuda")
+      return !arena.count(buffer) &&
+             (layout.storage == "internal" || layout.storage == "output") &&
+             deviceType(layout.device) == "cuda";
+    };
+    std::unordered_set<int64_t> held;
+    auto change = [&](int64_t buffer, int64_t bytes) {
+      const std::string& device = buffers[buffer].device;
+      int64_t& current = live[device];
+      current += bytes;
+      int64_t& peak = peaks[device];
+      peak = std::max(peak, arenas[device] + current);
+    };
+    for (const Instruction* instruction : all) {
+      if (instruction->op == Op::Release) {
+        int64_t buffer = instruction->args[0].i;
+        if (held.erase(buffer)) change(buffer, -extent(buffers[buffer]));
         continue;
-      int64_t change =
-          instruction->op == Op::Alloc ? extent(layout) : -extent(layout);
-      int64_t& current = live[layout.device];
-      current += change;
-      int64_t& peak = peaks[layout.device];
-      peak = std::max(peak, arenas[layout.device] + current);
+      }
+      if (isOrdering(instruction->op)) continue;
+      auto found = storage.find(instruction);
+      if (found == storage.end()) {
+        Access a = access(*instruction);
+        std::unordered_set<int64_t> aliased;
+        for (auto [result, source] : a.aliases) aliased.insert(result);
+        std::vector<int64_t> own;
+        for (int64_t buffer : a.defines)
+          if (!aliased.count(buffer) && counted(buffer)) own.push_back(buffer);
+        found = storage.emplace(instruction, std::move(own)).first;
+      }
+      for (int64_t buffer : found->second)
+        if (held.insert(buffer).second) change(buffer, extent(buffers[buffer]));
     }
     return peaks;
   }
@@ -1234,6 +1306,9 @@ class Planner {
       if (items[j].transfer) transfers.insert(j);
     }
     std::map<int64_t, int64_t> depends = dependencies(items, allocations);
+    // Moves may not raise the memory a device needs in program order by more
+    // than the largest host transfer.
+    std::map<std::string, int64_t> peak = devicePeaks(body, arena);
     auto emit = [&](const std::map<int64_t, int64_t>& limits,
                     const std::map<int64_t, int64_t>& deadlines,
                     PlanReport* out = nullptr) {
@@ -1245,8 +1320,6 @@ class Planner {
                       deadlines);
       return emitter.run(out);
     };
-    // Without moves, transfers keep their positions.
-    std::map<std::string, int64_t> peak = devicePeaks(emit({}, {}), arena);
     int64_t budget = 0;
     for (const OverlapItem& item : items)
       if (item.transfer && item.transfer->direction != "comm") {
@@ -1264,9 +1337,9 @@ class Planner {
       }
       return true;
     };
-    // A device-to-host copy from the arena, or a collective reading arena
-    // buffers, keeps its sources live until compute waits for it; the wait
-    // otherwise precedes the next arena definition on the device.
+    // A device-to-host copy from the arena, or a collective, keeps its
+    // sources live until compute waits for it; without a deadline, the wait
+    // precedes the next arena definition on the device.
     std::set<int64_t> held;
     {
       Emitter probe(*this,
@@ -1278,9 +1351,22 @@ class Planner {
       probe.run();
       held = probe.arenaWaits;
     }
+    // The stream starts the next copy of a direction once the previous one
+    // completes, so waiting after that copy holds the source without gain.
+    std::map<int64_t, int64_t> latest;
+    {
+      std::map<std::string, int64_t> next;
+      for (int64_t j = items.size() - 1; j >= 0; --j) {
+        if (!items[j].transfer) continue;
+        const std::string& direction = items[j].transfer->direction;
+        auto found = next.find(direction);
+        latest[j] = found == next.end() ? int64_t(items.size()) : found->second;
+        next[direction] = j;
+      }
+    }
     std::map<int64_t, int64_t> limits, deadlines;
     for (int64_t k : transfers) limits[k] = -1;
-    for (int64_t k : held) deadlines[k] = items.size();
+    for (int64_t k : held) deadlines[k] = latest[k];
     std::vector<const Instruction*> emitted = emit(limits, deadlines);
     if (!neutral(emitted)) {
       // In program order, issue each transfer as early as it can be issued,
@@ -1297,6 +1383,11 @@ class Planner {
         auto found = positions.find(k);
         int64_t low = found == positions.end() ? k - 1 : found->second;
         int64_t high = k - 1;
+        if (low < high) {
+          auto attempt = limits;
+          attempt[k] = low;
+          if (neutral(emit(attempt, deadlines))) high = low;
+        }
         while (low < high) {
           int64_t middle = floorHalf(low + high);
           auto attempt = limits;
@@ -1308,17 +1399,13 @@ class Planner {
         }
         if (high < k - 1) limits[k] = high;
         if (held.count(k)) {
-          const std::string& direction = items[k].transfer->direction;
-          // The stream starts the next copy of the direction once this one
-          // completes, so waiting later holds the source without gain.
           low = k - 1;
-          high = items.size();
-          for (int64_t j = k + 1; j < int64_t(items.size()); ++j)
-            if (items[j].transfer &&
-                items[j].transfer->direction == direction) {
-              high = j;
-              break;
-            }
+          high = latest[k];
+          if (low < high) {
+            auto attempt = deadlines;
+            attempt[k] = high;
+            if (neutral(emit(limits, attempt))) low = high;
+          }
           while (low < high) {
             int64_t middle = floorHalf(low + high + 1);
             auto attempt = deadlines;
@@ -1339,6 +1426,15 @@ class Planner {
 };
 
 }  // namespace
+
+bool captureSafe(const Schedule& schedule, const ModuleSchedules& module) {
+  Planner planner(schedule, module);
+  return std::all_of(planner.instructions.begin(),
+                     planner.instructions.end(),
+                     [&](const Instruction* instruction) {
+                       return planner.safe(*instruction);
+                     });
+}
 
 std::vector<int64_t> destinationResults(const Schedule& schedule,
                                         const ModuleSchedules& module) {
@@ -1416,10 +1512,14 @@ std::shared_ptr<Schedule> planSchedule(const Schedule& schedule,
   std::set<int64_t> fixed;
   if (graphs) fixed = planner.outputRoots();
   std::vector<const Instruction*> kept;
-  for (const Instruction* instruction : stream)
+  // Position in `kept` of each instruction of `stream`.
+  std::vector<int64_t> position;
+  for (const Instruction* instruction : stream) {
+    position.push_back(kept.size());
     if (!((instruction->op == Op::Alloc || instruction->op == Op::Release) &&
           fixed.count(instruction->args[0].i)))
       kept.push_back(instruction);
+  }
   std::map<int64_t, int64_t> outputOffsets;
   int64_t outputBytes = 0;
   for (int64_t buffer : fixed) {
@@ -1451,9 +1551,22 @@ std::shared_ptr<Schedule> planSchedule(const Schedule& schedule,
   result->instructions.clear();
   result->instructions.reserve(offsets.size() + outputOffsets.size() +
                                kept.size());
-  for (auto& [buffer, offset] : offsets)
-    result->instructions.push_back(
-        {Op::Place, {Item::integer(buffer), Item::integer(offset)}});
+  // A placed buffer's Place instruction also gives the range of instructions
+  // in which it holds its storage, as positions in the planned schedule.
+  const int64_t prefix = offsets.size() + outputOffsets.size();
+  for (auto& [buffer, offset] : offsets) {
+    auto span = planner.spans.find(buffer);
+    if (span == planner.spans.end())
+      result->instructions.push_back(
+          {Op::Place, {Item::integer(buffer), Item::integer(offset)}});
+    else
+      result->instructions.push_back(
+          {Op::Place,
+           {Item::integer(buffer),
+            Item::integer(offset),
+            Item::integer(prefix + position[span->second.first]),
+            Item::integer(prefix + position[span->second.second])}});
+  }
   for (auto& [buffer, offset] : outputOffsets)
     result->instructions.push_back(
         {Op::PlaceOutput, {Item::integer(buffer), Item::integer(offset)}});

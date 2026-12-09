@@ -13,7 +13,7 @@ Start with the default period on the 8,192-slot, 40-bit-scale baseline:
 ```bash
 python examples/07_eager_compressed_plaintext.py \
   --device cpu \
-  --preset slots8192-scale40-depth7 \
+  --preset slots8192-scale40-levels7 \
   --period 256 \
   --iterations 20
 ```
@@ -31,11 +31,11 @@ Use `--device cuda:0` to run the same example through CUDA. The command reports:
 Try several powers of two that divide the slot count:
 
 ```bash
-python examples/07_eager_compressed_plaintext.py --preset slots8192-scale40-depth7 --period 64
-python examples/07_eager_compressed_plaintext.py --preset slots8192-scale40-depth7 --period 512
+python examples/07_eager_compressed_plaintext.py --preset slots8192-scale40-levels7 --period 64
+python examples/07_eager_compressed_plaintext.py --preset slots8192-scale40-levels7 --period 512
 ```
 
-A smaller `period` usually stores fewer unique encoded values, but storage reduction alone does not predict evaluator latency. Measure the operation, depth, batch shape, device, and period used by the deployed workload.
+A smaller `period` usually stores fewer unique encoded values, but storage reduction alone does not predict evaluator latency. Measure the operation, level, batch shape, device, and period used by the deployed workload.
 
 ## 1. Identify the representation requirement
 
@@ -86,7 +86,7 @@ For every layout:
 - `0 < U < N`;
 - `U` must divide `N`;
 - `data` is integral and records standard or Montgomery residues;
-- the value records its format version, ring dimension, depth, actual scale, domain, basis, residue form, and ordered `prime_ids`.
+- the value records its format version, ring dimension, level, actual scale, domain, basis, residue form, and ordered `prime_ids`.
 
 ## 3. Prepare compact values or compress existing encoded data
 
@@ -125,7 +125,7 @@ dense_add = engine.prepare_plaintext_for_addition(
 )
 ```
 
-The multiplication value is NTT-domain Montgomery RNS. The addition value is coefficient-domain Montgomery RNS. Both retain the depth, actual scale, basis, and active prime rows chosen by the engine. The application retains their CKKS parameter provenance.
+The multiplication value is NTT-domain Montgomery RNS. The addition value is coefficient-domain Montgomery RNS. Both retain the level, actual scale, basis, and active prime rows chosen by the engine. The application retains their CKKS parameter provenance.
 
 ## 4. Convert with residue-equality validation
 
@@ -184,7 +184,7 @@ compressed_result = engine.multiply_plaintext(
 )
 ```
 
-The operation preserves the ciphertext depth and records the scale product:
+The operation preserves the ciphertext level and records the scale product:
 
 $$
 \Delta_{\mathrm{out}}
@@ -206,7 +206,7 @@ work = ciphertext.clone()
 engine.add_plaintext_(work, compressed_add)
 ```
 
-The homogeneous-batch shape requirement is unchanged. A genuinely unbatched compressed plaintext broadcasts over a ciphertext batch. A compressed plaintext with a nonempty batch prefix must match `ciphertext.batch_shape` exactly.
+Compressed and dense plaintexts follow the same batch broadcasting rule: the plaintext batch shape and `ciphertext.batch_shape` combine as in `torch.broadcast_shapes`, so a compressed plaintext with batch `[16, 1]` applies one stored plaintext to every member of the corresponding row of a `[16, 8]` ciphertext batch.
 
 ## 6. Verify equivalence against dense arithmetic
 
@@ -280,7 +280,7 @@ Expect conversion or evaluation to fail in these cases:
 - `unique_count` is nonpositive, not a power of two, equal to or larger than `N`, or does not divide `N`;
 - the dense encoded axis is not bit-exactly representable by the requested layout;
 - multiplication is requested with coefficient-domain data;
-- the compressed value and ciphertext differ in depth, basis, `prime_ids`, ring dimension, dtype, device, or required domain;
+- the compressed value and ciphertext differ in level, basis, `prime_ids`, ring dimension, dtype, device, or required domain;
 - a batched compressed plaintext has a different nonempty batch shape;
 - addition scales are not exactly equal;
 - an incompatible compression-format version is loaded.
@@ -303,18 +303,18 @@ A source vector can be semantically short, constant over blocks, or generated fr
 
 ## Local views
 
-`CompressedPlaintext` exposes the same `slice_batch`, `select_batch`, `unbind_batch`, `stack_batch`, and `slice_limbs` usage model as dense values. Batch selection preserves prime IDs; limb selection slices both stored rows and `prime_ids`. Any `implicit_data` is selected along the same logical axis. These slices share source storage and preserve depth, scale, and compression format. See [local batch and limb views](homogeneous-batching.md#local-batch-and-limb-views).
+`CompressedPlaintext` exposes the same `slice_batch`, `select_batch`, `unbind_batch`, `stack_batch`, and `slice_limbs` usage model as dense values. Batch selection preserves prime IDs; limb selection slices both stored rows and `prime_ids`. Any `implicit_data` is selected along the same logical axis. These slices share source storage and preserve level, scale, and compression format. See [local batch and limb views](homogeneous-batching.md#local-batch-and-limb-views).
 
 ## Direct preparation from a periodic message
 
-`Engine.prepare_compressed_plaintext` accepts one period of a slot message and returns contiguous NTT/Montgomery `CompressedPlaintext` data. It prepares the compact polynomial directly rather than encoding a full slot vector and then compressing its RNS rows:
+`Engine.prepare_compressed_plaintext` accepts one period of a slot message and returns contiguous NTT/Montgomery `CompressedPlaintext` data. It prepares the compact polynomial directly rather than encoding a full slot vector and then compressing its RNS rows. A period of all $N/2$ slots has no shorter encoding, so that call returns an ordinary prepared `Plaintext` of the same level, scale, basis and domain; one call therefore prepares messages of any period:
 
 ```python
 period = torch.linspace(-0.02, 0.03, 256, dtype=torch.float64)
 compact = engine.prepare_compressed_plaintext(period)
 ```
 
-The period length must be a power of two dividing $N/2$. For period $r$, set $U=2r$ (at least four for generator 3) and $R=N/U$. The full polynomial has the form $p(X)=a(X^R)$, with $a$ of degree below $U$. Preparation computes a $U$-point inverse embedding and quantizes those coefficients. Its NTT uses $\psi_N^R$, derived from the configured full-ring root, so each compact NTT entry represents $R$ consecutive full-ring entries in bit-reversed order. The selected depth, prime rows, Q/QP basis and actual scale are preserved.
+The period length must be a power of two dividing $N/2$. For period $r$, set $U=2r$ and $R=N/U$. The full polynomial has the form $p(X)=a(X^R)$, with $a$ of degree below $U$. Preparation computes a $U$-point inverse embedding and quantizes those coefficients. Its NTT uses $\psi_N^R$, derived from the configured full-ring root, so each compact NTT entry represents $R$ consecutive full-ring entries in bit-reversed order. The selected level, prime rows, Q/QP basis and actual scale are preserved.
 
 Random rounding selects the words associated with coefficient positions $0,R,2R,\ldots$ and advances the stream by $N$ words per batch item, including the omitted zero coefficients. A reduced FFT may differ from a full FFT in floating-point roundoff near quantization thresholds; the API does not promise bit-for-bit agreement with every full-size FFT implementation. Use `from_plaintext` when the requirement is lossless compression of an already encoded Tensor.
 

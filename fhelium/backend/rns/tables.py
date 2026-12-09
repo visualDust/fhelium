@@ -1,4 +1,4 @@
-"""RNS quotient tables and depth-indexed rescaling data."""
+"""RNS quotient tables and basis-indexed rescaling data."""
 
 from __future__ import annotations
 from typing import TYPE_CHECKING
@@ -9,7 +9,6 @@ import torch
 from fhelium.native.wrapper import rns_ops
 
 from .context import RnsContext
-from .crt import CRT_OPERANDS
 
 
 def shared_parameter_views(
@@ -62,10 +61,10 @@ def centered_basis_extension_tables(
     """
     names, tensors = rns_ops.basis_extension_table_set(
         source.rns_parameter_tensor,
-        list(source.config.moduli),
+        list(source.parameters.primes),
         target.rns_parameter_tensor,
-        list(target.config.moduli),
-        source.config.logN,
+        list(target.parameters.primes),
+        source.parameters.ring.logN,
         list(source_prime_ids),
         list(target_prime_ids),
     )
@@ -95,20 +94,18 @@ def trailing_quotient_inverses(
 def moddown_inverse_tables(
     rns_context: RnsContext,
 ) -> tuple[torch.Tensor, ...]:
-    """Return the trailing-quotient P inverses over each depth's QP basis."""
+    """Return the trailing-quotient P inverses over the QP rows of each chain basis, in chain order."""
 
     moduli = rns_context.montgomery_parameters.moduli
+    layout = rns_context.rns_layout
     return tuple(
         trailing_quotient_inverses(
-            tuple(
-                moduli[i]
-                for i in rns_context.rns_layout.prime_ids(depth, include_p=True)
-            ),
-            rns_context.config.num_p_primes,
+            tuple(moduli[i] for i in layout.prime_ids(basis, include_p=True)),
+            len(layout.p_prime_ids),
             dtype=rns_context.dtype,
             device=rns_context.device,
         )
-        for depth in range(rns_context.config.max_depth + 1)
+        for basis in layout.chain
     )
 
 
@@ -149,8 +146,8 @@ def rescale_tables(
 
     names, values = rns_ops.rescale_table_set(
         context.rns_parameter_tensor,
-        list(context.config.moduli),
-        context.config.logN,
+        list(context.parameters.primes),
+        context.parameters.ring.logN,
         list(source_prime_ids),
         list(target_prime_ids),
         rounding,
@@ -176,43 +173,6 @@ def rescale_tables(
     return tensors, facts
 
 
-MODDOWN_RESCALE_TABLE_NAMES = (
-    "joint_remaining_parameters",
-    "joint_dropped_parameters",
-    "joint_ordered_parameters",
-    "joint_p_times_base",
-    "joint_inverses",
-    "joint_product_inverse",
-    "joint_dropped_offset",
-    "joint_remaining_offset",
-    "joint_drop_positions",
-    "joint_remaining_positions",
-)
-"""Fused ModDown/rescale tables; a restored prime set adds ``joint_restore``,
-``joint_product_parameters``, and ``joint_target_keep_positions``."""
-
-MODDOWN_RESTORE_TABLE_NAMES = (
-    "joint_restore",
-    "joint_product_parameters",
-    "joint_target_keep_positions",
-)
-
-
-def centered_moddown_rescale_names(rescale_rounding: str) -> tuple[str, ...]:
-    """Name the tables of the centered P quotient followed by exact rescaling."""
-    return (
-        *(
-            f"joint_crt_{part}_{name}"
-            for part in ("d", "t")
-            for name in CRT_OPERANDS
-        ),
-        "joint_crt_p_inverse",
-        "joint_crt_inverses",
-        "joint_crt_ordered_parameters",
-        *(("joint_crt_half",) if rescale_rounding == "nearest" else ()),
-    )
-
-
 def moddown_rescale_tables(
     context: RnsContext,
     q_prime_ids: tuple[int, ...],
@@ -230,8 +190,8 @@ def moddown_rescale_tables(
     """
     names, tensors = rns_ops.joint_rescale_table_set(
         context.rns_parameter_tensor,
-        list(context.config.moduli),
-        context.config.logN,
+        list(context.parameters.primes),
+        context.parameters.ring.logN,
         list(q_prime_ids),
         list(p_prime_ids),
         list(drop_prime_ids),

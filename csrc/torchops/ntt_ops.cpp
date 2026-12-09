@@ -45,7 +45,8 @@ TORCH_LIBRARY_FRAGMENT(fhelium_ntt_ops, m) {
       "forward_ntt_montgomery_compact_keyswitch_accumulate_(Tensor(a!) "
       "coefficient_digit_qp, Tensor forward_twiddles, Tensor rns_params, "
       "Tensor key_digit_qp, Tensor(b!) accumulator0_qp, Tensor(c!) "
-      "accumulator1_qp, int key_row_start, int key_p_row_start=-1) -> ()");
+      "accumulator1_qp, int key_row_start, int key_p_row_start=-1, int "
+      "skip_row_start=0, int skip_row_count=0) -> ()");
   m.def(
       "forward_ntt_montgomery_power_of_two_radix_compact_(Tensor(a!) "
       "montgomery_residues, Tensor outer_twiddles, Tensor radix_root_powers, "

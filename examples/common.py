@@ -16,7 +16,7 @@ from fhelium import (
     Preset,
     compatible_ntt_backends,
 )
-from fhelium.config import CkksConfig
+from fhelium.config import CkksParameters
 from fhelium.eager import Engine
 
 
@@ -36,7 +36,7 @@ def parse_preset(name: str) -> Preset:
 def add_engine_args(
     parser: argparse.ArgumentParser,
     *,
-    default_preset: str = Preset.slots32768_scale40_depth34.value,
+    default_preset: str = Preset.slots32768_scale40_levels34.value,
     initial_device: str = "cpu",
 ) -> None:
     parser.add_argument(
@@ -61,16 +61,16 @@ def add_engine_args(
         help=(
             "Optional NTT backend name, e.g. radix16_compact. Strict "
             "fixed-radix backends reject incompatible logN values; omit to "
-            "use the config default."
+            "use the parameters default."
         ),
     )
 
 
 def _execution_configuration(
     args: argparse.Namespace,
-) -> tuple[CkksConfig, torch.device, str | None]:
+) -> tuple[CkksParameters, torch.device, str | None]:
     preset = parse_preset(args.preset)
-    cfg = CkksConfig.parse(preset)
+    cfg = CkksParameters.parse(preset)
     device = torch.device(args.device)
     ntt_backend = args.ntt_backend
     if args.ntt_backend is not None:

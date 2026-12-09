@@ -63,22 +63,20 @@ def main() -> None:
         return
 
     device = torch.device(args.device)
-    config = fh.CkksConfig.parse(fh.Preset.slots8192_scale40_depth7)
-    engine = Engine(config, rng_seed=15)
+    parameters = fh.CkksParameters.parse(fh.Preset.slots8192_scale40_levels7)
+    engine = Engine(parameters, rng_seed=15)
     declared_key = engine.declare_key(RotationKey, rotation_step=1)
 
     @fc.compile
     def layer(value: Ciphertext, weight: torch.Tensor) -> Ciphertext:
         plain = engine.prepare_compressed_plaintext(
-            weight, depth=value.depth, device=value.device
+            weight, basis=value.prime_ids, device=value.device
         )
         rotated = engine.add(value, engine.rotate_with_key(value, declared_key))
         product = engine.multiply_plaintext(
             engine.coefficient_domain_to_ntt_domain(rotated), plain
         )
-        return engine.rescale_to_next_depth(
-            engine.ntt_domain_to_coefficient_domain(product)
-        )
+        return engine.rescale(engine.ntt_domain_to_coefficient_domain(product))
 
     # The client's keys; the artifact binds them when it is loaded.
     secret_key = engine.create_secret_key(device=device)
@@ -87,7 +85,9 @@ def main() -> None:
     weight = torch.linspace(0.1, 0.2, _SIZE, dtype=torch.float64, device=device)
     clear = torch.linspace(-0.2, 0.3, _SIZE, dtype=torch.float64)
     x = engine.encrypt_message(
-        clear.repeat(config.num_slots // _SIZE), public_key, device=device
+        clear.repeat(parameters.ring.num_slots // _SIZE),
+        public_key,
+        device=device,
     )
     context = (
         TemporaryDirectory(prefix="fhelium-export-")
@@ -98,7 +98,9 @@ def main() -> None:
         directory = Path(root)
         directory.mkdir(parents=True, exist_ok=True)
         artifact = directory / "layer.fhelium"
-        fc.export(layer, artifact, signatures=[(x, weight)], overwrite=True)
+        fc.export(
+            layer, artifact, signatures={"layer": (x, weight)}, overwrite=True
+        )
         fh.save_value(
             rotation_key, directory / "key-rotation-1.fhelium", overwrite=True
         )
@@ -137,7 +139,7 @@ def main() -> None:
         print_table(
             ["result", "value"],
             [
-                ["depth", result.depth],
+                ["Q primes", len(result.prime_ids)],
                 ["scale", f"{result.scale:.6e}"],
                 ["max abs error", f"{error:.3e}"],
             ],

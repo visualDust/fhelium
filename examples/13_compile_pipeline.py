@@ -2,7 +2,7 @@
 
 """Inspect the MLIR program of a compiled function and compose its pass pipeline.
 
-``fc.capture`` records the Engine operations that a function applies to its Ciphertext arguments as an MLIR ``fhelium_ckks`` function. Each value type carries the value's depth, actual scale, polynomial domain, residue representation and component count, and evaluation keys appear as typed materials. A ``fc.Pipeline`` runs textual MLIR passes and Python-defined passes on the captured module in order. ``fc.compile`` accepts the same pipeline, then lowers the result to RNS/NTT operations, fuses them into generated kernels, links them against the Backend and schedules them. The example prints the captured program, the operation counts after each stage, and the error of the compiled call against Eager.
+``fc.capture`` records the Engine operations that a function applies to its Ciphertext arguments as an MLIR ``fhelium_ckks`` function. Each value type carries the value's basis, actual scale, polynomial domain, residue representation and component count, and evaluation keys appear as typed materials. A ``fc.Pipeline`` runs textual MLIR passes and Python-defined passes on the captured module in order. ``fc.compile`` accepts the same pipeline, then lowers the result to RNS/NTT operations, fuses them into generated kernels, links them against the Backend and schedules them. The example prints the captured program, the operation counts after each stage, and the error of the compiled call against Eager.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from collections import Counter
 import torch
 from common import print_table
 
-from fhelium import CkksConfig, Preset, compile as fc
+from fhelium import CkksParameters, Preset, compile as fc
 from fhelium.eager import Engine
 from fhelium.values import Ciphertext
 
@@ -33,8 +33,8 @@ def main() -> None:
     args = parser.parse_args()
     device = torch.device(args.device)
 
-    config = CkksConfig.parse(Preset.slots8192_scale40_depth7)
-    engine = Engine(config, rng_seed=13)
+    parameters = CkksParameters.parse(Preset.slots8192_scale40_levels7)
+    engine = Engine(parameters, rng_seed=13)
     secret_key = engine.create_secret_key(device=device)
     public_key = engine.create_public_key(secret_key, device=device)
     relinearization_key = engine.create_relinearization_key(
@@ -45,7 +45,7 @@ def main() -> None:
     )
 
     def rotated_square(x: Ciphertext) -> Ciphertext:
-        """``(x + roll(x, rotation))^2``, rescaled to the next depth."""
+        """``(x + roll(x, rotation))^2``, rescaled to the next level."""
 
         mixed = engine.add(x, engine.rotate_with_key(x, rotation_key))
         ntt = engine.coefficient_domain_to_ntt_domain(mixed)
@@ -53,7 +53,9 @@ def main() -> None:
             engine.multiply(ntt, ntt), relinearization_key, rescale=True
         )
 
-    clear_x = torch.linspace(-0.5, 0.5, config.num_slots, dtype=torch.float64)
+    clear_x = torch.linspace(
+        -0.5, 0.5, parameters.ring.num_slots, dtype=torch.float64
+    )
     x = engine.encrypt_message(clear_x, public_key, device=device)
 
     # Capture records one call; the keys become typed materials of the function.
@@ -67,10 +69,15 @@ def main() -> None:
     pipeline.run(captured)
     after_pipeline = operation_counts(captured.function)
 
-    # cache=False compiles in this process, so the lowered function is available
-    # even when an earlier run stored this specialization in the persistent cache.
+    # cache=False with on_miss="compile" lowers and links on this call in this
+    # process, so the lowered function is available even when an earlier run
+    # stored this specialization in the persistent cache.
     compiled = fc.compile(
-        rotated_square, engine=engine, pipeline=pipeline, cache=False
+        rotated_square,
+        engine=engine,
+        pipeline=pipeline,
+        cache=False,
+        on_miss="compile",
     )
     result = compiled(x)
     (specialization,) = compiled.specializations
@@ -90,7 +97,7 @@ def main() -> None:
     print_table(
         ["result", "value"],
         [
-            ["depth", result.depth],
+            ["level", engine.parameters.chain.level(result.prime_ids)],
             ["scale", f"{result.scale:.6e}"],
             [
                 "max abs error",

@@ -1,7 +1,7 @@
 //===- LogicalOps.td - FHElium logical dialect -------------*- tablegen -*-===//
 //
 // Slot-vector arithmetic on CKKS ciphertexts whose relinearization, rescaling
-// and depth/scale alignment are placed by fhelium-place-ckks-management.
+// and basis/scale alignment are placed by fhelium-place-ckks-management.
 //
 //===----------------------------------------------------------------------===//
 
@@ -75,7 +75,7 @@ def Logical_AddScalarOp : Logical_Op<"add_scalar"> {
 }
 
 def Logical_MultiplyScalarOp : Logical_Op<"multiply_scalar"> {
-  let summary = "Slotwise $z = u x$; an integer `scalar` multiplies the residues without consuming depth, an f64 `scalar` is encoded at the default scale and rescaled";
+  let summary = "Slotwise $z = u x$; an integer `scalar` multiplies the residues without a rescale, an f64 `scalar` is encoded at the default scale and rescaled";
   let arguments = (ins AnyType:$source, AnyAttrOf<[APIntAttr, F64Attr]>:$scalar);
   let assemblyFormat = "$source attr-dict `:` type($source) `->` type($result)";
   let hasFolder = 1;

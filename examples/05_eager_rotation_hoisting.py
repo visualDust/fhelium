@@ -3,7 +3,7 @@
 """Benchmark grouped rotation hoisting against independent rotations.
 
 Example:
-    python examples/05_eager_rotation_hoisting.py --preset slots32768-scale40-depth34 --counts 4,8,16
+    python examples/05_eager_rotation_hoisting.py --preset slots32768-scale40-levels34 --counts 4,8,16
 """
 
 from __future__ import annotations
@@ -73,14 +73,16 @@ def _parse_counts(text: str) -> list[int]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    add_engine_args(parser, default_preset="slots32768-scale40-depth34")
+    add_engine_args(parser, default_preset="slots32768-scale40-levels34")
     parser.add_argument("--counts", type=_parse_counts, default=[4, 8, 16])
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--runs", type=int, default=20)
-    parser.add_argument("--depth", type=int, default=0)
+    parser.add_argument("--level", type=int)
     args = parser.parse_args()
 
     engine = make_engine(args)
+    if args.level is None:
+        args.level = len(engine.parameters.chain) - 1
     max_count = max(args.counts)
     rotation_steps_all = list(range(1, max_count + 1))
 
@@ -93,7 +95,9 @@ def main() -> None:
     message = (
         0.01 * torch.sin(idx * 0.001) + 0.005 * torch.cos(idx * 0.003)
     ).to(torch.complex128)
-    ct = engine.encrypt_message(message, depth=args.depth)
+    ct = engine.encrypt_message(
+        message, basis=engine.parameters.chain[args.level]
+    )
     sync_if_cuda(device)
 
     rows = []
@@ -135,7 +139,7 @@ def main() -> None:
         torch.cuda.empty_cache()
 
     print(
-        f"Engine: preset={args.preset}, depth={args.depth}, device={args.device}, runs={args.runs}, warmup={args.warmup}"
+        f"Engine: preset={args.preset}, level={args.level}, device={args.device}, runs={args.runs}, warmup={args.warmup}"
     )
     print_table(
         [

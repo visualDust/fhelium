@@ -1,6 +1,6 @@
 #include "mixed_radix_cuda.h"
-#include "modup_tiled.cuh"
 #include "crt_basis_extend.cuh"
+#include "modup_tiled.cuh"
 
 #include <ATen/native/CanUse32BitIndexMath.h>
 
@@ -44,15 +44,17 @@ __global__ void mixed_radix_decompose_kernel(
     const CudaTensorAccessor32<scalar_t, 1> neg_inv_modulus_lo,
     const CudaTensorAccessor32<scalar_t, 1> neg_inv_modulus_hi) {
   constexpr int MAX_DIGIT_ROWS = 16;
-  const int coefficient = blockIdx.x * blockDim.x + threadIdx.x;
-  const int batch = blockIdx.z;
+  const int coefficient = blockIdx.z * blockDim.x + threadIdx.x;
+  const int batch = blockIdx.x;
   const int row_count = source.size(1);
   if (coefficient >= source.size(2)) return;
 
   scalar_t local_digits[local_workspace ? MAX_DIGIT_ROWS : 1];
   auto digits = [&](int row) -> scalar_t& {
-    if constexpr (local_workspace) return local_digits[row];
-    else return out[batch][row][coefficient];
+    if constexpr (local_workspace)
+      return local_digits[row];
+    else
+      return out[batch][row][coefficient];
   };
   const scalar_t first_residue = reduce_lazy_montgomery_operand(
       source[batch][0][coefficient], modulus_lo[0], modulus_hi[0]);
@@ -109,15 +111,22 @@ static torch::Tensor mixed_radix_decompose_cuda_impl(
     const torch::Tensor neg_inv_modulus_lo,
     const torch::Tensor neg_inv_modulus_hi,
     const std::optional<torch::Tensor>& output_buffer) {
-  auto out = output_buffer ? *output_buffer : torch::empty_like(source_residues);
+  auto out =
+      output_buffer ? *output_buffer : torch::empty_like(source_residues);
   const auto source = view_rns_batch_3d(source_residues, "source_residues");
   auto output = output_buffer
-      ? view_rns_output_3d(out, source_residues, source.size(1),
-                           {source_residues, mixed_radix_normalizers,
-                            mixed_radix_propagation_coefficients, modulus_lo,
-                            modulus_hi, neg_inv_modulus_lo, neg_inv_modulus_hi},
-                           "mixed_radix_decompose")
-      : view_rns_batch_3d(out, "out");
+                    ? view_rns_output_3d(out,
+                                         source_residues,
+                                         source.size(1),
+                                         {source_residues,
+                                          mixed_radix_normalizers,
+                                          mixed_radix_propagation_coefficients,
+                                          modulus_lo,
+                                          modulus_hi,
+                                          neg_inv_modulus_lo,
+                                          neg_inv_modulus_hi},
+                                         "mixed_radix_decompose")
+                    : view_rns_batch_3d(out, "out");
   if (output_buffer) {
     TORCH_CHECK(at::native::canUse32BitIndexMath(output),
                 "mixed_radix_decompose output strides exceed 32-bit indexing");
@@ -151,37 +160,54 @@ static torch::Tensor mixed_radix_decompose_cuda_impl(
                 "mixed_radix_decompose tables must share the source device");
   }
   const int device = source_residues.device().index();
-  cudaSetDevice(device);
+  fhelium::gpu::set_device(device);
   auto stream = at::cuda::getCurrentCUDAStream(device);
-  dim3 grid((source.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-            1,
-            source.size(0));
+  const fhelium::work::Planes planes{
+      source.size(0), source.size(1), source.size(2)};
   AT_DISPATCH_INTEGRAL_TYPES(
       source_residues.scalar_type(), "mixed_radix_decompose", [&] {
         if (source.size(1) <= 16) {
-        mixed_radix_decompose_kernel<scalar_t, true>
-            <<<grid, kCudaBlockSize, 0, stream>>>(
-                FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
-                FHELIUM_CUDA_ACCESSOR32(source, scalar_t, 3),
-                FHELIUM_CUDA_ACCESSOR32(mixed_radix_normalizers, scalar_t, 1),
-                FHELIUM_CUDA_ACCESSOR32(
-                    mixed_radix_propagation_coefficients, scalar_t, 2),
-                FHELIUM_CUDA_ACCESSOR32(modulus_lo, scalar_t, 1),
-                FHELIUM_CUDA_ACCESSOR32(modulus_hi, scalar_t, 1),
-                FHELIUM_CUDA_ACCESSOR32(neg_inv_modulus_lo, scalar_t, 1),
-                FHELIUM_CUDA_ACCESSOR32(neg_inv_modulus_hi, scalar_t, 1));
+          fhelium_launch(
+              mixed_radix_decompose_kernel<scalar_t, true>,
+              fhelium::work::mixed_radix_decompose_config(planes),
+              stream,
+              [&](fhelium::describe::Work& work) {
+                const fhelium::describe::Operands operands{
+                    source, mixed_radix_propagation_coefficients, output};
+                work.add(fhelium::work::mixed_radix_decompose(
+                             planes, sizeof(scalar_t), operands.bytes()),
+                         operands);
+              },
+              FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
+              FHELIUM_CUDA_ACCESSOR32(source, scalar_t, 3),
+              FHELIUM_CUDA_ACCESSOR32(mixed_radix_normalizers, scalar_t, 1),
+              FHELIUM_CUDA_ACCESSOR32(
+                  mixed_radix_propagation_coefficients, scalar_t, 2),
+              FHELIUM_CUDA_ACCESSOR32(modulus_lo, scalar_t, 1),
+              FHELIUM_CUDA_ACCESSOR32(modulus_hi, scalar_t, 1),
+              FHELIUM_CUDA_ACCESSOR32(neg_inv_modulus_lo, scalar_t, 1),
+              FHELIUM_CUDA_ACCESSOR32(neg_inv_modulus_hi, scalar_t, 1));
         } else {
-        mixed_radix_decompose_kernel<scalar_t, false>
-            <<<grid, kCudaBlockSize, 0, stream>>>(
-                FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
-                FHELIUM_CUDA_ACCESSOR32(source, scalar_t, 3),
-                FHELIUM_CUDA_ACCESSOR32(mixed_radix_normalizers, scalar_t, 1),
-                FHELIUM_CUDA_ACCESSOR32(
-                    mixed_radix_propagation_coefficients, scalar_t, 2),
-                FHELIUM_CUDA_ACCESSOR32(modulus_lo, scalar_t, 1),
-                FHELIUM_CUDA_ACCESSOR32(modulus_hi, scalar_t, 1),
-                FHELIUM_CUDA_ACCESSOR32(neg_inv_modulus_lo, scalar_t, 1),
-                FHELIUM_CUDA_ACCESSOR32(neg_inv_modulus_hi, scalar_t, 1));
+          fhelium_launch(
+              mixed_radix_decompose_kernel<scalar_t, false>,
+              fhelium::work::mixed_radix_decompose_config(planes),
+              stream,
+              [&](fhelium::describe::Work& work) {
+                const fhelium::describe::Operands operands{
+                    source, mixed_radix_propagation_coefficients, output};
+                work.add(fhelium::work::mixed_radix_decompose(
+                             planes, sizeof(scalar_t), operands.bytes()),
+                         operands);
+              },
+              FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
+              FHELIUM_CUDA_ACCESSOR32(source, scalar_t, 3),
+              FHELIUM_CUDA_ACCESSOR32(mixed_radix_normalizers, scalar_t, 1),
+              FHELIUM_CUDA_ACCESSOR32(
+                  mixed_radix_propagation_coefficients, scalar_t, 2),
+              FHELIUM_CUDA_ACCESSOR32(modulus_lo, scalar_t, 1),
+              FHELIUM_CUDA_ACCESSOR32(modulus_hi, scalar_t, 1),
+              FHELIUM_CUDA_ACCESSOR32(neg_inv_modulus_lo, scalar_t, 1),
+              FHELIUM_CUDA_ACCESSOR32(neg_inv_modulus_hi, scalar_t, 1));
         }
       });
   return out;
@@ -194,9 +220,9 @@ __global__ void mixed_radix_basis_extend_to_montgomery_kernel(
     const CudaTensorAccessor32<scalar_t, 3> digits,
     const CudaTensorAccessor32<scalar_t, 2> extension_coeffs,
     const CudaTensorAccessor32<scalar_t, 2> params) {
-  const int destination_row = blockIdx.x;
+  const int destination_row = blockIdx.z;
   const int coefficient = blockIdx.y * blockDim.x + threadIdx.x;
-  const int batch = blockIdx.z;
+  const int batch = blockIdx.x;
   if (coefficient >= digits.size(2)) return;
 
   const scalar_t twice_modulus =
@@ -244,12 +270,15 @@ static torch::Tensor mixed_radix_basis_extend_to_montgomery_cuda_impl(
     sizes[sizes.size() - 2] = destination_row_count;
     out = torch::empty(sizes, mixed_radix_components.options());
   }
-  auto output = output_buffer
-      ? view_rns_output_3d(out, mixed_radix_components, destination_row_count,
-                           {mixed_radix_components,
-                            basis_extension_coefficients, rns_params},
-                           "mixed_radix_basis_extend_to_montgomery")
-      : view_rns_batch_3d(out, "out");
+  auto output = output_buffer ? view_rns_output_3d(
+                                    out,
+                                    mixed_radix_components,
+                                    destination_row_count,
+                                    {mixed_radix_components,
+                                     basis_extension_coefficients,
+                                     rns_params},
+                                    "mixed_radix_basis_extend_to_montgomery")
+                              : view_rns_batch_3d(out, "out");
   if (output_buffer) {
     TORCH_CHECK(at::native::canUse32BitIndexMath(output),
                 "mixed_radix_basis_extend_to_montgomery output strides exceed "
@@ -259,7 +288,8 @@ static torch::Tensor mixed_radix_basis_extend_to_montgomery_cuda_impl(
       output, rns_params, "mixed_radix_basis_extend_to_montgomery");
   TORCH_CHECK(rns_params.size(0) >= RNS_PARAMETER_COUNT,
               "mixed_radix_basis_extend_to_montgomery requires at least ",
-              RNS_PARAMETER_COUNT, " parameter rows");
+              RNS_PARAMETER_COUNT,
+              " parameter rows");
   TORCH_CHECK(basis_extension_coefficients.dim() == 2 &&
                   basis_extension_coefficients.size(0) == digits.size(1) - 1 &&
                   (digits.size(1) == 1 ||
@@ -277,22 +307,32 @@ static torch::Tensor mixed_radix_basis_extend_to_montgomery_cuda_impl(
               "mixed_radix_basis_extend_to_montgomery tables must share the "
               "input device");
   const int device = mixed_radix_components.device().index();
-  cudaSetDevice(device);
+  fhelium::gpu::set_device(device);
   auto stream = at::cuda::getCurrentCUDAStream(device);
-  dim3 grid(output.size(1),
-            (digits.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-            digits.size(0));
+  const fhelium::work::Planes planes{
+      digits.size(0), output.size(1), digits.size(2)};
   AT_DISPATCH_INTEGRAL_TYPES(
       mixed_radix_components.scalar_type(),
       "mixed_radix_basis_extend_to_montgomery",
       [&] {
-        mixed_radix_basis_extend_to_montgomery_kernel<scalar_t>
-            <<<grid, kCudaBlockSize, 0, stream>>>(
-                FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
-                FHELIUM_CUDA_ACCESSOR32(digits, scalar_t, 3),
-                FHELIUM_CUDA_ACCESSOR32(
-                    basis_extension_coefficients, scalar_t, 2),
-                FHELIUM_CUDA_ACCESSOR32(rns_params, scalar_t, 2));
+        fhelium_launch(
+            mixed_radix_basis_extend_to_montgomery_kernel<scalar_t>,
+            fhelium::work::tiled(planes),
+            stream,
+            [&](fhelium::describe::Work& work) {
+              const fhelium::describe::Operands operands{
+                  digits, basis_extension_coefficients, rns_params, output};
+              work.add(
+                  fhelium::work::mixed_radix_basis_extend(planes,
+                                                          digits.size(1),
+                                                          sizeof(scalar_t),
+                                                          operands.bytes()),
+                  operands);
+            },
+            FHELIUM_CUDA_ACCESSOR32(output, scalar_t, 3),
+            FHELIUM_CUDA_ACCESSOR32(digits, scalar_t, 3),
+            FHELIUM_CUDA_ACCESSOR32(basis_extension_coefficients, scalar_t, 2),
+            FHELIUM_CUDA_ACCESSOR32(rns_params, scalar_t, 2));
       });
   return out;
 }
@@ -305,10 +345,14 @@ torch::Tensor mixed_radix_decompose_cuda(
     const torch::Tensor modulus_hi,
     const torch::Tensor neg_inv_modulus_lo,
     const torch::Tensor neg_inv_modulus_hi) {
-  return mixed_radix_decompose_cuda_impl(
-      source_residues, mixed_radix_normalizers,
-      mixed_radix_propagation_coefficients, modulus_lo, modulus_hi,
-      neg_inv_modulus_lo, neg_inv_modulus_hi, std::nullopt);
+  return mixed_radix_decompose_cuda_impl(source_residues,
+                                         mixed_radix_normalizers,
+                                         mixed_radix_propagation_coefficients,
+                                         modulus_lo,
+                                         modulus_hi,
+                                         neg_inv_modulus_lo,
+                                         neg_inv_modulus_hi,
+                                         std::nullopt);
 }
 
 void mixed_radix_decompose_out_cuda(
@@ -320,10 +364,14 @@ void mixed_radix_decompose_out_cuda(
     const torch::Tensor neg_inv_modulus_lo,
     const torch::Tensor neg_inv_modulus_hi,
     torch::Tensor out) {
-  mixed_radix_decompose_cuda_impl(
-      source_residues, mixed_radix_normalizers,
-      mixed_radix_propagation_coefficients, modulus_lo, modulus_hi,
-      neg_inv_modulus_lo, neg_inv_modulus_hi, out);
+  mixed_radix_decompose_cuda_impl(source_residues,
+                                  mixed_radix_normalizers,
+                                  mixed_radix_propagation_coefficients,
+                                  modulus_lo,
+                                  modulus_hi,
+                                  neg_inv_modulus_lo,
+                                  neg_inv_modulus_hi,
+                                  out);
 }
 
 torch::Tensor mixed_radix_basis_extend_to_montgomery_cuda(
@@ -332,8 +380,11 @@ torch::Tensor mixed_radix_basis_extend_to_montgomery_cuda(
     const torch::Tensor rns_params,
     const int64_t destination_row_count) {
   return mixed_radix_basis_extend_to_montgomery_cuda_impl(
-      mixed_radix_components, basis_extension_coefficients, rns_params,
-      destination_row_count, std::nullopt);
+      mixed_radix_components,
+      basis_extension_coefficients,
+      rns_params,
+      destination_row_count,
+      std::nullopt);
 }
 
 void mixed_radix_basis_extend_to_montgomery_out_cuda(
@@ -342,7 +393,9 @@ void mixed_radix_basis_extend_to_montgomery_out_cuda(
     const torch::Tensor rns_params,
     const int64_t destination_row_count,
     torch::Tensor out) {
-  mixed_radix_basis_extend_to_montgomery_cuda_impl(
-      mixed_radix_components, basis_extension_coefficients, rns_params,
-      destination_row_count, out);
+  mixed_radix_basis_extend_to_montgomery_cuda_impl(mixed_radix_components,
+                                                   basis_extension_coefficients,
+                                                   rns_params,
+                                                   destination_row_count,
+                                                   out);
 }

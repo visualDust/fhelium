@@ -36,10 +36,10 @@ def main() -> int:
         print(f"            {detail}")
     print(f"backends    {', '.join(status.backends) or 'none'}")
     for preset in (
-        fh.Preset.slots8192_scale40_depth7,
-        fh.Preset.slots65536_scale40_depth75,
+        fh.Preset.slots8192_scale40_levels7,
+        fh.Preset.slots65536_scale40_levels75,
     ):
-        log_n = fh.CkksConfig.parse(preset).logN
+        log_n = fh.CkksParameters.parse(preset).logN
         backends = ", ".join(fh.compatible_ntt_backends(log_n))
         print(f"ntt N=2^{log_n:<3d} {backends}")
 

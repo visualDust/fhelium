@@ -39,10 +39,10 @@ def PlaceCkksManagement : Pass<"fhelium-place-ckks-management", "::mlir::func::F
     relinearized; before an addition of a public Tensor or a scalar, it is
     relinearized and rescaled. A join of two operands with equal state adds
     them as they are; otherwise both are relinearized and rescaled and then
-    aligned: the operand at the lower depth is mod-switched when that gives
+    aligned: the operand earlier on the module chain is mod-switched when that gives
     the other's actual scale, and otherwise multiplied by the integer
     $\mathrm{round}(\Delta_b D/(\Delta_a R))$ and rescaled onto the other's
-    depth, recording its scale $\Delta_b$. Relinearization and rescaling
+    basis, recording its scale $\Delta_b$. Relinearization and rescaling
     update the managed value, so later uses see the applied state. A use by
     another operation or the function return applies everything pending.
     With `explicit`, written `relinearize` and `rescale` operations (with

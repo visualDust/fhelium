@@ -11,8 +11,8 @@ __global__ void forward_ntt_indexed_stage_kernel(
     const CudaTensorAccessor32<scalar_t, 2> params_acc,
     const int stage) {
   // Thread Indexing
-  const int row = blockIdx.x;
-  const int batch = blockIdx.z;
+  const int row = blockIdx.z;
+  const int batch = blockIdx.x;
   const int j = blockIdx.y * kCudaBlockSize + threadIdx.x;
 
   // Montgomery constants.

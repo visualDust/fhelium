@@ -34,13 +34,11 @@ def _balanced_layer_groups(
     )
 
 
-def _cyclotomic_orbit(slots: int, generator: int) -> np.ndarray:
-    r"""Enumerate $1,g,g^2,\ldots,g^{S-1}\pmod{4S}$ as `[slot]`.
+def _cyclotomic_orbit(slots: int) -> np.ndarray:
+    r"""Enumerate $1,5,5^2,\ldots,5^{S-1}\pmod{4S}$ as `[slot]`.
 
-    The returned CPU `uint64` tensor has shape `[slot]`. A valid full-slot
-    generator must visit $S$ distinct odd exponents.
-    Rejecting a shorter orbit here prevents a transform table from silently
-    using a different slot ordering than the codec and rotation keys.
+    The returned CPU `uint64` tensor has shape `[slot]` and follows the slot
+    order of the codec and rotation keys.
     """
 
     modulus = 4 * slots
@@ -49,11 +47,7 @@ def _cyclotomic_orbit(slots: int, generator: int) -> np.ndarray:
     value = 1
     for index in range(slots):
         orbit[index] = value
-        value = (value * generator) & mask
-    if len(set(int(value) for value in orbit)) != slots:
-        raise ValueError(
-            f'generator {generator} does not produce a full slot orbit'
-        )
+        value = (value * 5) & mask
     return orbit
 
 
@@ -192,7 +186,7 @@ def _compose_diagonal_transforms(
 
     If $A_i$ and $B_j$ are diagonals at offsets $i$ and $j$, their composed
     contribution is $B_j\odot\operatorname{Rot}_j(A_i)$ at offset $i+j$.
-    This algebraic composition collapses several one-depth butterflies into a
+    This algebraic composition collapses several one-level butterflies into a
     single diagonal stage without using sampled matrix multiplication.
     """
 
@@ -232,8 +226,8 @@ class Radix2FourierTransformCompiler:
     scale selected later by the evaluator.
 
     `stage_count` controls only algebraic layer collapse. A smaller value
-    consumes fewer CKKS depths but materializes more diagonals in each stage;
-    a larger value retains sparse butterflies but spends more depths.  The
+    consumes fewer CKKS levels but materializes more diagonals in each stage;
+    a larger value retains sparse butterflies but spends more levels.  The
     choice of direct, BSGS, distributed, or custom execution remains
     independent. ``scale_stage`` places the transform's numerical factor in
     one selected stage; None uses the first forward or final inverse stage.
@@ -252,21 +246,19 @@ class Radix2FourierTransformCompiler:
         *,
         slots: int,
         direction: TransformDirection,
-        generator: int,
         scale: float = 1.0,
     ) -> tuple[LinearTransform, ...]:
         r"""Compile $C$ or $T$ into ordered cyclic-diagonal stages.
 
         Compilation proceeds in four steps:
 
-        1. validate the cyclotomic slot orbit and build root tables;
+        1. build the cyclotomic slot orbit and root tables;
         2. construct one three-diagonal transform per radix-2 layer;
         3. compose adjacent layers according to ``stage_count``;
         4. fold `scale` into the first forward stage or final inverse
            stage so the normalization is applied once in the complete transform.
 
-        `slots` is $S$ and every stored diagonal has axes `[slot]`. `generator`
-        must enumerate $S$ distinct odd cyclotomic exponents modulo $4S$.
+        `slots` is $S$ and every stored diagonal has axes `[slot]`.
         `direction` chooses $C$ or $T$. Returns immutable CPU `complex128`
         stages in online execution order; compilation performs no encryption.
         """
@@ -280,7 +272,7 @@ class Radix2FourierTransformCompiler:
         log_slots = int(np.log2(slots))
         groups = _balanced_layer_groups(log_slots, self.stage_count)
         roots = _root_powers(slots)
-        orbit = _cyclotomic_orbit(slots, generator)
+        orbit = _cyclotomic_orbit(slots)
         if direction == 'coeffs_to_slots':
             coefficients = _forward_layer_coefficients(
                 roots,

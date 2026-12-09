@@ -8,7 +8,13 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 
 from fhelium.utils.rotation import decompose_signed_power_of_two_rotation
-from fhelium.values import EvaluationKeySet, RotationKey, SecretKey
+from fhelium.values import (
+    EvaluationKeyLayout,
+    EvaluationKeyRequirements,
+    EvaluationKeySet,
+    RotationKey,
+    SecretKey,
+)
 
 from fhelium.algorithms.linear._evaluators import BsgsPlan, DirectPlan
 
@@ -16,7 +22,7 @@ if TYPE_CHECKING:
     from ._plan import _Bound as FullSlotBootstrap
 
 
-# Generation depth, actual stored prime rows, and actual stored digit supports.
+# Generation level, actual stored prime rows, and actual stored digit supports.
 _Layout = tuple[int, tuple[int, ...], tuple[tuple[int, ...], ...]]
 _Addition = tuple[int, _Layout]
 _Consumer = tuple[int | None, tuple[int, ...], str, tuple[int, ...]]
@@ -31,9 +37,9 @@ def _offsets(steps: Iterable[int], ring_dimension: int) -> tuple[int, ...]:
 
 
 def _stage_rotation_uses(
-    evaluator: Any, transform: Any, input_depth: int
+    evaluator: Any, transform: Any, input_level: int
 ) -> tuple[tuple[int | None, tuple[int, ...], str], ...]:
-    """Describe the depth, logical offsets and sharing of each rotation consumer.
+    """Describe the level, logical offsets and sharing of each rotation consumer.
 
     Hoisted babies share decomposition only when their selected direct keys have one stored layout. Aggregate giants require a common layout for their final key switches; composed prefixes remain independent. Unknown custom consumers retain full-basis coverage and one common layout for every primitive.
     """
@@ -41,7 +47,7 @@ def _stage_rotation_uses(
     if type(evaluator) is DirectPlan:
         return (
             (
-                input_depth,
+                input_level,
                 _offsets(
                     evaluator.required_rotation_offsets(transform),
                     ring_dimension,
@@ -58,7 +64,7 @@ def _stage_rotation_uses(
         giants = _offsets(groups, ring_dimension)
         uses = (
             (
-                input_depth,
+                input_level,
                 babies,
                 "hoisted" if evaluator.hoist_baby_rotations else "independent",
             ),
@@ -67,7 +73,7 @@ def _stage_rotation_uses(
             aggregate = evaluator.giant_step_reduction == "aggregate"
             uses += (
                 (
-                    input_depth if aggregate else input_depth + 1,
+                    input_level if aggregate else input_level - 1,
                     giants,
                     "aggregate" if aggregate else "independent",
                 ),
@@ -87,7 +93,7 @@ def _stage_rotation_uses(
 def _select_rotation_paths(
     engine,
     inventory: EvaluationKeySet,
-    depth: int | None,
+    level: int | None,
     offsets: Iterable[int],
     kind: str,
     device: torch.device,
@@ -97,12 +103,65 @@ def _select_rotation_paths(
 
     Independent paths may change stored layout between primitive rotations. Hoisting prefers one common direct group and otherwise uses independent paths. Aggregate final keys share a stored layout while prefixes may differ. Unknown consumers use full Q coverage and one layout for the complete paths. Steps in ``direct_steps`` cannot be satisfied by composition.
     """
-    requested = _offsets(offsets, engine.config.N)
+    requested = _offsets(offsets, engine.parameters.ring.N)
     if not requested:
         return {}
-    forced = set(_offsets(direct_steps, engine.config.N))
-    geometry = _geometry(engine, None if kind == "unknown" else depth, device)
+    forced = set(_offsets(direct_steps, engine.parameters.ring.N))
+    geometry = _geometry(engine, None if kind == "unknown" else level, device)
+    from fhelium.eager._engine import _DECLARING_KEYS
+
+    if (
+        inventory is engine.keys
+        and _DECLARING_KEYS.get() is not None
+        and kind in {"aggregate", "unknown"}
+        and inventory.select_rotations(requested, **geometry) is None
+    ):
+        with engine._declaring_keys(default_layout=True):
+            return {
+                step: (
+                    engine._evaluation_key(
+                        RotationKey, step, geometry["q_prime_ids"], device
+                    ),
+                )
+                for step in requested
+            }
     if inventory is engine.keys and engine.allow_automatic_key_generation:
+        # Aggregate finals need a common stored layout. Provision that group
+        # when the existing inventory cannot supply one; independent paths
+        # continue to reuse any covering key.
+        if (
+            kind in {"aggregate", "unknown"}
+            and inventory.select_rotations(requested, **geometry) is None
+        ):
+            layout = engine.parameters.key_layout(
+                engine.parameters.chain[
+                    -1 if level is None or kind == "unknown" else level
+                ]
+            )
+            prime_ids = (*layout.source_ids, *layout.auxiliary_ids)
+            missing = tuple(
+                EvaluationKeyLayout(
+                    "rotation",
+                    layout.source_ids,
+                    prime_ids,
+                    layout.digit_prime_ids,
+                    step,
+                )
+                for step in requested
+                if inventory.select_rotations(
+                    (step,),
+                    **geometry,
+                    key_prime_ids=prime_ids,
+                    digit_prime_ids=layout.digit_prime_ids,
+                )
+                is None
+            )
+            generated = engine.create_keys(
+                EvaluationKeyRequirements(layouts=missing), device=device
+            )
+            for key in generated:
+                engine._remember(engine._generated, key)
+            inventory.update(generated)
         # The Engine's own set adds direct keys as Eager rotations would.
         for step in requested:
             if inventory.rotation(step, **geometry) is None:
@@ -192,8 +251,12 @@ def _consumers(
     bootstrap: FullSlotBootstrap, strategy: str
 ) -> tuple[tuple[_Consumer, ...], int, int]:
     consumers: list[_Consumer] = []
-    depth = bootstrap.modulus_raise_target_depth
-    reduction_start = reduction_stop = depth
+    level = bootstrap.plan._raise_level
+    reduction_start = reduction_stop = level
+    # SubSum rotates the raised value by each step in sequence with direct keys.
+    sub_sum = _offsets(bootstrap.sub_sum_steps, 2 * bootstrap.num_slots)
+    if sub_sum:
+        consumers.append((level, sub_sum, "independent", sub_sum))
     for stages, evaluator, forward in (
         (bootstrap.coeffs_to_slots, bootstrap.coeffs_to_slots_evaluator, True),
         (bootstrap.slots_to_coeffs, bootstrap.slots_to_coeffs_evaluator, False),
@@ -206,46 +269,59 @@ def _consumers(
             ):
                 direct_babies = _offsets(
                     cast(Iterable[int], baby_offsets(transform)),
-                    bootstrap.engine.config.N,
+                    2 * transform.slots,
                 )
-            for index, (consumer_depth, offsets, kind) in enumerate(
-                _stage_rotation_uses(evaluator, transform, depth)
+            for index, (consumer_level, offsets, kind) in enumerate(
+                _stage_rotation_uses(evaluator, transform, level)
             ):
                 forced = (
                     offsets
                     if strategy == "all_required"
                     else (direct_babies if index == 0 else ())
                 )
-                consumers.append((consumer_depth, offsets, kind, forced))
-            depth += evaluator.required_depths(transform)
+                consumers.append((consumer_level, offsets, kind, forced))
+            level -= evaluator.consumed_levels(transform)
         if forward:
-            depth += bootstrap.normalization_depths
-            reduction_start = depth
-            depth += bootstrap.modular_reduction.required_depths
-            reduction_stop = depth
+            level -= bootstrap.normalization_levels
+            reduction_start = level
+            level -= bootstrap.modular_reduction.consumed_levels
+            reduction_stop = level
     return tuple(consumers), reduction_start, reduction_stop
 
 
 def _geometry(
-    engine, depth: int | None, device: torch.device
+    engine, level: int | None, device: torch.device
 ) -> dict[str, Any]:
-    config = engine.config
+    parameters = engine.parameters
     return {
-        "q_prime_ids": config.q_prime_ids(0 if depth is None else depth),
+        "q_prime_ids": parameters.chain[-1 if level is None else level],
         "p_prime_ids": None,
-        "ring_dimension": config.N,
+        "ring_dimension": parameters.ring.N,
         "dtype": engine.dtype,
         "device": device,
     }
 
 
-def _layout(engine, depth: int) -> _Layout:
-    """Describe the configuration's key layout for consumers at ``depth``."""
-    config = engine.config
-    layout = config.key_layout(depth)
+def _covers(engine, layout: _Layout, level: int | None) -> bool:
+    """Whether keys stored in ``layout`` switch values on the chain basis at position ``level``.
+
+    As in :meth:`EvaluationKeySet.select_rotations`, the basis primes must lie in the key's digits in basis order and occupy consecutive stored rows. On a suffix chain this holds for every position at or after the layout's generation position; chains that restore primes at later positions can fail it there.
+    """
+    basis = engine.parameters.chain[-1 if level is None else level]
+    represented = tuple(row for digit in layout[2] for row in digit)
+    if tuple(row for row in represented if row in basis) != basis:
+        return False
+    start = layout[1].index(basis[0])
+    return layout[1][start : start + len(basis)] == basis
+
+
+def _layout(engine, level: int) -> _Layout:
+    """Describe the configuration's key layout for consumers at level ``level``."""
+    parameters = engine.parameters
+    layout = parameters.key_layout(parameters.chain[level])
     return (
-        depth,
-        (*layout.q_prime_ids, *layout.p_prime_ids),
+        level,
+        (*layout.source_ids, *layout.auxiliary_ids),
         layout.digit_prime_ids,
     )
 
@@ -259,55 +335,57 @@ def _rotation_additions(
 ) -> tuple[_Addition, ...]:
     """Choose missing key specifications using the consumers' actual sharing.
 
-    Independent primitives choose layouts separately. Requested direct hoists that need new material retain one stored layout; already complete mixed paths are reused without generation. Aggregate consumers couple only their final keys, and unknown custom consumers couple every primitive at full depth. Candidate cost is the union of newly generated payloads across all active consumers. Equal-storage choices prefer preserving shared direct hoists. Full, active and common-layout starts seed deterministic coordinate improvement without a global-optimality claim.
+    Independent primitives choose layouts separately. Requested direct hoists that need new material retain one stored layout; already complete mixed paths are reused without generation. Aggregate consumers couple only their final keys, and unknown custom consumers couple every primitive at full level. Candidate cost is the union of newly generated payloads across all active consumers. Equal-storage choices prefer preserving shared direct hoists. Full, active and common-layout starts seed deterministic coordinate improvement without a global-optimality claim.
     """
     engine = bootstrap.engine
     consumers = tuple(
         (
-            None if kind == "unknown" else depth,
-            _offsets(steps, engine.config.N),
+            None if kind == "unknown" else level,
+            _offsets(steps, engine.parameters.ring.N),
             kind,
             _offsets(
-                steps if strategy == "all_required" else direct, engine.config.N
+                steps if strategy == "all_required" else direct,
+                engine.parameters.ring.N,
             ),
         )
-        for depth, steps, kind, direct in consumers
+        for level, steps, kind, direct in consumers
     )
     satisfied = tuple(
         _select_rotation_paths(
-            engine, inventory, depth, steps, kind, device, direct
+            engine, inventory, level, steps, kind, device, direct
         )
         is not None
-        for depth, steps, kind, direct in consumers
+        for level, steps, kind, direct in consumers
     )
     if all(satisfied):
         return ()
 
-    full = _layout(engine, 0)
+    full = _layout(engine, len(engine.parameters.chain) - 1)
     layouts = {
         full,
         *(
-            _layout(engine, depth)
-            for depth, _, _, _ in consumers
-            if depth is not None
+            _layout(engine, level)
+            for level, _, _, _ in consumers
+            if level is not None
         ),
     }
-    basis_depth = {
-        engine.config.q_prime_ids(depth): depth
-        for depth in range(engine.max_depth + 1)
+    basis_level = {
+        basis: level for level, basis in enumerate(engine.parameters.chain)
     }
     for key in inventory.rotation_keys:
         stored_q = tuple(row for digit in key.digit_prime_ids for row in digit)
-        depth = basis_depth.get(stored_q)
+        level = basis_level.get(stored_q)
         if (
-            depth is not None
+            level is not None
             and EvaluationKeySet((key,)).select_rotations(
-                (key.rotation_step,), **_geometry(engine, depth, device)
+                (key.rotation_step,), **_geometry(engine, level, device)
             )
             is not None
         ):
-            layouts.add((depth, key.prime_ids, key.digit_prime_ids))
-    ordered_layouts = tuple(sorted(layouts))
+            layouts.add((level, key.prime_ids, key.digit_prime_ids))
+    ordered_layouts = tuple(
+        sorted(layouts, key=lambda item: (-item[0], item[1:]))
+    )
     physical = dict.fromkeys(
         (key.prime_ids, key.digit_prime_ids) for key in inventory.rotation_keys
     )
@@ -315,8 +393,8 @@ def _rotation_additions(
     reproducible = {layout[1:]: layout for layout in ordered_layouts}
     available_cache: dict[tuple[object, object, int], bool] = {}
 
-    def available(depth, step, layout=None):
-        token = (depth, layout, step)
+    def available(level, step, layout=None):
+        token = (level, layout, step)
         if token not in available_cache:
             constraints = (
                 {}
@@ -325,18 +403,18 @@ def _rotation_additions(
             )
             available_cache[token] = (
                 inventory.select_rotations(
-                    (step,), **_geometry(engine, depth, device), **constraints
+                    (step,), **_geometry(engine, level, device), **constraints
                 )
                 is not None
             )
         return available_cache[token]
 
-    # An independent need is (consumption depth, primitive step). Group choices
+    # An independent need is (consumption level, primitive step). Group choices
     # activate only the prefixes needed by that choice of final stored layout.
     independent: set[tuple[int | None, int]] = set()
     groups = []
-    group_depths = []
-    for (depth, steps, kind, forced_steps), ready in zip(
+    group_levels = []
+    for (level, steps, kind, forced_steps), ready in zip(
         consumers, satisfied, strict=True
     ):
         if ready:
@@ -345,7 +423,7 @@ def _rotation_additions(
         shared_direct = kind == "hoisted" and set(steps).issubset(forced)
         if kind == "independent" or (kind == "hoisted" and not shared_direct):
             for step in steps:
-                if available(depth, step):
+                if available(level, step):
                     continue
                 path = (
                     (step,)
@@ -357,21 +435,19 @@ def _rotation_additions(
                     )
                 )
                 independent.update(
-                    (depth, part) for part in path if not available(depth, part)
+                    (level, part) for part in path if not available(level, part)
                 )
             continue
         choices = []
         for stored in physical:
             layout = reproducible.get(stored)
-            if layout is not None and layout[0] > (
-                0 if depth is None else depth
-            ):
+            if layout is not None and not _covers(engine, layout, level):
                 continue
             added: set[_Addition] = set()
             prefixes: set[tuple[int | None, int]] = set()
             valid = True
             for step in steps:
-                if available(depth, step, stored):
+                if available(level, step, stored):
                     continue
                 path = (
                     (step,)
@@ -384,7 +460,7 @@ def _rotation_additions(
                 )
                 coupled = path if kind == "unknown" else path[-1:]
                 for part in coupled:
-                    if not available(depth, part, stored):
+                    if not available(level, part, stored):
                         if layout is None:
                             valid = False
                             break
@@ -393,14 +469,14 @@ def _rotation_additions(
                     break
                 if kind == "aggregate":
                     prefixes.update(
-                        (depth, part)
+                        (level, part)
                         for part in path[:-1]
-                        if not available(depth, part)
+                        if not available(level, part)
                     )
             if valid:
                 choices.append((layout, frozenset(added), frozenset(prefixes)))
         groups.append(tuple(choices))
-        group_depths.append(depth)
+        group_levels.append(level)
 
     needs = independent | {
         need
@@ -411,7 +487,12 @@ def _rotation_additions(
     ordered_needs = tuple(
         sorted(
             needs,
-            key=lambda item: (-1 if item[0] is None else item[0], item[1]),
+            key=lambda item: (
+                -len(engine.parameters.chain)
+                if item[0] is None
+                else -cast(int, item[0]),
+                item[1],
+            ),
         )
     )
     need_indices = {need: index for index, need in enumerate(ordered_needs)}
@@ -421,23 +502,23 @@ def _rotation_additions(
             tuple(
                 (layout, frozenset(((step, layout),)), frozenset())
                 for layout in ordered_layouts
-                if layout[0] <= (0 if depth is None else depth)
+                if _covers(engine, layout, level)
             )
-            for depth, step in ordered_needs
+            for level, step in ordered_needs
         ),
     ]
-    depths = (*group_depths, *(depth for depth, _ in ordered_needs))
+    levels = (*group_levels, *(level for level, _ in ordered_needs))
     bytes_per_element = torch.iinfo(engine.dtype).bits // 8
     hoists = []
-    for depth, steps, kind, _ in consumers:
+    for level, steps, kind, _ in consumers:
         if kind == "hoisted" and steps:
             existing = {
                 stored: {
-                    step for step in steps if available(depth, step, stored)
+                    step for step in steps if available(level, step, stored)
                 }
                 for stored in physical
             }
-            hoists.append((depth, set(steps), existing))
+            hoists.append((level, set(steps), existing))
 
     def additions(assignment):
         active = set(independent)
@@ -457,39 +538,59 @@ def _rotation_additions(
         unique = additions(assignment)
         payload = sum(
             2
-            * engine.config.N
+            * engine.parameters.ring.N
             * len(layout[1])
             * len(layout[2])
             * bytes_per_element
             for _, layout in unique
         )
         unshared = 0
-        for depth, steps, existing in hoists:
+        for level, steps, existing in hoists:
             combined = {
                 stored: set(present) for stored, present in existing.items()
             }
             for step, layout in unique:
-                if layout[0] <= (0 if depth is None else depth):
+                if _covers(engine, layout, level):
                     combined.setdefault(layout[1:], set()).add(step)
             unshared += not any(
                 steps <= present for present in combined.values()
             )
-        return payload, unshared, len(unique), tuple(sorted(unique))
+        return (
+            payload,
+            unshared,
+            len(unique),
+            tuple(
+                sorted(
+                    (step, (-layout[0], *layout[1:])) for step, layout in unique
+                )
+            ),
+        )
 
-    full_start = tuple(
-        next(i for i, (layout, _, _) in enumerate(choices) if layout == full)
-        for choices in options
-    )
     active_start = tuple(
         next(
             (
                 i
                 for i, (layout, _, _) in enumerate(choices)
-                if layout == _layout(engine, 0 if depth is None else depth)
+                if layout
+                == _layout(
+                    engine,
+                    len(engine.parameters.chain) - 1
+                    if level is None
+                    else level,
+                )
             ),
             0,
         )
-        for depth, choices in zip(depths, options, strict=True)
+        for level, choices in zip(levels, options, strict=True)
+    )
+    # The full layout covers every level of a suffix chain; a level whose
+    # basis it does not cover starts from its own layout.
+    full_start = tuple(
+        next(
+            (i for i, (layout, _, _) in enumerate(choices) if layout == full),
+            active,
+        )
+        for choices, active in zip(options, active_start, strict=True)
     )
     starts = {full_start, active_start}
     for common in ordered_layouts:
@@ -524,18 +625,23 @@ def _rotation_additions(
                     current, changed = trial, True
         if score(current) < score(best):
             best = current
-    return tuple(sorted(additions(best)))
+    return tuple(
+        sorted(
+            additions(best),
+            key=lambda item: (item[0], -item[1][0], item[1][1:]),
+        )
+    )
 
 
-def _declared_relinearization_depths(
-    bootstrap: FullSlotBootstrap, *, input_depth: int
+def _declared_relinearization_levels(
+    bootstrap: FullSlotBootstrap, *, input_level: int
 ) -> tuple[int, ...] | None:
     """Read declared relinearization consumers; custom undeclared schedules stay unknown."""
     declare = getattr(
-        bootstrap.modular_reduction, "relinearization_depths", None
+        bootstrap.modular_reduction, "relinearization_levels", None
     )
     return (
-        cast(tuple[int, ...] | None, declare(input_depth=input_depth))
+        cast(tuple[int, ...] | None, declare(input_level=input_level))
         if callable(declare)
         else None
     )
@@ -574,52 +680,57 @@ def _create_evaluation_keys(
         bootstrap, inventory, consumers, rotation_key_strategy, selected_device
     )
     engine = bootstrap.engine
-    for step, (source_depth, prime_ids, digits) in additions:
+    for step, (source_level, prime_ids, digits) in additions:
         inventory.add(
             engine.create_rotation_key(
                 step,
                 secret_key,
-                source_depth=source_depth,
+                source_basis=engine.parameters.chain[source_level],
                 digit_prime_ids=digits,
                 p_prime_ids=prime_ids[sum(map(len, digits)) :],
                 device=selected_device,
             )
         )
 
-    def add_missing(select, create, depths):
-        # Each consumer depth without a covering key receives the layout
-        # planned for that depth; the undeclared consumer uses depth 0.
-        for depth in sorted(set(depths), key=lambda d: -1 if d is None else d):
-            geometry = _geometry(engine, depth, selected_device)
+    def add_missing(select, create, levels):
+        # Each consumer level without a covering key receives the layout
+        # planned for that level; the undeclared consumer uses level 0.
+        for level in sorted(
+            set(levels),
+            key=lambda d: -len(engine.parameters.chain) if d is None else -d,
+        ):
+            geometry = _geometry(engine, level, selected_device)
             if select(**geometry) is not None:
                 continue
-            layout = engine.config.key_layout(0 if depth is None else depth)
+            layout = engine.parameters.key_layout(
+                engine.parameters.chain[-1 if level is None else level]
+            )
             inventory.add(
                 create(
                     secret_key,
-                    source_depth=layout.depth,
+                    source_basis=layout.source_ids,
                     digit_prime_ids=layout.digit_prime_ids,
-                    p_prime_ids=layout.p_prime_ids,
+                    p_prime_ids=layout.auxiliary_ids,
                     device=selected_device,
                 )
             )
 
-    declared_depths = _declared_relinearization_depths(
-        bootstrap, input_depth=reduction_start
+    declared_levels = _declared_relinearization_levels(
+        bootstrap, input_level=reduction_start
     )
-    relin_depths: tuple[int | None, ...] = (
-        (None,) if declared_depths is None else declared_depths
+    relin_levels: tuple[int | None, ...] = (
+        (None,) if declared_levels is None else declared_levels
     )
     if bootstrap.requires_relinearization:
         add_missing(
             inventory.select_relinearization,
             engine.create_relinearization_key,
-            relin_depths,
+            relin_levels,
         )
     add_missing(
         inventory.select_conjugation,
         engine.create_conjugation_key,
-        (reduction_start, bootstrap.output_depth)
+        (reduction_start, bootstrap.plan._output_level)
         if bootstrap.message_domain == "real"
         else (reduction_start,),
     )

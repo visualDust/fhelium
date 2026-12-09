@@ -44,7 +44,7 @@ def _paired_ms(dense, compact, *, iterations: int, device: torch.device):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     add_engine_args(
-        parser, default_preset=fh.Preset.slots8192_scale40_depth7.value
+        parser, default_preset=fh.Preset.slots8192_scale40_levels7.value
     )
     parser.add_argument("--period", type=int, default=256)
     parser.add_argument("--iterations", type=int, default=20)
@@ -137,7 +137,7 @@ def main() -> None:
     ciphertext = engine.encrypt_message(message)
     ciphertext_ntt = engine.coefficient_domain_to_ntt_domain(ciphertext)
     moduli = torch.tensor(
-        [engine.config.moduli[i] for i in ciphertext.prime_ids],
+        [engine.parameters.primes[i] for i in ciphertext.prime_ids],
         dtype=torch.int64,
         device=device,
     ).view(-1, 1)

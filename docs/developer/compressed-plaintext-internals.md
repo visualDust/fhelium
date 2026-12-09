@@ -4,7 +4,7 @@
 
 ## What is stored?
 
-The public Tensor `data` has shape `[*batch, limb, U]`, where `U` is `unique_count`. The value records full `ring_dimension=N`, layout, depth, actual scale, ordered `prime_ids`, basis, polynomial domain, and residue representation. `U<N`, and both extents are powers of two. Coefficient data can use standard or Montgomery residues; NTT data uses Montgomery residues.
+The public Tensor `data` has shape `[*batch, limb, U]`, where `U` is `unique_count`. The value records full `ring_dimension=N`, layout, level, actual scale, ordered `prime_ids`, basis, polynomial domain, and residue representation. `U<N`, and both extents are powers of two. Coefficient data can use standard or Montgomery residues; NTT data uses Montgomery residues.
 
 Let $R=N/U$ and let $v_u$ denote one compact row. The three layouts define the expanded row $p_i$ as follows:
 
@@ -20,7 +20,7 @@ Let $R=N/U$ and let $v_u$ denote one compact row. The three layouts define the e
 
 ## How is an existing encoding compressed?
 
-`CompressedPlaintext.from_plaintext` checks whether the dense encoded Tensor obeys the requested expansion formula bit for bit. It clones the compact slice and any implicit values, preserving depth, scale, domain, basis, residue form, dtype, device, and prime rows. `decompress_data` and `to_plaintext` reconstruct that checked representation.
+`CompressedPlaintext.from_plaintext` checks whether the dense encoded Tensor obeys the requested expansion formula bit for bit. It clones the compact slice and any implicit values, preserving level, scale, domain, basis, residue form, dtype, device, and prime rows. `decompress_data` and `to_plaintext` reconstruct that checked representation.
 
 This check operates on encoded coefficients or NTT evaluations. Semantic slot repetition and encoded-axis repetition are different properties because the CKKS embedding permutes coordinates and quantizes polynomial coefficients. A short description of a slot vector is not sufficient to select an encoded layout; its encoded data must satisfy the chosen formula.
 
@@ -29,11 +29,10 @@ This check operates on encoded coefficients or NTT evaluations. Semantic slot re
 `Engine.prepare_compressed_plaintext` interprets its last message axis as one period of slots, repeated semantically to fill $N/2$ slots. `backend/ckks/codec/_periodic.py` computes the encoded subring extent
 
 $$
-U=\max(U_{\min},2r),\qquad
-U_{\min}=\begin{cases}4,&\text{generator 3},\\2,&\text{generator 5},\end{cases}
+U=2r,
 $$
 
-where $r$ is the supplied period. The period must be a power of two dividing $N/2$, and $U$ must be smaller than $N$. In particular, generator-3 period one uses four encoded coefficients. Its slot ordering alternates the two conjugacy classes modulo four.
+where $r$ is the supplied period. The period must be a power of two dividing $N/2$, and $U$ must be smaller than $N$; a period of $N/2$ ($U=N$) is prepared as an ordinary Plaintext by `encode` and `prepare_plaintext_for_addition` with the requested level, scale, basis and domain.
 
 The compact embedding constructs a degree-below-$U$ polynomial $a$ such that the full-ring polynomial is
 
@@ -49,7 +48,7 @@ $$
 
 Using that target-root mapping makes the compact transform's bit-reversed entries correspond to contiguous blocks of $R$ evaluations in the full transform. Choosing an unrelated primitive root for the smaller ring could change evaluation ordering even though both roots are mathematically valid.
 
-`fhelium::ckks::prepare_periodic_plaintext` performs the $U$-point inverse embedding, quantizes the scaled coefficients, and lifts them into the selected Q or QP rows. Coefficient output stores Montgomery residues in `strided_sparse` layout with zero implicit rows. NTT output transforms the compact rows and returns `contiguous` layout in NTT/Montgomery form. Both retain the requested depth and actual scale. This path constructs compact coefficient and transform data directly, without allocating an expanded length-$N$ plaintext.
+`fhelium::ckks::prepare_periodic_plaintext` performs the $U$-point inverse embedding, quantizes the scaled coefficients, and lifts them into the selected Q or QP rows. Coefficient output stores Montgomery residues in `strided_sparse` layout with zero implicit rows. NTT output transforms the compact rows and returns `contiguous` layout in NTT/Montgomery form. Both retain the requested level and actual scale. This path constructs compact coefficient and transform data directly, without allocating an expanded length-$N$ plaintext.
 
 ## How is rounding aligned with a full-ring stream?
 
@@ -65,9 +64,9 @@ The smaller FFT and a full-ring FFT can have different floating-point roundoff n
 | --- | --- | --- |
 | Coefficient addition | Coefficient/standard ciphertext and coefficient/Montgomery plaintext | Add $p$ to component zero; preserve ciphertext state and scale |
 | NTT addition | NTT/Montgomery ciphertext and plaintext | Add the represented NTT value to component zero; preserve state and scale |
-| NTT multiplication | NTT/Montgomery ciphertext and plaintext | Multiply every component by $p$; multiply actual scales and preserve depth/rows |
+| NTT multiplication | NTT/Montgomery ciphertext and plaintext | Multiply every component by $p$; multiply actual scales and preserve level/rows |
 
-Addition requires matching actual scales and compatible depth, rows, basis, shape, and domain. Native coefficient-add primitives reduce the compact Montgomery plaintext before adding it. Writing $M$ for the Montgomery radix, NTT addition first converts compact $pM$ to $pM^2$ so the same primitive's reduction contributes $pM$ to ciphertext $cM$.
+Addition requires matching actual scales and compatible level, rows, basis, shape, and domain. Native coefficient-add primitives reduce the compact Montgomery plaintext before adding it. Writing $M$ for the Montgomery radix, NTT addition first converts compact $pM$ to $pM^2$ so the same primitive's reduction contributes $pM$ to ciphertext $cM$.
 
 Cyclic and contiguous paths use named indexed native schemas. Sparse addition reads compact support and implicit row values directly. Sparse multiplication computes the implicit-position products using the one-value cyclic path, then replaces the strided support positions with their compact products. Full ciphertext outputs are allocated as required by functional arithmetic; the plaintext remains compact. In-place methods retain the public method's mutation contract.
 
@@ -103,7 +102,7 @@ $$
 y_g=\sum_{t=0}^{T-1}c_t p_{g,t}.
 $$
 
-The output inserts the group axis as the first batch axis, preserves depth and rows, and has scale $\Delta_c\Delta_p$. With compressed entries, Eager composes compact `multiply_plaintext` calls and ciphertext sums, then stacks the group outputs. Dense-only inputs can use the registered grouped weighted-sum implementation.
+The output inserts the group axis as the first batch axis, preserves the prime ids and rows, and has scale $\Delta_c\Delta_p$. With compressed entries, Eager composes compact `multiply_plaintext` calls and ciphertext sums, then stacks the group outputs. Dense-only inputs can use the registered grouped weighted-sum implementation.
 
 `sum_rotated_plaintext_product_groups` first forms the caller's direct rotation group, retaining NTT/Montgomery outputs, then applies the same grouped plaintext matrix. A `None` key denotes the unrotated term. The compressed path reuses those rotated terms across groups and keeps compact plaintext storage throughout.
 

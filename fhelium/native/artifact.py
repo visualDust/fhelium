@@ -5,15 +5,18 @@ An artifact is a container file whose manifest describes entries, kernels, const
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import threading
 from collections.abc import Callable, Iterable, Mapping
+from pathlib import Path
 from typing import Any, cast
 
 import torch
 
 ARTIFACT_FORMAT = "fhelium-artifact"
-ARTIFACT_SCHEMA_VERSION = 1
+ARTIFACT_SCHEMA_VERSION = 3
 
 
 class ExportError(ValueError):
@@ -61,6 +64,23 @@ def load_container(
     tensors, metadata = _io().load_container(
         os.fspath(path), torch.device(device)
     )
+    return dict(tensors), dict(metadata)
+
+
+def encode_container(
+    tensors: Mapping[str, torch.Tensor], metadata: Mapping[str, str]
+) -> bytes:
+    """Return the bytes of the container file that :func:`save_container` writes for ``tensors`` and ``metadata``."""
+    encoded = _io().encode_container(dict(tensors), dict(metadata))
+    return encoded.numpy().tobytes()
+
+
+def decode_container(
+    data: bytes | bytearray | memoryview, device: torch.device | str = "cpu"
+) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+    """Return the tensors on ``device`` and the metadata of a container held in ``data``."""
+    buffer = torch.frombuffer(bytearray(data), dtype=torch.uint8)
+    tensors, metadata = _io().decode_container(buffer, torch.device(device))
     return dict(tensors), dict(metadata)
 
 
@@ -127,13 +147,25 @@ class ArtifactWriter:
     """Collect artifact entries with their kernels and constants.
 
     ``targets`` names further kernel architectures, such as ``"sm_90"``, whose cubins are compiled offline; every kernel also stores the cubin of the device it was compiled for and its PTX.
+
+    ``kernel_directory`` stores current-device binaries in a shared content-addressed library instead of embedding images and PTX. Cache manifests name that library relative to their artifact file.
+
+    A called function that another module provides (a :class:`~fhelium.compile.mlir._nested.ExternalCallee`, the Runner of a separately compiled specialization) is written once as its own entry when ``externals`` is given: ``externals(callee)`` returns the input positions and material symbols of the constants that its Runner supplies on every run (``fixed_inputs``), and callers pass the other inputs. Without ``externals`` the calling entry names it ``extern:<declared name>``, and the loader binds that name to a Runner (``Artifact.bind_callee``).
     """
 
-    def __init__(self, targets: Iterable[str] = ()) -> None:
+    def __init__(
+        self,
+        targets: Iterable[str] = (),
+        externals: Callable[[Any], Iterable[tuple[int, str]]] | None = None,
+        *,
+        kernel_directory: Path | None = None,
+    ) -> None:
+        self.kernel_directory = kernel_directory
         self.targets = tuple(targets)
+        self.externals = externals
         self._entries: dict[str, dict[str, Any]] = {}
         self._kernels: list[dict[str, Any]] = []
-        self._kernel_ids: dict[tuple[object, object], int] = {}
+        self._kernel_ids: dict[object, int] = {}
         self._constants: list[dict[str, Any]] = []
         self._constant_ids: dict[tuple[object, ...], int] = {}
         self._tensors: dict[str, torch.Tensor] = {}
@@ -207,9 +239,13 @@ class ArtifactWriter:
                     self._kernel(schedule.objects[index], tuple(signature))
                 )
             elif event[0] == "call":
-                function = cast(
-                    CalledSchedule, schedule.objects[event[1]]
-                ).function
+                called = cast(CalledSchedule, schedule.objects[event[1]])
+                function = called.function
+                if hasattr(function, "fixed_tensors"):
+                    callees.append(
+                        self._external(called.name, function, binding)
+                    )
+                    continue
                 callee_name = self._callees.get(id(function))
                 if callee_name is None:
                     callee_name = f"{name}/call{len(callees)}"
@@ -289,6 +325,28 @@ class ArtifactWriter:
             ],
             "streams": streams,
         }
+
+    def _external(self, name: str, callee: Any, binding: Binding) -> str:
+        """The entry name of the separately compiled function ``callee`` that the declaration ``name`` calls, writing its entry once."""
+        if self.externals is None:
+            return f"extern:{name}"
+        callee_name = self._callees.get(id(callee))
+        if callee_name is not None:
+            return callee_name
+        callee_name = self._callees[id(callee)] = (
+            f"function{sum(1 for k in self._callees if type(k) is int)}"
+        )
+        self._keep.append(callee)
+        function = callee.function
+        loaded = getattr(function, "loaded", None)
+        if loaded is not None:
+            self.copy(callee_name, loaded.path, function.name, lambda s: s)
+        else:
+            self._entry(callee_name, function, binding)
+        self._entries[callee_name]["fixed_inputs"] = [
+            [position, symbol] for position, symbol in self.externals(callee)
+        ]
+        return callee_name
 
     def copy(
         self,
@@ -409,17 +467,25 @@ class ArtifactWriter:
         found = self._kernel_ids.get(key)
         if found is not None:
             return found
-        found = self._kernel_ids[key] = len(self._kernels)
         record = manifest["kernels"][index]
         images = {}
         for architecture, image in record["images"].items():
-            images[architecture] = f"kernel.{found}.{architecture}"
-            self._tensors[images[architecture]] = tensors[image]
+            if isinstance(image, str):
+                images[architecture] = tensors[image].numpy().tobytes()
+            else:
+                library = Path(path).parent / manifest["kernel_library"]
+                images[architecture] = (
+                    library / f"{image['sha256']}.bin"
+                ).read_bytes()
         if self.targets and any(t not in images for t in self.targets):
             raise ExportError(
                 "Kernels copied from a stored artifact have no images for further architectures"
             )
-        self._kernels.append({**record, "images": images})
+        found = self._add_kernel(
+            {key: value for key, value in record.items() if key != "images"},
+            images,
+        )
+        self._kernel_ids[key] = found
         return found
 
     def _copied_constant(
@@ -444,28 +510,21 @@ class ArtifactWriter:
     def _kernel(
         self, kernel: Any, signature: tuple[object, ...]
     ) -> tuple[int, tuple[int, ...]]:
-        key = (id(kernel), signature)
         record = kernel.record(*signature)
-        index = self._kernel_ids.get(key)
+        index = self._kernel_ids.get(record)
         if index is not None:
             return index, record.runtime_positions
-        self._keep.append(kernel)
-        index = self._kernel_ids[key] = len(self._kernels)
-        prefix = f"kernel.{index}"
-        images: dict[str, str] = {}
-        architecture = _architecture(record.image_kind, record.arch)
-        images[architecture] = self._bytes(
-            f"{prefix}.{architecture}", record.image
-        )
-        if record.ptx:
-            images["ptx"] = self._bytes(f"{prefix}.ptx", record.ptx.encode())
-        for target in self.targets:
-            if target not in images:
-                images[target] = self._bytes(
-                    f"{prefix}.{target}",
-                    _compile_for(kernel, signature, target),
-                )
-        self._kernels.append(
+        # KernelRecord contains compiled contents and launch facts. Runtime
+        # scalar values and the PreparedKernel instance do not identify a
+        # different image.
+        images = {_architecture(record.image_kind, record.arch): record.image}
+        if self.kernel_directory is None:
+            if record.ptx:
+                images["ptx"] = record.ptx.encode()
+            for target in self.targets:
+                if target not in images:
+                    images[target] = _compile_for(kernel, signature, target)
+        index = self._add_kernel(
             {
                 "name": record.name,
                 "num_warps": record.num_warps,
@@ -480,10 +539,43 @@ class ArtifactWriter:
                     record.profile_scratch_align,
                 ],
                 "triton_version": record.triton_version,
-                "images": images,
-            }
+            },
+            images,
         )
+        self._kernel_ids[record] = index
         return index, record.runtime_positions
+
+    def _add_kernel(
+        self, record: dict[str, Any], images: dict[str, bytes]
+    ) -> int:
+        # Copied entries and compiled records use the same content identity.
+        key = (
+            json.dumps(record, sort_keys=True),
+            tuple(sorted(images.items())),
+        )
+        found = self._kernel_ids.get(key)
+        if found is not None:
+            return found
+        index = self._kernel_ids[key] = len(self._kernels)
+        stored: dict[str, Any] = {}
+        for architecture, data in images.items():
+            if self.kernel_directory is None:
+                stored[architecture] = self._bytes(
+                    f"kernel.{index}.{architecture}", data
+                )
+            elif architecture != "ptx":
+                digest = hashlib.sha256(data).hexdigest()
+                path = self.kernel_directory / f"{digest}.bin"
+                if not path.is_file():
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    temporary = path.with_suffix(
+                        f".{os.getpid()}.{threading.get_ident()}"
+                    )
+                    temporary.write_bytes(data)
+                    temporary.replace(path)
+                stored[architecture] = {"sha256": digest}
+        self._kernels.append({**record, "images": stored})
+        return index
 
     def _bytes(self, name: str, data: bytes) -> str:
         self._tensors[name] = torch.frombuffer(
@@ -542,7 +634,7 @@ def _compile_for(
     import triton
     from triton.backends.compiler import GPUTarget
 
-    binary = kernel._binary(signature, wait=True)
+    binary = kernel._binary(signature)
     if target.startswith("sm_"):
         backend, arch, warp_size, kind = "cuda", int(target[3:]), 32, "cubin"
     else:

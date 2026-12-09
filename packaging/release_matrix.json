@@ -67,7 +67,8 @@
           "version": "13.2.2",
           "packages": [
             "cuda-compiler-13-2-13.2.2-1",
-            "cuda-cudart-devel-13-2-13.2.86-1"
+            "cuda-cudart-devel-13-2-13.2.86-1",
+            "cuda-nvml-devel-13-2-13.2.86-1"
           ],
           "runtime_library": "libcudart.so.13"
         },
@@ -110,7 +111,8 @@
           "version": "13.0.3",
           "packages": [
             "cuda-compiler-13-0-13.0.3-1",
-            "cuda-cudart-devel-13-0-13.0.88-1"
+            "cuda-cudart-devel-13-0-13.0.88-1",
+            "cuda-nvml-devel-13-0-13.0.87-1"
           ],
           "runtime_library": "libcudart.so.13"
         },

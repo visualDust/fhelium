@@ -53,8 +53,8 @@ def crt_basis_extension_tables(
         zip(
             *rns_ops.crt_table_set(
                 context.rns_parameter_tensor,
-                list(context.config.moduli),
-                context.config.logN,
+                list(context.parameters.primes),
+                context.parameters.ring.logN,
                 list(source_prime_ids),
                 list(target_prime_ids),
                 method == "normalized",
@@ -85,8 +85,8 @@ def centered_quotient_tables(
     """
     names, tensors = rns_ops.centered_quotient_table_set(
         context.rns_parameter_tensor,
-        list(context.config.moduli),
-        context.config.logN,
+        list(context.parameters.primes),
+        context.parameters.ring.logN,
         list(source_prime_ids),
         list(target_prime_ids),
         list(divisor_prime_ids),
@@ -129,22 +129,28 @@ class NativeCrtBasisExtensionImplementation:
         tensors = dict(zip(CRT_OPERANDS, inputs[1:], strict=True))
         normalized = tensors["source_normalizers"].numel() != 0
         source = inputs[0]
+        start = count = 0
         if invocation.operation == "fhelium_rns.crt_modup_digit":
             # Rows [start, start + count) of the Q polynomial form the digit.
-            source = source.narrow(
-                -2,
-                cast(int, invocation.attributes["start"]),
-                cast(int, invocation.attributes["count"]),
-            )
-        return (
-            rns_ops.crt_basis_extend(
-                source,
-                tensors["source_parameters"],
-                tensors["target_parameters"],
-                tensors["matrix"],
-                tensors["target_reciprocals"],
-                tensors["source_normalizers"] if normalized else None,
-                tensors["source_reciprocals"] if normalized else None,
-                tensors["target_offsets"] if normalized else None,
-            ),
+            start = cast(int, invocation.attributes["start"])
+            count = cast(int, invocation.attributes["count"])
+            source = source.narrow(-2, start, count)
+        operands = (
+            source,
+            tensors["source_parameters"],
+            tensors["target_parameters"],
+            tensors["matrix"],
+            tensors["target_reciprocals"],
+            tensors["source_normalizers"] if normalized else None,
+            tensors["source_reciprocals"] if normalized else None,
+            tensors["target_offsets"] if normalized else None,
         )
+        if not invocation.attributes.get("skip_source_rows"):
+            return (rns_ops.crt_basis_extend(*operands),)
+        # The digit's own result rows stay unwritten; the consumer reads them
+        # from the NTT value the digit came from.
+        out = source.new_empty(
+            (*source.shape[:-2], tensors["matrix"].size(1), source.size(-1))
+        )
+        rns_ops.crt_basis_extend_out(*operands, out, start, count)
+        return (out,)

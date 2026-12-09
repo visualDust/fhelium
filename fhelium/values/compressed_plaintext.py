@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from copy import copy
 from dataclasses import dataclass, replace
 
@@ -20,7 +22,6 @@ from fhelium.values.state import (
 from fhelium.values.tensor_resident import TensorResident
 from fhelium.values._validation import (
     validate_integral_tensor,
-    validate_nonnegative_depth,
     validate_prime_ids,
 )
 
@@ -65,14 +66,13 @@ class CompressedPlaintext(TensorResident):
     layout ``[*batch, limb]`` and the same integral dtype and device as
     ``data``. Direct construction retains supplied storage. :meth:`clone` and
     decompression allocate independent storage; batch selection and unbinding
-    return storage-sharing views. All batch entries share depth, actual scale
+    return storage-sharing views. All batch entries share actual scale
     $\Delta(p)$, domain, basis, residue form, and ``prime_ids``.
     """
 
     data: torch.Tensor
     ring_dimension: int
     compression_layout: CompressedPlaintextLayout
-    depth: int
     scale: float
     polynomial_domain: PolynomialDomain
     modulus_basis: ModulusBasis
@@ -85,14 +85,13 @@ class CompressedPlaintext(TensorResident):
             self.scale,
             value_name="CompressedPlaintext",
         )
-        self.depth = validate_nonnegative_depth(
-            self.depth, value_name="CompressedPlaintext"
-        )
         self.data = validate_integral_tensor(
             self.data, value_name="CompressedPlaintext"
         )
         self.prime_ids = validate_prime_ids(
-            self.prime_ids, value_name="CompressedPlaintext"
+            self.prime_ids,
+            value_name="CompressedPlaintext",
+            require_increasing=self.modulus_basis == "Q",
         )
         if self.compression_layout not in _SUPPORTED_COMPRESSION_LAYOUTS:
             raise ValueError(
@@ -265,8 +264,8 @@ class CompressedPlaintext(TensorResident):
         """Losslessly compress one operation-ready dense RNS plaintext.
 
         The encoded last axis is checked bit-for-bit. The compact tensor is
-        cloned so it does not retain the dense input's backing storage. Depth,
-        actual scale, domain, basis, residue form, dtype, device, and
+        cloned so it does not retain the dense input's backing storage. Actual
+        scale, domain, basis, residue form, dtype, device, and
         ``prime_ids`` are preserved.
         """
 
@@ -394,7 +393,6 @@ class CompressedPlaintext(TensorResident):
             data=compact.clone(),
             ring_dimension=ring_dimension,
             compression_layout=compression_layout,
-            depth=plaintext.depth,
             scale=plaintext.scale,
             polynomial_domain=plaintext.polynomial_domain,
             modulus_basis=plaintext.modulus_basis,
@@ -441,7 +439,6 @@ class CompressedPlaintext(TensorResident):
 
         return Plaintext(
             message=None,
-            depth=self.depth,
             scale=self.scale,
             data=self.decompress_data(),
             representation="rns",
@@ -475,7 +472,7 @@ class CompressedPlaintext(TensorResident):
 
         ``[start, stop)`` indexes stored limb positions, not global prime IDs.
         Compact data and any implicit row values are sliced together. Batch
-        axes, depth, scale, compression layout, and representation state are
+        axes, scale, prime ids, compression layout, and representation state are
         preserved; slicing does not rescale or change the compression format.
         """
 
@@ -507,7 +504,6 @@ class CompressedPlaintext(TensorResident):
         metadata = (
             "ring_dimension",
             "compression_layout",
-            "depth",
             "scale",
             "polynomial_domain",
             "modulus_basis",
@@ -646,7 +642,7 @@ class CompressedPlaintext(TensorResident):
     def __str__(self) -> str:
         return (
             "CompressedPlaintext("
-            f"depth={self.depth}, scale={self.scale}, "
+            f"rows={len(self.prime_ids)}, log2_scale={math.log2(self.scale):.6g}, scale={self.scale}, "
             f"polynomial_domain={self.polynomial_domain!r}, modulus_basis={self.modulus_basis!r}, "
             f"residue_representation={self.residue_representation}, prime_ids={self.prime_ids}, "
             f"ring_dimension={self.ring_dimension}, "

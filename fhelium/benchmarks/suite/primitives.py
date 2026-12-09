@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import torch
 
-from fhelium.config import CkksConfig
+from fhelium.config import CkksParameters
 
 
 def analytic_ntt_rows(
-    config: CkksConfig, radix: int
+    parameters: CkksParameters, radix: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""Return $Rz_k$ and $Rz_k^2$ for the bit-reversed odd roots of each Q prime.
 
@@ -16,10 +16,10 @@ def analytic_ntt_rows(
     monomials $X$ and $X^2$. Host integer multiplication constructs the oracle
     without invoking an NTT or a Montgomery kernel.
     """
-    n = 1 << config.logN
-    reverse = [int(f"{k:0{config.logN}b}"[::-1], 2) for k in range(n)]
+    n = 1 << parameters.ring.logN
+    reverse = [int(f"{k:0{parameters.ring.logN}b}"[::-1], 2) for k in range(n)]
     linear, square = [], []
-    for q in config.q_moduli:
+    for q in parameters.moduli_of(parameters.chain[-1]):
         exponent = (q - 1) // (2 * n)
         generator = 2
         while True:

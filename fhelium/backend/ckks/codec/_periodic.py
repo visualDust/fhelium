@@ -11,32 +11,26 @@ from fhelium.backend.lowering import ExecBuilder
 from fhelium.backend.resources import BoundResource
 
 
-def periodic_extent(period: int, ring_dimension: int, generator: int) -> int:
-    """Return the coefficient count in the embedded negacyclic subring."""
-    return ckks_ops.periodic_extent(
-        period, ring_dimension.bit_length() - 1, generator
-    )
+def periodic_extent(period: int, ring_dimension: int) -> int:
+    """Return the coefficient count $U=2r$ of a period-$r$ message in the embedded negacyclic subring."""
+    return ckks_ops.periodic_extent(period, ring_dimension.bit_length() - 1)
 
 
-def periodic_materials(
-    config, context, period: int, depth: int, basis: str, state
-):
-    """Return the compact embedding and indexed NTT tables of ``fhelium_ckks_ops::periodic_table_set`` with the parameters and live rounding state, in the operand order of ``prepare_periodic_plaintext``."""
-    ids = context.rns_layout.prime_ids(depth, include_p=basis == "QP")
-    parameters = context.rns_parameters_for_prime_ids(ids)
+def periodic_materials(parameters, context, period: int, ids, state):
+    """Return the compact embedding and indexed NTT tables of ``fhelium_ckks_ops::periodic_table_set`` with the RNS parameters and live rounding state, in the operand order of ``prepare_periodic_plaintext``."""
+    rns_parameters = context.rns_parameters_for_prime_ids(ids)
     names, tensors = ckks_ops.periodic_table_set(
-        parameters,
-        [config.moduli[i] for i in ids],
-        config.logN,
+        rns_parameters,
+        [parameters.primes[i] for i in ids],
+        parameters.ring.logN,
         period,
-        config.galois_generator,
     )
     tables = dict(zip(names, tensors, strict=True))
     return (
         tables["pre"],
         tables["twister"],
         state,
-        parameters,
+        rns_parameters,
         tables["twice_moduli"],
         tables["even_indices"],
         tables["odd_indices"],
@@ -48,7 +42,7 @@ class NativePrepareCompressedPlaintextImplementation:
     """Prepare the compact plaintext of a periodic message $a(X^{N/U})$.
 
     The libfhelium operation ``prepare_periodic_plaintext`` applies the
-    $U$-point inverse embedding in the slot order of the generator, rounds
+    $U$-point inverse embedding in the slot order of the generator 5, rounds
     coefficient $j$ with stream word $jN/U$, and evaluates the $U$-point
     indexed NTT whose roots are $\\psi_N^{N/U}$, so each bit-reversed entry
     represents $N/U$ contiguous entries of the full NTT. Coefficient output

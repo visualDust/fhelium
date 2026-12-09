@@ -13,7 +13,7 @@ from fhelium import compile as fc
 
 @fc.compile
 def evaluator(x):
-    return engine.rescale_to_next_depth(engine.multiply_plaintext(x, plain))
+    return engine.rescale(engine.multiply_plaintext(x, plain))
 
 for _ in range(5):
     y = evaluator(x)
@@ -32,7 +32,7 @@ A specialization runs its schedule directly on the first call, captures every se
 
 Host-resident Tensor inputs, inputs that require gradients, and a failure before the first capture fall back to direct execution, with the reason in `fallback_reason` (`Graph execution requires Tensor inputs on one CUDA device` for host inputs); move inputs to the device before the call to keep Graphs. Collectives on the compute stream are captured inside segments. Graphs are kept per grad, inference, and autocast context.
 
-A Graph result occupies the specialization's output storage. A result the caller still references when the next call would overwrite that storage moves to fresh memory first; the move is counted as `detached_outputs` in the record's `capture_stats`. Compiled callables on one device share one arena and one Graph pool, and a callable that receives another callable's result reads it in place, keeping up to four captured variants per segment for the different input addresses. `evaluator.clear()` releases the Graphs and their pools. [Example 17](../tutorial/compiled-cuda-graphs.md) prints these statistics for a two-function pipeline.
+A Graph result occupies the specialization's output storage. A result the caller still references when the next call would overwrite that storage moves to fresh memory first; the move is counted as `detached_outputs` in the record's `capture_stats`. Compiled callables on one device share one arena and one Graph pool. Each segment keeps a Graph variant for every repeated combination of material or other in-place input addresses, without a count limit; `graph_nodes` in each graph record of `stats()["graphs"]` sums the nodes in all live variants. A segment warns once when it captures its second variant: keep changing masks or other request data in fixed buffers and update their contents with `copy_` to reuse their Graphs. `evaluator.clear()` releases the Graphs and their pools. [Example 17](../tutorial/compiled-cuda-graphs.md) prints these statistics for a two-function pipeline.
 
 To capture a compiled callable inside a manually owned Graph, construct it with `graph=False`, call `prepare` and one ordinary execution, and pass it as the schedule of `CudaGraphProgram.capture`.
 
@@ -51,7 +51,7 @@ def evaluator(source):
 schedule = evaluator
 ```
 
-Before capture, record output error against a clear-message oracle, output depth and actual scale, polynomial domain, modulus basis, component count, synchronized latency, and peak allocated/reserved memory.
+Before capture, record output error against a clear-message oracle, output level and actual scale, polynomial domain, modulus basis, component count, synchronized latency, and peak allocated/reserved memory.
 
 ## 2. Separate static and dynamic state
 
@@ -71,7 +71,7 @@ Keep outside capture:
 - key generation/loading;
 - fresh-randomness encryption;
 - request I/O and artifact misses;
-- dynamic shape/depth/control flow;
+- dynamic shape/level/control flow;
 - process-group initialization;
 - dynamic distributed gather/reduction;
 - cache admission and eviction.

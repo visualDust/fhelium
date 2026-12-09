@@ -1,15 +1,15 @@
-"""MLIR context, modulus-chain attribute and typed value state for CKKS."""
+"""MLIR context, CKKS module parameter attributes and typed value state."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import torch
 
 from fhelium._mlir import ir
 from fhelium._mlir.dialects import fhelium_ckks as ckks_dialect
-from fhelium.config import CkksConfig
+from fhelium.config import CkksParameters
 
 DOMAINS = ("coefficient", "ntt")
 RESIDUES = ("standard", "montgomery")
@@ -24,13 +24,15 @@ class ValueState(NamedTuple):
     """State recorded in a ``fhelium_ckks`` ciphertext or plaintext type.
 
     ``kind`` is ``"ciphertext"``, ``"plaintext"``, ``"compressed_plaintext"``
-    or ``None`` for other types. Depth ``-1`` and scale ``0`` denote an
-    unassigned depth and scale. ``compression_layout`` and ``unique_count``
+    or ``None`` for other types. ``prime_ids`` is the Q basis of the value;
+    a QP value additionally holds the auxiliary rows of the module's prime
+    pool, which the type does not list. An empty basis and scale ``0`` denote
+    an unassigned basis and scale. ``compression_layout`` and ``unique_count``
     describe compressed plaintexts.
     """
 
     kind: str | None
-    depth: int
+    prime_ids: tuple[int, ...]
     scale: float
     polynomial_domain: str
     residue_representation: str
@@ -50,7 +52,7 @@ def value_state(type_: ir.Type) -> ValueState:
 
     (
         kind,
-        depth,
+        prime_ids,
         scale,
         domain,
         residues,
@@ -63,7 +65,7 @@ def value_state(type_: ir.Type) -> ValueState:
     ) = ckks_dialect.value_state(type_)
     return ValueState(
         _KINDS[kind],
-        depth,
+        tuple(prime_ids),
         scale,
         DOMAINS[domain],
         RESIDUES[residues],
@@ -88,40 +90,73 @@ def create_context() -> ir.Context:
     return context
 
 
-def chain_attribute(context: ir.Context, config: CkksConfig) -> ir.Attribute:
-    r"""Return ``#fhelium_ckks.chain`` for ``config``.
+def primes_attribute(
+    context: ir.Context, parameters: CkksParameters
+) -> ir.Attribute:
+    """Return ``#fhelium_ckks.primes`` with the prime pool and ring dimension of ``parameters``."""
 
-    The attribute records the Q and P primes, the Q basis of every depth,
-    default scales, the binary64 rescale ratios $\rho_d=D_d/R_d$ that Eager
-    divides actual scales by, the ring dimension and the Galois generator.
+    return ckks_dialect.primes(
+        context, list(parameters.primes), parameters.ring.N
+    )
+
+
+def chain_attribute(
+    context: ir.Context, parameters: CkksParameters
+) -> ir.Attribute:
+    r"""Return ``#fhelium_ckks.chain`` for the modulus chain of ``parameters``.
+
+    The attribute records the prime ids of every chain basis, default scales,
+    the binary64 rescale ratios $\rho_i=D_i/R_i$ from basis $i$ to $i-1$ that
+    Eager divides actual scales by, and the listed auxiliary primes of the
+    default key layouts when the chain gives them.
     """
 
+    chain = parameters.chain
     offsets = [0]
     ids: list[int] = []
-    for basis in config.q_bases:
+    for basis in chain:
         ids.extend(basis)
         offsets.append(len(ids))
     divisors = [
-        float(config.rescale_divisor(depth))
-        for depth in range(config.max_depth)
+        float(parameters.rescale_divisor(chain[i]))
+        for i in range(1, len(chain))
     ]
+    auxiliary_offsets: list[int] | None = None
+    auxiliary_ids: list[int] = []
+    if chain.auxiliary is not None:
+        auxiliary_offsets = [0]
+        for primes in chain.auxiliary:
+            auxiliary_ids.extend(primes)
+            auxiliary_offsets.append(len(auxiliary_ids))
     return ckks_dialect.chain(
         context,
-        list(config.q_moduli),
-        list(config.p_moduli),
         offsets,
         ids,
-        [float(scale) for scale in config.scales],
-        [*divisors, 1.0],
-        config.N,
-        config.galois_generator,
+        [float(scale) for scale in chain.scales],
+        [1.0, *divisors],
+        auxiliary_offsets,
+        auxiliary_ids,
+    )
+
+
+def set_module_parameters(
+    module: ir.Operation, parameters: CkksParameters
+) -> None:
+    """Attach ``fhelium_ckks.primes`` and ``fhelium_ckks.chain`` of ``parameters`` to a module operation."""
+
+    context = module.context
+    module.attributes["fhelium_ckks.primes"] = primes_attribute(
+        context, parameters
+    )
+    module.attributes["fhelium_ckks.chain"] = chain_attribute(
+        context, parameters
     )
 
 
 def ciphertext_type(
-    chain: ir.Attribute,
+    context: ir.Context,
     *,
-    depth: int,
+    prime_ids: Sequence[int],
     scale: float,
     polynomial_domain: str = "coefficient",
     residue_representation: str = "standard",
@@ -130,8 +165,8 @@ def ciphertext_type(
     batch_shape: Sequence[int] = (),
 ) -> ir.Type:
     return ckks_dialect.ciphertext_type(
-        chain,
-        depth,
+        context,
+        list(prime_ids),
         float(scale),
         DOMAINS.index(polynomial_domain),
         RESIDUES.index(residue_representation),
@@ -142,9 +177,9 @@ def ciphertext_type(
 
 
 def plaintext_type(
-    chain: ir.Attribute,
+    context: ir.Context,
     *,
-    depth: int,
+    prime_ids: Sequence[int],
     scale: float,
     representation: str,
     polynomial_domain: str = "coefficient",
@@ -153,8 +188,8 @@ def plaintext_type(
     batch_shape: Sequence[int] = (),
 ) -> ir.Type:
     return ckks_dialect.plaintext_type(
-        chain,
-        depth,
+        context,
+        list(prime_ids),
         float(scale),
         ENCODINGS.index(representation),
         DOMAINS.index(polynomial_domain),
@@ -165,9 +200,9 @@ def plaintext_type(
 
 
 def compressed_plaintext_type(
-    chain: ir.Attribute,
+    context: ir.Context,
     *,
-    depth: int,
+    prime_ids: Sequence[int],
     scale: float,
     polynomial_domain: str,
     residue_representation: str,
@@ -177,8 +212,8 @@ def compressed_plaintext_type(
     batch_shape: Sequence[int] = (),
 ) -> ir.Type:
     return ckks_dialect.compressed_plaintext_type(
-        chain,
-        depth,
+        context,
+        list(prime_ids),
         float(scale),
         DOMAINS.index(polynomial_domain),
         RESIDUES.index(residue_representation),
@@ -232,4 +267,25 @@ def tensor_type(tensor: torch.Tensor) -> ir.Type:
 
     return ir.RankedTensorType.get(
         list(tensor.shape), _ELEMENT_TYPES[tensor.dtype]()
+    )
+
+
+def attribute(value: object) -> ir.Attribute:
+    """A requirement value or decision record as an MLIR attribute."""
+    if value is None:
+        return ir.UnitAttr.get()
+    if isinstance(value, bool):
+        return ir.BoolAttr.get(value)
+    if isinstance(value, int):
+        return ir.IntegerAttr.get(ir.IntegerType.get_signless(64), value)
+    if isinstance(value, float):
+        return ir.FloatAttr.get_f64(value)
+    if isinstance(value, str):
+        return ir.StringAttr.get(value)
+    if isinstance(value, dict):
+        return ir.DictAttr.get(
+            {key: attribute(item) for key, item in value.items()}
+        )
+    return ir.ArrayAttr.get(
+        [attribute(item) for item in cast(Sequence[object], value)]
     )

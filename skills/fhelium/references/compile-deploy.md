@@ -1,95 +1,76 @@
 # Compile and deploy
 
-Docs: [Choose compile boundaries](https://fhelium.550w.host/how-to/choose-compile-boundaries), [Compile a callable](https://fhelium.550w.host/how-to/compile-callable), [Serve compiled requests](https://fhelium.550w.host/how-to/serve-compiled-requests), [Deploy a compiled callable](https://fhelium.550w.host/how-to/deploy-compiled-callable), [Compiled execution](https://fhelium.550w.host/concepts/execution/compiled-execution).
-
-## Compile boundaries
-
-- `@fc.compile` on a function or method; calling it with new input conditions runs the Python body once under capture and prepares one *specialization*. Everything reached from the body (helpers, `linear.apply`, `polynomial.evaluate`) is one captured MLIR module (`fhelium_ckks` operations); `fc.capture(fn, engine, args)` returns it for inspection (`captured.to_text()`).
-- Specialization conditions: Tensor shape/dtype/device; CKKS value depth, scale, domain, modulus basis, component count; Python `bool`/`int`/`float`/`complex`/`str`/`None` by value. A per-request scalar should enter as a Tensor or plaintext.
-- Nested compiled functions are inlined with the outer options.
-- Python loops unroll; use structured operations (`sum_plaintext_products`, `sum_rotations`, `rotate_many_by_steps`, `algorithms.linear`) for many terms.
-- Methods compile per instance; attributes read become materials, located again on each call. Keys and plaintexts reached from arguments, closures, globals, or the Engine are materials too; there is no `keys=` option.
-- Constants reused across calls: `prepared = linear.prepare(...)` / `bootstrap.prepare(...)` before compiling, `prepared=prepared` inside, so encoding runs once. `linear.apply(engine, x, t, keys=keys)` without `prepared=` also captures. `fc.compile(prepared_bootstrap)` compiles a `PreparedBootstrap` directly. Methods such as `Plaintext.stack_batch` work inside but make the source cache-ineligible (`Unsupported method call: stack_batch`).
-- Runtime decisions (branches on encrypted data, routing, key selection, Residency, I/O) stay outside; their results enter as arguments.
-- Compiled results equal Eager bitwise unless rotation hoisting groups rotations (different rounding order, same error level), managed placement merges `roll(a,k) ± roll(b,k)` into `roll(a ± b,k)` (one key switch fewer, usually lower noise), or a public Tensor encoded inside the function draws its rounding samples at preparation; compare decrypted values.
-- Tensor inputs must be on one CUDA device for Graphs; a host-resident input runs the specialization directly (`fallback_reason`: `Graph execution requires Tensor inputs on one CUDA device`).
-- Larger functions: more fusion, fewer Graph launches, longer first call. Compiled functions on one device share one temporary arena; a result passed to the next compiled function is read in place.
-
-## Options
+## Compile a callable
 
 ```python
-compiled = fc.compile(fn, graph="auto", cache=True, on_miss="compile")
+from fhelium import compile as fc
+
+@fc.compile(engine=engine, on_miss="compile", graph="auto")
+def projection(x, weights):
+    return engine.rescale(engine.multiply_plaintext(x, weights))
 ```
 
-| Option | Values |
+The arguments in this example are an NTT ciphertext and a multiplication-ready plaintext. Capture applies the same Engine state rules as Eager evaluation. Helpers reached from the function become part of the captured program, and Python loops unroll. Structured sums and rotation APIs can expose a more compact schedule.
+
+A specialization depends on Tensor shape/dtype/device, CKKS basis/scale/domain/components, container structure, execution modes, and Python scalar values. Pass changing numerical data as Tensor or plaintext arguments. A fixed scalar is useful when it selects a genuinely different circuit. Methods compile per instance, so repeated model layers benefit from one shared callable with layer materials passed as data.
+
+`compiled.prepare(*example)` prepares without executing the main program, `compiled.wait()` joins background compilation, `compiled.stats()` describes resident specializations, `compiled.refresh_materials()` rebinds captured materials, and `compiled.clear()` releases them. `compiled.reference` is the original function. `fc.capture(fn, engine, args).to_text()` exposes captured MLIR.
+
+## Select options
+
+| Option | Meaning |
 | --- | --- |
-| `graph` | `"auto"` (CUDA: capture at the second execution of a specialization, keep each segment's Graph only if the median of 3 replays beats direct execution), `True` (always Graph), `False` (direct Runner) |
-| `cache` | `True` (directory `$FHELIUM_CACHE_DIR/mlir`, else `~/.cache/fhelium/mlir`; `FHELIUM_CACHE_DIR` set to `''`, `0`, or `off` disables it), a directory path, or `False`. Key and Tensor data are never cached, only their layouts |
-| `on_miss` | `"compile"` or `"error"` (raise `SpecializationMiss` for unprepared conditions) |
-| `engine` | Engine whose operations are compiled (default: the one Engine among the arguments and reachable from the source) |
-| `pipeline` | `fc.Pipeline` of textual MLIR passes and Python passes `fn(module, pass_)`; default `fc.default_pipeline()` (lower-logical-to-ckks, assign-ckks-depths, assign-ckks-scales, cse). Preparation outlining and the lowering stage run after it |
-| `lowering` | `fc.Pipeline` or `fn(signature) -> Pipeline` run after preparation outlining; default `fc.default_lowering(sig)` = `fhelium-hoist-rotations{residue-bytes, memory-limit}`, `fhelium-lower-ckks-to-rns{key-switches=true}`, `cse`, and `fhelium-fuse-rns` when a registered fusion implementation covers the arguments' device (Triton: CUDA). Filter `default_lowering(sig).passes` to drop hoisting or fusion; `key-switches=false` keeps key switches whole. Custom stages with Python passes are usually not disk-cacheable; set `memory-limit` explicitly in a cached custom stage |
-| `backend` | `OperationBackend(registry)`; a custom registry makes the source cache-ineligible |
-| `material_names` | Material symbol names |
+| `on_miss=None` | Read `fhelium.knobs.on_miss` / `FHELIUM_ON_MISS` when creating the callable; the default is `"eager"` |
+| `on_miss="eager"` | Capture a missed signature, run Eager while it compiles in the background, then use the resident program |
+| `on_miss="compile"` | Compile a missed signature synchronously and execute it |
+| `on_miss="error"` | Require a resident prepared specialization, otherwise raise `SpecializationMiss` |
+| `graph="auto"` | Capture safe CUDA segments and retain replay when its measured time wins |
+| `graph=True` / `False` | Retain Graph replay / execute directly |
+| `cache=True` | Reuse the persistent MLIR cache; a path selects another directory and `False` disables it |
+| `inline=True` | Inline the source into an enclosing compiled function so the caller's passes optimize across the call; by default such calls share this callable's specializations |
+| `target` | A `Target` or locally named platform whose GPU description guides lowering; the default describes the arguments' CUDA device |
+| `requirement` | `fc.Requirement(**fields)`: named application values read by compiler passes; part of the cache key |
+| `material_names` | Symbols under which exported artifacts declare the materials the function reads |
+| `pipeline`, `lowering`, `backend` | Supply compiler passes or operation implementations for a custom execution strategy |
 
-Methods: `compiled.prepare(*example)` (prepare without running), `compiled.stats()`, `compiled.specializations`, `compiled.clear()` (release specializations), `compiled.refresh_materials()` (rebind changed captured objects), `compiled.reference` (the uncompiled function).
+The persistent cache stores compiled structure and material layouts. Live key and request data are supplied at binding time. `FHELIUM_CACHE_DIR` selects the cache root; `compiled.stats()["cache"]` explains source-cache ineligibility. A source outside the cacheable subset can still reuse a matching captured-module cache entry. Read [compiled execution](https://fhelium.550w.host/concepts/execution/compiled-execution) when customizing passes or diagnosing cache behavior.
 
-Cache: a new process reuses an entry without capture when the function source is in the statically checked subset (local assignments, `if`, `for`, `return`, Engine calls, Tensor methods, functions in the subset). `import`, `with`, `try`, attribute/subscript assignment, `**kwargs` expansion, `os`/`sys`/`time`/`random`/`numpy`/`secrets` attributes fall outside; such functions are captured in each process and found by the key of their captured module, which still skips the pipeline, lowering, and linking. `stats()["cache"]` shows `{'ineligible': reason}`.
+## Reuse CUDA Graphs
+
+The first execution warms a schedule; a repeated material-address combination captures on its second encounter. Host Tensor inputs or unsafe segments can use direct execution. `stats()["graphs"]` reports state, fallback reason, segment choice, replay counts, `graph_nodes`, and `capture_stats` including variants and detached outputs.
+
+A variant includes material and other in-place input addresses. Fixed buffers updated with `copy_` let changing masks and weights reuse Graphs. Replacing their allocations can retain another variant; two streaming buffers can intentionally use two address combinations. `graph="auto"` is useful when direct execution might be faster for a small segment. Compiled callables on one device share temporary arena and Graph-pool resources; each still owns output and variant state.
+
+A previous output still referenced at the next call is copied out before its storage is overwritten. Release it when its consumer finishes, or retain it deliberately and include that cost. [Execution design](../design/execution.md) explains how program sharing and material lifetime interact.
 
 ## Export and load
 
 ```python
-declared = engine.declare_key(RotationKey, rotation_step=1)   # layout only, data on meta; no secret
-# compiled = fc.compile(lambda x, w: ...)  reads `declared`; w is a per-call weight Tensor
-fc.export(compiled, "layer.fhelium", signatures=[(x, w)], targets=(), overwrite=False)
-fh.save_value(rotation_key, "key-rotation-1.fhelium")       # generated key, same role/layout
-
-# loading process
-keys = [fh.load_value("key-rotation-1.fhelium", device="cuda")]
-loaded = fc.load("layer.fhelium", keys=keys, device=None, graph="auto", seed=None)
-y = loaded(x, w)
+fc.export(compiled, "layer.fhelium", signatures={"layer": (x, weights)})
+# Transfer evaluation keys separately from the artifact.
+loaded = fc.load("layer.fhelium", keys=evaluation_keys, graph="auto")
+result = loaded(x, weights)
 ```
 
-- Keys are never in the artifact; `keys` are matched by role and prime/digit layout (or a mapping from artifact key symbols). Compact keys are expanded on load. `loaded.bind_key(key)` and `loaded.bind({symbol: tensor})` replace materials.
-- Rounding of plaintext encoding and real-scalar arithmetic in the artifact uses one stream per device, from `seed` as `Engine(rng_seed=seed)` or from the OS (C++: `artifact->seed_rounding(seed)` before `prepare()`).
-- `engine.declare_key(RotationKey|RelinearizationKey|ConjugationKey, rotation_step=, source_depth=0, digit_prime_ids=, p_prime_ids=)` gives the layout of the matching `create_*_key` without data. `fc.export` and `compiled.prepare` compile without running, so they accept declared keys (arguments, closures, bound objects); later in-process calls with generated keys of the same layout reuse the prepared specialization. Running on declared keys raises `ValueError`.
-- A preparation function reading call-argument Tensors (weights/masks encoded inside the function) is exported as per-call entry `call<i>.prepare` (materials with binding `prepare`); `LoadedFunction` reruns it when such a Tensor is replaced or modified (version counter). C++: `artifact->refresh(sig.prepare, {tensors...})` when `sig.prepare` is non-empty (`sig.prepare_arguments` Tensors).
-- Tables are stored as builder calls run once on load; prepared plaintexts of function-owned weights and read Tensors are embedded. `targets=("sm_90",)` adds kernel images for other architectures.
-- Export refuses schedules with Python calls, mixed CKKS configurations, and compact keys (`KeySwitchKey.expand` first) (`ExportError`).
-- Loading requires the same FHElium native library and Triton version; mismatch raises `Artifact identity mismatch: <field>`.
+Each signature names a fixed program entry; loading one entry returns its callable, and multiple entries are available by name. Exported entries consume payloads according to their recorded states (`entry.states`), so the serving interface should supply inputs encoded for that contract. Loading requires compatible native/Triton/Torch/CUDA build identity.
 
-C++ (`#include <fhelium/artifact.h>`, link `FHElium::torch`):
+Artifacts contain program structure, prepared constants, and material builders; evaluation keys are supplied separately and matched by role and prime/digit layout, or by symbol. `engine.declare_key` permits preparation/export with layout-only keys, followed by binding actual compatible keys. `loaded.bind_key` and `loaded.bind` replace bound materials. Deployment must not generate keys automatically.
 
-```cpp
-auto artifact = c10::make_intrusive<fhelium::Artifact>("layer.fhelium", device);
-artifact->bind_key(fhelium::io::load_value(key_path, device));
-artifact->prepare();
-auto sig = artifact->signatures().at(0);
-if (!sig.prepare.empty()) artifact->refresh(sig.prepare, {weight});
-auto runner = artifact->runner(sig.entry, std::nullopt, "auto", false);
-auto out = runner->run({input.tensors.at("data")}, {}, {}).at(0);
-```
+A preparation function that reads Tensor call arguments is exported as a per-call preparation entry. Python loading reruns it when those Tensor objects or version counters change. A C++ caller uses the artifact's preparation entry with its updated inputs. Export requires native schedules and expanded keys; compact supplied keys can be expanded when loading.
 
-Full program: `examples/cpp/load_artifact.cpp` (`load_artifact [--seed SEED] [--tensors FILE] ARTIFACT OUTPUT INPUT KEY...`, FILE a `save_container` file of the per-call Tensors in name order), example 15 writes matching files; Python and C++ outputs are bitwise equal with the same seed.
+C++ consumers use `#include <fhelium/artifact.h>`, link `FHElium::torch`, construct `fhelium::Artifact`, bind keys, call `prepare()`, and run the selected entry. [Deploy a compiled callable](https://fhelium.550w.host/how-to/deploy-compiled-callable) and `examples/cpp/load_artifact.cpp` show the full interface.
 
-Collectives: `fhelium.distributed.all_reduce_ciphertext` / `reduce_ciphertext` inside a compiled function become one `fhelium_dist.all_reduce_add_ciphertext` (residue sum modulo the active primes, identical on every rank; `reduce_ciphertext(dst=...)` records a `root` that alone receives the sum). `broadcast_ciphertext` is not captured: broadcast before the call. Artifacts with collectives: `fc.load(path, keys=..., groups={symbol: group})`; the default group `world` binds automatically. The artifact is rank-specific only if the function reads the rank during capture. C++: `artifact->bind_group(symbol, name_or_group)`. Shut groups down with `fhelium.distributed.shutdown(group)` (releases compiled schedules and artifacts bound to it; compiled callables rebind at their next call, artifacts need `fc.load` again); a direct `torch.distributed.destroy_process_group()` can hang on live Graphs. Functions closing over a `ProcessGroup` are cached by its c10d name: create groups in the same order in every process. Docs: [Choose a multi-GPU partition](https://fhelium.550w.host/how-to/choose-multi-gpu-partition).
-
-## Serving loop
+## Prepare a serving loop
 
 ```python
 layer = fc.compile(forward, on_miss="error")
-for example in admitted_examples:
-    layer.prepare(*example)
-    layer(*example); layer(*example)        # second call captures CUDA Graphs
-
-from fhelium.runtime import DoubleBuffer
-with DoubleBuffer(host_requests[0], device="cuda:0") as buffers:
-    for request, value in buffers.feed(host_requests):
-        result = layer(value)
-        send(request, result)
-        del result                          # avoid a copy-out at the next call
+for args in admitted_examples:
+    layer.prepare(*args)
+    for _ in range(5):
+        output = layer(*args)
+        del output
 ```
 
-- `feed` accepts an iterable or a `queue.Queue` ending with `None`; use pinned host memory so copies overlap with evaluation.
-- Residency (`fhelium.residency.ResidencyManager`): acquire leases between compiled calls and pass leased values as arguments; example 18.
-- Device memory = keys + encoded plaintexts + shared arena and Graph pool (`fhelium.backend.runner.compiled_execution_bytes(device)`) + per-specialization outputs + buffers.
+Warm the signatures and material buffers the service will use, then inspect Graph state when replay matters. `DoubleBuffer` can overlap transfer of a pinned-host request or layer with the previous computation. Residency leases and request routing belong between compiled calls, with selected materials passed into them. `allow_automatic_key_generation=False` turns missing provisioning into a visible error.
+
+For distributed artifacts, initialize process groups before loading and supply non-default groups through `fc.load(..., groups=...)`. Use `fhelium.distributed.shutdown(group)` to release programs holding collective Graph work before destroying their groups. [Multi-GPU partitioning](https://fhelium.550w.host/how-to/choose-multi-gpu-partition) covers the complete lifecycle.

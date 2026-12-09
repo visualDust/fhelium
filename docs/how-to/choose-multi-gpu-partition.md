@@ -4,14 +4,14 @@ Choose a partition from the mathematical relationship among rank-local values, t
 
 ## Prerequisites
 
-Have a single-rank calculation with known packing, key inventory, depth/scale schedule, and a clear-message reference. The rank-local calculation may use Eager or a compiled callable; partition its mathematical work before selecting rank-local execution optimizations.
+Have a single-rank calculation with known packing, key inventory, level/scale schedule, and a clear-message reference. The rank-local calculation may use Eager or a compiled callable; partition its mathematical work before selecting rank-local execution optimizations.
 
 ## 1. Start from a correct single-rank evaluator
 
 Keep a synchronized single-rank implementation with a cleartext oracle. Record its:
 
 - operation and rotation counts;
-- depth schedule;
+- level schedule;
 - required keys;
 - latency by major phase;
 - peak allocated/reserved memory;
@@ -101,7 +101,7 @@ Choose limb parallelism only when a single value/key is too large and the progra
 
 Choose consecutive intervals on the source's stored limb axis and pass them as `limb_ranges` to `scatter_ciphertext_limbs`. The interface slices the source and its declared prime IDs; the application determines the partition. Perform only operations with documented partial-layout semantics, and reconstruct every expected active row before rescale, rotation, key switching, relinearization, or decryption.
 
-Repeated complete-row reconstruction points can erase local row-depth gains.
+Repeated complete-row reconstruction points can erase local row-level gains.
 
 ## 6. Build a cost table
 

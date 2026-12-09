@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import cast
 
@@ -17,7 +17,6 @@ from fhelium.values import (
 )
 
 _STATE_FIELDS = (
-    "depth",
     "scale",
     "prime_ids",
     "polynomial_domain",
@@ -66,7 +65,7 @@ class ArgumentSignature:
 class CallSignature:
     """Collect the conditions of one call.
 
-    ``arguments`` describes the argument leaves in order: tuples, lists and dictionaries of arguments are flattened. ``context`` holds the Torch execution modes and the argument structure.
+    ``arguments`` describes the argument leaves in order: tuples, lists, dictionaries and dataclasses of arguments are flattened. ``context`` holds the Torch execution modes and the argument structure.
     """
 
     arguments: tuple[ArgumentSignature, ...]
@@ -102,9 +101,36 @@ def _scalar_key(value: object) -> object:
     return value
 
 
-def describe_argument(name: str, value: object) -> ArgumentSignature:
-    """Read metadata without inspecting payload contents or copying storage."""
+def sequence_kind(value: object) -> str | None:
+    """The signature kind of a tuple or list of Plaintexts or of CompressedPlaintexts, such as ``"list[Plaintext]"``, or None."""
+    if type(value) not in (tuple, list) or not value:
+        return None
+    items = cast(tuple | list, value)
+    kinds = set(map(type, items))
+    if len(kinds) != 1 or not kinds <= {Plaintext, CompressedPlaintext}:
+        return None
+    return f"{type(value).__name__}[{type(items[0]).__name__}]"
 
+
+def describe_argument(name: str, value: object) -> ArgumentSignature:
+    """Read metadata without inspecting payload contents or copying storage.
+
+    A tuple or list of Plaintexts or of CompressedPlaintexts (:func:`sequence_kind`) records its ``count`` and, when its items have equal properties, their common properties, otherwise the properties of each item as ``items``.
+    """
+
+    kind = sequence_kind(value)
+    if kind is not None:
+        items = [
+            describe_argument(name, item).properties
+            for item in cast(Sequence, value)
+        ]
+        common = all(item == items[0] for item in items)
+        return ArgumentSignature(
+            name,
+            kind,
+            (("count", len(items)),)
+            + (items[0] if common else (("items", tuple(items)),)),
+        )
     if isinstance(value, (Ciphertext, Plaintext, CompressedPlaintext)):
         if isinstance(value, Plaintext):
             payload = (
@@ -148,7 +174,7 @@ def describe_argument(name: str, value: object) -> ArgumentSignature:
     raise TypeError(
         f"Compiled argument {name!r} has unsupported type {type(value).__name__}; "
         "arguments are CKKS values, keys, Tensors, Engines, Python scalars "
-        "and tuples, lists or dictionaries of them"
+        "and tuples, lists, dictionaries and dataclasses of them"
     )
 
 
@@ -207,6 +233,25 @@ def prepare_match(
         namespace[f"type{index}"] = expected_type
         terms.append(f"type({value}) is type{index}")
         properties = dict(argument.properties)
+        if "count" in properties:
+            # A plaintext sequence: its length and item type here, the first
+            # item's properties below; the material guard checks the layout
+            # of each item it reads that is not the bound one.
+            item = (
+                "Plaintext"
+                if argument.kind.endswith("[Plaintext]")
+                else ("CompressedPlaintext")
+            )
+            namespace[f"count{index}"] = properties["count"]
+            namespace[f"item{index}"] = (
+                Plaintext if item == "Plaintext" else CompressedPlaintext
+            )
+            terms.append(f"len({value}) == count{index}")
+            terms.append(f"type({value}[0]) is item{index}")
+            if "items" in properties:
+                continue
+            value = f"{value}[0]"
+            expected_type = cast(type, namespace[f"item{index}"])
         if argument.kind == "Tensor":
             payload = value
         elif issubclass(expected_type, Plaintext):
@@ -222,6 +267,8 @@ def prepare_match(
         else:
             payload = None
         for ordinal, (field, expected) in enumerate(argument.properties):
+            if field == "count":
+                continue
             symbol = f"expected{index}_{ordinal}"
             if field == "value":
                 expression = (

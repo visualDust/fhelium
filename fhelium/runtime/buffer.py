@@ -104,6 +104,11 @@ class CopyHandle:
         self._source_tensors = source_tensors
         self._bytes_copied = int(bytes_copied)
         self._target_token = target_token
+        # An event recorded during CUDA stream capture cannot be queried; its
+        # copy is a node of the captured graph and never runs on the stream.
+        self._captured = (
+            event is not None and torch.cuda.is_current_stream_capturing()
+        )
 
     @property
     def event(self) -> torch.cuda.Event | None:
@@ -129,6 +134,8 @@ class CopyHandle:
         if self._event is None:
             self._source_tensors = ()
             return True
+        if self._captured:
+            return not torch.cuda.is_current_stream_capturing()
         complete = bool(self._event.query())
         if complete:
             self._source_tensors = ()
@@ -257,8 +264,7 @@ class ReusableValueBuffer(Generic[_ValueT]):
                 dictionaries.
             device: Target residency. If omitted, all example tensors must
                 already share one device, which becomes the target.
-            pin_memory: Allocate pinned host tensors. This requires a CPU target
-                and is useful before non-blocking host-to-device copies.
+            pin_memory: Allocate pinned host tensors for repeated transfers. This requires a CPU target. CUDA builds allocate by tensor storage extent; releasing the last reference synchronizes device work through ``cudaFreeHost``.
 
         Returns:
             A buffer initialized with a copy of ``example``.
@@ -690,9 +696,7 @@ class DoubleBuffer(Generic[_ValueT]):
 def pin_value_tree(value: _ValueT) -> _ValueT:
     """Clone a supported value tree into pinned CPU storage.
 
-    The returned ordinary tree owns pinned tensors and has the same
-    device-independent signature as ``value``. This helper chooses no cache or
-    persistence policy; callers retain and release the returned tree normally.
+    The returned ordinary tree owns pinned tensors with the same device-independent signature as ``value``. On CUDA builds each allocation follows the tensor's storage extent, and CUDA sources copy directly into the pinned destination. Keep these trees for repeated transfers: releasing their last storage reference calls ``cudaFreeHost``, which synchronizes outstanding device work. For values pinned and released frequently, use ``TensorResident.pin_memory`` or Residency host placement to reuse PyTorch's caching host allocations.
 
     Args:
         value: Supported tensor/value tree to clone. Source leaves may be
@@ -828,6 +832,10 @@ def _clone_tensor(
     target: torch.device,
     pin_memory: bool,
 ) -> torch.Tensor:
+    if pin_memory:
+        from fhelium.values.tensor_resident import _pin_tensor
+
+        return _pin_tensor(tensor, cache=False)
     with torch.no_grad():
         cloned = tensor.detach().to(
             target,
@@ -835,8 +843,6 @@ def _clone_tensor(
             non_blocking=False,
             memory_format=torch.preserve_format,
         )
-        if pin_memory and not cloned.is_pinned():
-            cloned = cloned.pin_memory()
         cloned.requires_grad_(tensor.requires_grad)
     return cloned
 

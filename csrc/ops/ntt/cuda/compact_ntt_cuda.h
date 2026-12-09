@@ -6,7 +6,12 @@
 // with validated compact tables; see compact_ntt_phases.cuh for the schedule.
 
 enum class CompactForwardInput { Montgomery, Standard };
-enum class CompactInverseResult { Montgomery, StandardLazy, Standard, Centered };
+enum class CompactInverseResult {
+  Montgomery,
+  StandardLazy,
+  Standard,
+  Centered
+};
 
 void compact_forward_ntt_cuda(const torch::Tensor& source,
                               torch::Tensor destination,
@@ -33,4 +38,6 @@ void compact_forward_ntt_keyswitch_accumulate_cuda(
     torch::Tensor accumulator0_qp,
     torch::Tensor accumulator1_qp,
     int64_t key_row_start,
-    int64_t key_p_row_start);
+    int64_t key_p_row_start,
+    int64_t skip_row_start,
+    int64_t skip_row_count);

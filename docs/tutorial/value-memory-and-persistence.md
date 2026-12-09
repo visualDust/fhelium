@@ -10,22 +10,22 @@ Use a temporary output directory:
 
 ```bash
 python examples/10_value_files.py \
-  --preset slots8192-scale40-depth7 \
-  --depth 0
+  --preset slots8192-scale40-levels7 \
+  --level 0
 ```
 
 Keep the generated files for inspection:
 
 ```bash
 python examples/10_value_files.py \
-  --preset slots8192-scale40-depth7 \
-  --depth 0 \
+  --preset slots8192-scale40-levels7 \
+  --level 0 \
   --output-dir /tmp/fhelium-value-demo
 ```
 
 ## 1. Inspect typed payloads
 
-The example prints each value's device and logical byte count. A ciphertext owns component and prime-row axes; an operation-ready plaintext carries RNS data, while an encoded plaintext may retain a smaller coefficient payload. The [modulus-chain example](depth-and-scale.md) covers how depth changes row counts.
+The example prints each value's device and logical byte count. A ciphertext owns component and prime-row axes; an operation-ready plaintext carries RNS data, while an encoded plaintext may retain a smaller coefficient payload. The [modulus-chain example](level-and-scale.md) covers how level changes row counts.
 
 ## 2. Move a live value functionally
 
@@ -69,7 +69,7 @@ restored = fh.load_value(
 ## 4. Prove the restored state is usable
 
 ```python
-result = engine.rescale_to_next_depth(
+result = engine.rescale(
     engine.ntt_domain_to_coefficient_domain(
         engine.multiply_plaintext(
             engine.coefficient_domain_to_ntt_domain(restored_ciphertext),
@@ -80,7 +80,7 @@ result = engine.rescale_to_next_depth(
 decoded = engine.decrypt_message(result)
 ```
 
-Round-trip tests should evaluate a real operation, not only compare bytes. That catches lost depth, polynomial domain, modulus basis, Montgomery, scale, or prime-ID metadata that a raw tensor equality check could miss.
+Round-trip tests should evaluate a real operation, not only compare bytes. That catches lost prime ids, polynomial domain, modulus basis, Montgomery, scale, or prime-ID metadata that a raw tensor equality check could miss.
 
 ## Lifecycle summary
 

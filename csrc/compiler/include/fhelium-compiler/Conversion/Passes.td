@@ -10,10 +10,10 @@ def LowerLogicalToCkks : Pass<"fhelium-lower-logical-to-ckks", "::mlir::func::Fu
   let description = [{
     Each operation keeps its operands' state: `add`/`subtract` of two
     ciphertexts becomes `fhelium_ckks.add`/`subtract`; a public Tensor is
-    encoded at the ciphertext's depth and actual scale and added as an RNS
+    encoded on the ciphertext's basis at its actual scale and added as an RNS
     Montgomery plaintext ($x - t = -(-x + t)$). A ciphertext product becomes
-    NTT conversions and `multiply`; a Tensor product encodes at the default
-    scale of the depth and multiplies in the NTT domain; an f64 scalar
+    NTT conversions and `multiply`; a Tensor product encodes at the chain's
+    default scale of the basis and multiplies in the NTT domain; an f64 scalar
     becomes `multiply_scalar` at the default scale and an integer
     `multiply_integer_scalar`. `roll` by `shift` becomes `rotate` with the
     material `rotation_key_<step>` of the normalized step, and `sum`
@@ -30,10 +30,10 @@ def LowerCkksToRns : Pass<"fhelium-lower-ckks-to-rns", "::mlir::func::FuncOp"> {
     Ciphertext addition, subtraction, negation and products, plaintext
     arithmetic, NTT transitions, residue conversion, rescale and subbasis
     mod_switch become `fhelium_rns`/`fhelium_ntt` operations. Each lowered
-    operation reads `fhelium_rns.table` values described by the operand's
-    chain and prime ids: the RNS parameters of the result prime ids, the
-    operand tables of the NTT context, and the rational rescale tables from
-    the basis at depth $d$ to the basis at $d + 1$. Equal descriptions
+    operation reads `fhelium_rns.table` values described by prime ids of the
+    module's `fhelium_ckks.primes` pool: the RNS parameters of the result
+    prime ids, the operand tables of the NTT context, and the rational
+    rescale tables from the source basis to the result basis. Equal descriptions
     share one table value at the function entry. `copy` is replaced by its
     source, `reinterpret_scale` by an alias, and `sum_plaintext_products`
     by a Montgomery weighted sum.
@@ -44,7 +44,7 @@ def LowerCkksToRns : Pass<"fhelium-lower-ckks-to-rns", "::mlir::func::FuncOp"> {
     forward transform and the digit-key product, accumulated lazily; then
     the P quotient (rotation) or the joint P and Q-group quotient
     (relinearization). Their tables are `key_switch` table groups of the
-    depth and key layout, and the rotation's automorphism reads the
+    source basis and key layout, and the rotation's automorphism reads the
     `galois` tables of its step. Other key switches (`rotate_many`,
     `conjugate`, NTT-input rotations, key layouts that are not declared)
     stay whole operations.

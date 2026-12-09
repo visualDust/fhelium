@@ -7,11 +7,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 from fhelium.backend.ckks.rotation._aggregate import RotationSumAccumulator
 from fhelium.backend.ckks.rotation._hoisted import iter_rotations
-from fhelium.ir.ckks_state import (
-    depth_prime_ids,
-    output_residues,
-    quotient_scale,
-)
+from fhelium.ir.ckks_state import output_residues, quotient_scale
 from fhelium.values import Ciphertext, RotationKey
 from fhelium.values.state import PolynomialDomain
 
@@ -57,7 +53,7 @@ def iter_rotations_with_keys(
     tensors, attributes = engine._dispatcher_for(
         value.device
     ).device_resources.key_switch_operands(
-        value.depth,
+        value.prime_ids,
         moddown_rounding=moddown_rounding,
         basis_conversion=basis_conversion,
         key_prime_ids=layout.get("key_prime_ids"),
@@ -112,7 +108,7 @@ def sum_rotations(
     tables = engine._dispatcher_for(
         source.device
     ).device_resources.rotation_sum_tables(
-        source.depth,
+        source.prime_ids,
         rescale=rescale,
         rounding=moddown_rounding,
         basis_conversion=basis_conversion,
@@ -121,7 +117,6 @@ def sum_rotations(
         tables, input_domain=source.polynomial_domain
     )
     state = (
-        source.depth,
         source.scale,
         source.prime_ids,
         source.modulus_basis,
@@ -131,7 +126,11 @@ def sum_rotations(
         source.data.dtype,
         source.device,
     )
-    depth = source.depth + int(rescale)
+    prime_ids = (
+        engine.parameters.chain.next(source.prime_ids)
+        if rescale
+        else source.prime_ids
+    )
     scale = quotient_scale(source.scale, tables.rescale_divisor)
     device = source.device
     value, key = first
@@ -139,7 +138,6 @@ def sum_rotations(
     del first, source
     while True:
         actual = (
-            value.depth,
             value.scale,
             value.prime_ids,
             value.modulus_basis,
@@ -171,7 +169,7 @@ def sum_rotations(
                 accumulator.tables = engine._dispatcher_for(
                     device
                 ).device_resources.rotation_sum_tables(
-                    value.depth,
+                    value.prime_ids,
                     rescale=rescale,
                     rounding=moddown_rounding,
                     basis_conversion=basis_conversion,
@@ -200,9 +198,8 @@ def sum_rotations(
             break
     return Ciphertext._from_fields(
         data=accumulator.finish(),
-        depth=depth,
         scale=scale,
-        prime_ids=depth_prime_ids(engine.config, depth, "Q"),
+        prime_ids=prime_ids,
         modulus_basis="Q",
         polynomial_domain="coefficient",
         residue_representation="standard",

@@ -147,10 +147,16 @@ class CalledSchedule:
     def schedule(self) -> Schedule:
         return self.function.schedule
 
-    def runner(self) -> Any:
-        # The caller's arena buffers stay live across the call, so the callee
-        # keeps its temporaries in a private arena.
-        return self.function.runner(private=True)
+    def runner(self, arena: Any = None) -> Any:
+        """The Runner that the caller's Runner calls; ``arena`` is the caller's shared Arena, or None for a caller with a private arena.
+
+        A separately compiled function (one with ``shared_runner``) shares the caller's Arena, above the caller's buffers, which stay live across the call; other callees keep their temporaries in a private arena.
+        """
+        function = self.function
+        shared = getattr(function, "shared_runner", None)
+        if arena is not None and shared is not None:
+            return shared(arena)
+        return function.runner(private=True)
 
 
 @dataclass(frozen=True)
@@ -249,6 +255,7 @@ class ScheduleFunction:
         self._floats = tuple(i for i, k in enumerate(kinds) if k == "float")
         self._direct = all(kind == "buffer" for kind, _ in schedule.outputs)
         self._python = schedule.python_calls
+        _FUNCTIONS.add(self)
 
     def with_materials(
         self, materials: Mapping[str, object]
@@ -660,6 +667,17 @@ def shared_arena(device: int) -> Any:
     return arena
 
 
+_FUNCTIONS: weakref.WeakSet[ScheduleFunction] = weakref.WeakSet()
+
+
+def detach_returned_outputs() -> None:
+    """Move the outputs of schedule executions that callers still reference out of Runner-owned storage and the shared arenas, as the next execution of each Runner would."""
+    for function in list(_FUNCTIONS):
+        for runner in (function._runner, function._private):
+            if runner is not None:
+                runner.detach_outputs()
+
+
 def compiled_execution_bytes(device: int) -> int:
     """Return the device memory that compiled schedules hold on one CUDA device: the shared arena and the CUDA Graph pool of its Runners."""
     reference = _SHARED_ARENAS.get(device)
@@ -685,7 +703,7 @@ def _realize(
     return code.build(
         kernels,
         [
-            cast(CalledSchedule, schedule.objects[index]).runner()
+            cast(CalledSchedule, schedule.objects[index]).runner(arena)
             for index in calls
         ],
         [buffer for buffer, _ in bound],

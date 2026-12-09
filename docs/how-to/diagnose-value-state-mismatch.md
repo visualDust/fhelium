@@ -24,7 +24,7 @@ First establish whether the same operation and supplied materials are correct in
 Check:
 
 ```text
-the value and keys were produced with parameters compatible with engine.config
+the value and keys were produced with parameters compatible with engine.parameters
 all operands for one ordinary operation share one device
 the installed native extension supports that device type
 ring dimension matches
@@ -53,8 +53,7 @@ Two tensors can have equal shape but different parameter provenance or row ident
 
 Use this order:
 
-1. depth;
-2. active `prime_ids`;
+1. `prime_ids`, the Q basis;
 3. plaintext representation, where applicable;
 4. modulus basis (`Q` or `QP`);
 5. polynomial domain (`coefficient` or `ntt`);
@@ -68,10 +67,10 @@ Typical diagnoses:
 | --- | --- |
 | Fresh ciphertext rejected by `multiply` | Still coefficient domain or not rescaled/prepared |
 | `ScaleMismatchError` from `add`, `subtract`, `add_plaintext`, `sum_ciphertexts`, or `sum_plaintext_products` | Operands reached the operation with different actual scales |
-| `StateError: add operands disagree on <field>` | Operands differ in depth, prime IDs, modulus basis, polynomial domain, or component count |
+| `StateError: add operands disagree on <field>` | Operands differ in prime IDs, modulus basis, polynomial domain, or component count |
 | Q value rejected by key-switch path | Key/value basis or active rows incompatible |
 | Three-component value rejected | Operation requires two components or relinearization |
-| `MaximumDepthError` | No remaining public depth transition is available |
+| `ChainEndError` | The value's basis has no next chain basis to rescale to |
 
 ## 5. Check stored key state and the external key relation
 
@@ -131,7 +130,7 @@ Add in this order:
 5. distributed transport/partition;
 6. residency/prefetch policy.
 
-At each step, preserve the same oracle, seed, depth checkpoints, and error threshold.
+At each step, preserve the same oracle, seed, basis checkpoints, and error threshold.
 
 ## 9. If the problem reaches native code
 
@@ -140,8 +139,8 @@ Capture:
 - source commit and build/wheel origin;
 - operator schema and generated wrapper status;
 - shape/dtype/device and mutation or aliasing semantics;
-- depth-specific row start/stop and prime IDs;
-- singleton/last-depth/Q-vs-QP cases;
+- per-basis row start/stop and prime IDs;
+- singleton/last-chain-basis/Q-vs-QP cases;
 - synchronized CUDA error location;
 - smallest `logN` and NTT backend that reproduce the issue.
 

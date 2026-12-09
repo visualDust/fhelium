@@ -29,7 +29,6 @@ def key_switch_runtime_attributes(
         (name, facts[name])
         for name in (
             "ntt_backend",
-            "galois_generator",
             "basis_conversion",
             "joint_drop_count",
             "joint_drop_is_prefix",

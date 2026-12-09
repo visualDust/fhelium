@@ -998,7 +998,7 @@ TORCH_LIBRARY_FRAGMENT(fhelium_ckks_ops, m) {
       "bool add, Tensor(b!) out) -> ()");
   m.def(
       "encode(Tensor message, Tensor pre, Tensor twister, Tensor(a!) seed, "
-      "float scale) -> Tensor",
+      "float scale, float coefficient_bound) -> Tensor",
       {at::Tag::cudagraph_unsafe});
   m.def(
       "decode(Tensor coefficients, Tensor post, Tensor skewer, float scale, "

@@ -10,8 +10,8 @@ Start with the 8,192-slot, 40-bit-scale baseline:
 
 ```bash
 python examples/06_eager_batching.py \
-  --preset slots8192-scale40-depth7 \
-  --depth 0 \
+  --preset slots8192-scale40-levels7 \
+  --level 0 \
   --batch-sizes 1,4,8 \
   --warmup 2 \
   --runs 10
@@ -21,13 +21,13 @@ Then compare the two ends of the 32,768-slot, 40-bit-scale chain:
 
 ```bash
 python examples/06_eager_batching.py \
-  --preset slots32768-scale40-depth34 --depth 0 --batch-sizes 1,4,8
+  --preset slots32768-scale40-levels34 --level 0 --batch-sizes 1,4,8
 
 python examples/06_eager_batching.py \
-  --preset slots32768-scale40-depth34 --depth 30 --batch-sizes 1,4,8
+  --preset slots32768-scale40-levels34 --level 30 --batch-sizes 1,4,8
 ```
 
-The second command measures the smaller active RNS row count at depth 30, which changes both arithmetic work and the size of each NTT/key-switch working set.
+The second command measures the smaller RNS row count of chain basis 30, which changes both arithmetic work and the size of each NTT/key-switch working set.
 
 ## 1. A leading prefix is a value batch
 
@@ -36,7 +36,7 @@ The example constructs `B` independent vectors:
 ```python
 vectors.shape == (B, size)
 messages = vectors.repeat(1, engine.num_slots // size)
-source = engine.encrypt_message(messages, depth=depth)
+source = engine.encrypt_message(messages, basis=engine.parameters.chain[level])
 assert tuple(source.batch_shape) == (B,)
 ```
 
@@ -52,7 +52,7 @@ For an RNS plaintext it is:
 [*batch, limb, coefficient_or_ntt_index]
 ```
 
-The leading dimensions index independent messages in the batch. All members of one homogeneous value share its depth, scale, polynomial domain, modulus basis, device, dtype, and component count.
+The leading dimensions index independent messages in the batch. All members of one homogeneous value share its prime ids, scale, polynomial domain, modulus basis, device, dtype, and component count.
 
 They must also have the same CKKS parameter provenance and effective encryption-key lineage. Runtime values encode neither relation, so the engine cannot infer that independently produced ciphertexts are safe to stack. This example encrypts the complete message batch with one engine/key. When assembling existing ciphertexts, key-switch them when necessary before calling `Ciphertext.stack_batch`.
 
@@ -80,7 +80,7 @@ keys = EvaluationKeySet(
 prepared = linear.prepare(engine, individual_sources[0], transform, keys=keys)
 ```
 
-`linear.apply(engine, value, prepared=prepared)` contains no batch-specific branch. Rotations, plaintext products, accumulation, and the final rescale broadcast over the leading batch dimensions, so one public matrix is applied to every encrypted vector, and `batch=1` uses the same evaluator.
+`linear.apply(engine, value, prepared=prepared)` contains no batch-specific branch. Rotations, plaintext products, accumulation, and the final rescale broadcast over the leading batch dimensions, so one public matrix is applied to every encrypted vector, and `batch=1` uses the same evaluator. Batched plaintexts follow the same rule: plaintext and ciphertext batch shapes broadcast as in `torch.broadcast_shapes`, so a plaintext batch `[16, 1]` applies one plaintext to each row of a `[16, 8]` ciphertext batch without copying it.
 
 ## Local batch and limb views
 
@@ -101,7 +101,7 @@ All three value types expose the same local batch and limb operations:
 | `select_batch(index, dim=0)` | One batch item; the selected axis is removed | Shared storage; prime IDs and arithmetic state unchanged |
 | `unbind_batch(dim=0)` | All individual items along a batch axis | Shared-storage views; prime IDs and arithmetic state unchanged |
 | `stack_batch(values)` | Insert a leading batch axis | New storage; input arithmetic states must match |
-| `slice_limbs(start, stop)` | An interval of stored RNS rows | Shared storage; select the same interval from `prime_ids`; depth and scale unchanged |
+| `slice_limbs(start, stop)` | An interval of stored RNS rows | Shared storage; select the same interval from `prime_ids`; scale unchanged |
 
 `dim` indexes logical batch axes, excluding component, limb, and encoded-entry axes, and accepts negative dimensions. Slice intervals use nonnegative, nonempty half-open bounds. `limb_count` reports the number of represented RNS rows. Plaintext slots and ordinary coefficient representations have batch axes but no limb axis: their `limb_count` is zero and `slice_limbs` is inapplicable.
 
@@ -114,7 +114,7 @@ plaintext_rows = plaintext_chunk.slice_limbs(row_start, row_stop)
 
 Each limb interval indexes the source's stored row positions, not global prime IDs. Slicing data and its declared row IDs together preserves that relationship; it does not establish parameter or key provenance. The caller remains responsible for supplying compatible operands and numerical parameters.
 
-Compressed plaintext operations slice both `data` and any `implicit_data` along their corresponding logical axes, preserving the compression format. Batch and limb slices compose in either order and share source storage. A limb slice is not rescale or a depth transition: operations requiring a complete active basis still need all their required rows, whereas row-local arithmetic and NTT can operate on matching intervals.
+Compressed plaintext operations slice both `data` and any `implicit_data` along their corresponding logical axes, preserving the compression format. Batch and limb slices compose in either order and share source storage. A limb slice is not rescale or a level transition: operations requiring a complete active basis still need all their required rows, whereas row-local arithmetic and NTT can operate on matching intervals.
 
 ## 3. Choose batch or loop execution
 
@@ -176,8 +176,8 @@ Use these rules as a measurement plan, not as hard-coded library behavior:
 
 1. Compare batched ciphertext data bit-for-bit with a per-message loop from the same installed build.
 2. Compare `[1, slots]` with `[slots]` to isolate B1 overhead.
-3. Compare B4/B8 with a per-message loop over the same members at the same preset and depth.
-4. Repeat at the depths used by the real evaluator.
+3. Compare B4/B8 with a per-message loop over the same members at the same preset and chain basis.
+4. Repeat on the chain bases used by the real evaluator.
 5. Measure the complete workload and peak memory, not only an NTT kernel.
 6. Keep the resulting choice in application or scheduler code.
 

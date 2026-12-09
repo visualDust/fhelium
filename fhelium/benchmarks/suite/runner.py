@@ -22,7 +22,7 @@ import torch
 from fhelium import __version__
 from fhelium.benchmarks.io import write_json_atomic
 from fhelium.benchmarks.timing import synchronize
-from fhelium.runtime import CpuTopology
+from fhelium.native.runtime import query_machine
 
 from .specification import (
     ABSOLUTE_ERROR_LIMIT,
@@ -39,17 +39,22 @@ from .workloads import PreparedWorkload, WorkloadInputs
 
 def collect_platform(device: torch.device) -> dict[str, Any]:
     """Collect hardware and runtime fields used to compare complete runs."""
-    cpu = CpuTopology.probe()
+    machine = query_machine()
+    cpu = machine["host"]
     gpu = (
-        torch.cuda.get_device_properties(device)
+        machine["devices"][
+            torch.cuda.current_device()
+            if device.index is None
+            else device.index
+        ]
         if device.type == "cuda"
         else None
     )
     return {
         "device": str(device),
-        "name": gpu.name if gpu else cpu.model,
-        "cpu": cpu.model,
-        "logical_processors": cpu.logical_processor_count,
+        "name": gpu["name"] if gpu else cpu["model"],
+        "cpu": cpu["model"],
+        "logical_processors": cpu["logical_processors"],
         "torch_threads": torch.get_num_threads(),
         "torch_interop_threads": torch.get_num_interop_threads(),
         "thread_environment": {
@@ -66,11 +71,11 @@ def collect_platform(device: torch.device) -> dict[str, Any]:
         "cuda": torch.version.cuda if gpu else None,
         "python": platform.python_version(),
         "os": platform.system(),
-        "architecture": platform.machine(),
-        "compute_capability": list(torch.cuda.get_device_capability(device))
-        if gpu
-        else None,
-        "device_memory_bytes": gpu.total_memory if gpu else None,
+        "architecture": cpu["architecture"],
+        "compute_capability": gpu["compute_capability"] if gpu else None,
+        "device_memory_bytes": gpu["memory_bytes"] if gpu else None,
+        "power_limit_watts": gpu["power_limit_watts"] if gpu else None,
+        "sm_clock_hz": gpu["sm_clock_hz"] if gpu else None,
     }
 
 
@@ -105,7 +110,7 @@ def _qualify(prepared: PreparedWorkload, output: Any) -> dict[str, Any]:
             "rms_error": 0,
             "checked_elements": actual.numel(),
             "qualification": "exact-residues",
-            "output_depth": prepared.output_depth,
+            "output_level": prepared.output_level,
             "output_scale": None,
             "output_components": None,
             "output_domain": prepared.output_domain,
@@ -117,15 +122,16 @@ def _qualify(prepared: PreparedWorkload, output: Any) -> dict[str, Any]:
             f"Decoded max absolute error {maximum:.8g} exceeds {ABSOLUTE_ERROR_LIMIT}"
         )
     value = output[0] if isinstance(output, tuple) else output
-    if value.depth != prepared.output_depth:
+    level = value._engine.parameters.chain.level(value.prime_ids)
+    if level != prepared.output_level:
         raise ArithmeticError(
-            f"Output depth {value.depth} != {prepared.output_depth}"
+            f"Output level {level} != {prepared.output_level}"
         )
     return {
         "max_absolute_error": maximum,
         "rms_error": float(error.square().mean().sqrt()),
         "checked_elements": actual.numel(),
-        "output_depth": value.depth,
+        "output_level": level,
         "output_scale": value.scale,
         "output_components": value.component_count,
         "output_domain": value.polynomial_domain,

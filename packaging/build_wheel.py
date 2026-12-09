@@ -128,6 +128,7 @@ def verify_linux_accelerator_wheel(
     base_python = shutil.which(python_name)
     if base_python is None:
         raise RuntimeError(f"host verification requires {python_name}")
+    base_python = str(Path(base_python).resolve())
     root = work_root / f"{configuration.id}-{python_abi}-linux-runtime"
     shutil.rmtree(root, ignore_errors=True)
     verifier = load_module("verify_public_wheels.py")
@@ -174,7 +175,7 @@ def verify_linux_accelerator_wheel(
         str(python),
         "-I",
         "-c",
-        verifier.verification_code(configuration, target, project_version),
+        verifier.verification_code(configuration, project_version, gpu=True),
         cwd=root,
         env=environment,
     )

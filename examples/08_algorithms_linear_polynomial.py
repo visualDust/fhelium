@@ -63,7 +63,7 @@ def weight_diagonals(weight: np.ndarray, slots: int) -> dict[int, np.ndarray]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    add_engine_args(parser, default_preset="slots8192-scale40-depth7")
+    add_engine_args(parser, default_preset="slots8192-scale40-levels7")
     parser.add_argument(
         "--features", type=int, default=16, help="Width n of the n x n weight."
     )
@@ -138,21 +138,33 @@ def main() -> None:
         f"sampled interpolation error {activation.max_error:.2e}"
     )
     print_table(
-        ["value", "depth", "log2 scale"],
+        ["value", "level", "log2 scale"],
         [
-            ["input", x.depth, f"{math.log2(x.scale):.3f}"],
-            ["W x", hidden.depth, f"{math.log2(hidden.scale):.3f}"],
-            ["p(W x), Eager", eager.depth, f"{math.log2(eager.scale):.3f}"],
+            [
+                "input",
+                engine.parameters.chain.level(x.prime_ids),
+                f"{math.log2(x.scale):.3f}",
+            ],
+            [
+                "W x",
+                engine.parameters.chain.level(hidden.prime_ids),
+                f"{math.log2(hidden.scale):.3f}",
+            ],
+            [
+                "p(W x), Eager",
+                engine.parameters.chain.level(eager.prime_ids),
+                f"{math.log2(eager.scale):.3f}",
+            ],
             [
                 "p(W x), compiled",
-                compiled.depth,
+                engine.parameters.chain.level(compiled.prime_ids),
                 f"{math.log2(compiled.scale):.3f}",
             ],
         ],
     )
     print(
-        f"depths consumed: linear {linear_plan.required_depths(transform)}, "
-        f"activation {activation_plan.required_depths(activation)}"
+        f"levels consumed: linear {linear_plan.consumed_levels(transform)}, "
+        f"activation {activation_plan.consumed_levels(activation)}"
     )
 
     rows = []

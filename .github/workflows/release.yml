@@ -179,7 +179,7 @@ jobs:
           "$verification_python" -I -m pip install \
             --index-url "$torch_index_url" "$torch_requirement"
           "$verification_python" -I -m pip install \
-            --group build --group dev --no-build-isolation
+            --group build --no-build-isolation
           # The runner keeps the pinned LLVM/MLIR between runs.
           mlir_prefix="$RUNNER_TOOL_CACHE/fhelium-mlir"
           "$verification_python" -I packaging/build_mlir.py \
@@ -188,6 +188,8 @@ jobs:
           export FHELIUM_MLIR_DIR="$mlir_prefix/lib/cmake/mlir"
           "$verification_python" -I -m pip install \
             --editable . --no-build-isolation --no-cache-dir
+          "$verification_python" -I -m pip install \
+            ./plugins/heir ./plugins/mpc --group dev --no-cache-dir
           "$verification_python" -I -m ruff check \
             fhelium tests examples scripts packaging
           # Formatting is reported without invalidating immutable release artifacts.

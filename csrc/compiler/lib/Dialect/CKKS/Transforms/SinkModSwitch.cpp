@@ -28,9 +28,8 @@ struct SinkModSwitchPass
     while (!worklist.empty()) {
       ModSwitchOp op = worklist.pop_back_val();
       auto type = ciphertextType(op.getSource());
-      int64_t target = op.getTargetDepth();
-      if (type.getDepth() < 0 ||
-          !type.getChain().isSubbasis(type.getDepth(), target))
+      ArrayRef<int64_t> target = op.getType().getPrimeIds();
+      if (type.getPrimeIds().empty() || !isSubbasis(type.getPrimeIds(), target))
         continue;
       Operation* producer = op.getSource().getDefiningOp();
       if (!producer || !producer->hasOneUse() ||
@@ -39,8 +38,9 @@ struct SinkModSwitchPass
       OpBuilder builder(producer);
       SmallVector<Value> selected;
       for (Value operand : producer->getOperands()) {
+        auto from = ciphertextType(operand);
         auto selection = builder.create<ModSwitchOp>(
-            op.getLoc(), operand, op.getTargetDepthAttr());
+            op.getLoc(), from.withBasis(target, from.getScale()), operand);
         selected.push_back(selection);
         worklist.push_back(selection);
         ++sunk;

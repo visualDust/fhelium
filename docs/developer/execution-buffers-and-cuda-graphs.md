@@ -33,7 +33,7 @@ A `TensorSignature` records:
 - dtype and tensor layout;
 - `requires_grad`.
 
-A `ValueSignature` additionally records the serialization type and schema, normalized stored arithmetic metadata, and ordered tensor-leaf signatures. That metadata includes fields such as depth, scale, representation, domain, basis, `prime_ids`, and key specialization where present. It does not record CKKS parameter provenance.
+A `ValueSignature` additionally records the serialization type and schema, normalized stored arithmetic metadata, and ordered tensor-leaf signatures. That metadata includes fields such as level, scale, representation, domain, basis, `prime_ids`, and key specialization where present. It does not record CKKS parameter provenance.
 
 Signatures are device-independent. Compatible CPU and CUDA sources can feed the same fixed CUDA buffer, whose storage records the target device.
 
@@ -73,7 +73,7 @@ sequenceDiagram
     App->>Eval: call with buffer.value
 ```
 
-Buffer construction rejects ambiguous multi-device examples without an indexed target, unsupported leaves, and aliased representative storage. `pin_memory` requires a CPU target and creates pinned host staging suitable for non-blocking host-to-device copies.
+Buffer construction rejects ambiguous multi-device examples without an indexed target, unsupported leaves, and aliased representative storage. `pin_memory` requires a CPU target and creates pinned host staging suitable for non-blocking host-to-device copies. On CUDA builds, `ReusableValueBuffer.like(..., pin_memory=True)` and `pin_value_tree` allocate by tensor storage extent; their last storage release calls `cudaFreeHost` and synchronizes device work. These allocations serve buffers retained for repeated transfers. `TensorResident.pin_memory` and Residency placement at `PINNED_HOST` use PyTorch's caching host allocator for values pinned and released frequently.
 
 A `ReusableValueBuffer` owns fixed storage identified by a value signature. Deployment code associates buffers with models and requests and chooses tile order, prefetch, and eviction policy. Double buffering uses two independent buffers.
 
@@ -185,7 +185,7 @@ The application retains responsibility for:
 | Responsibility | Source |
 | --- | --- |
 | Tensor, value, and nested-tree signatures | `fhelium/runtime/signature.py` |
-| CPU and process-visible CUDA topology observation | `fhelium/runtime/topology.py` |
+| CPU and process-visible CUDA topology observation | `csrc/runtime/`, `fhelium/compile/target/` |
 | Host/CUDA capacity and availability snapshots | `fhelium/runtime/memory.py` |
 | Fixed storage, payload copying, and `CopyHandle` | `fhelium/runtime/buffer.py` |
 | Manual capture, replay, output lifetime, and statistics | `fhelium/runtime/cuda_graph.py` |

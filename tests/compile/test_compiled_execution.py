@@ -7,7 +7,8 @@ import json
 import pytest
 import torch
 
-from fhelium import CkksConfig, Preset
+from fhelium import Ring, assemble_chain
+from fhelium import CkksParameters, Preset
 from fhelium import compile as fc
 from fhelium._mlir import ir
 from fhelium.compile.mlir._ir import create_context
@@ -19,7 +20,7 @@ CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 def _setup(device, *, rns_dtype=None, steps=(1,)):
     engine = Engine(
-        Preset.slots8192_scale40_depth7, rng_seed=17, rns_dtype=rns_dtype
+        Preset.slots8192_scale40_levels7, rng_seed=17, rns_dtype=rns_dtype
     )
     secret = engine.create_secret_key(device=device)
     public = engine.create_public_key(secret, device=device)
@@ -69,7 +70,13 @@ def _square_rotate(engine, keys, rounding="nearest"):
 def test_compiled_function_runs_where_its_arguments_are(device):
     engine, keys, x = _setup(device)
     body = _square_rotate(engine, keys)
-    compiled = fc.compile(body, engine=engine, cache=False)
+    compiled = fc.compile(
+        body,
+        engine=engine,
+        cache=False,
+        requirement=fc.Requirement(numerics="bitwise"),
+        on_miss="compile",
+    )
     result = compiled(x)
     assert result.data.device == x.data.device
     assert torch.equal(result.data, body(x).data)
@@ -85,7 +92,13 @@ def test_transfers_inside_a_compiled_function_match_eager():
         pinned = engine.add(host, host).pin_memory()
         return pinned, pinned.to("cuda:0")
 
-    compiled = fc.compile(body, engine=engine, cache=False)
+    compiled = fc.compile(
+        body,
+        engine=engine,
+        cache=False,
+        requirement=fc.Requirement(numerics="bitwise"),
+        on_miss="compile",
+    )
     expected = body(x)
     for _ in range(2):
         host, device = compiled(x)
@@ -101,7 +114,13 @@ def test_compiled_residue_widths_match_eager(device, rns_dtype):
     engine, keys, x = _setup(device, rns_dtype=rns_dtype)
     assert x.data.dtype == rns_dtype
     body = _square_rotate(engine, keys)
-    compiled = fc.compile(body, engine=engine, cache=False)
+    compiled = fc.compile(
+        body,
+        engine=engine,
+        cache=False,
+        requirement=fc.Requirement(numerics="bitwise"),
+        on_miss="compile",
+    )
     assert torch.equal(compiled(x).data, body(x).data)
 
 
@@ -109,7 +128,13 @@ def test_compiled_residue_widths_match_eager(device, rns_dtype):
 def test_compiled_key_switches_keep_the_requested_moddown_rounding(rounding):
     engine, keys, x = _setup("cpu")
     body = _square_rotate(engine, keys, rounding)
-    compiled = fc.compile(body, engine=engine, cache=False)
+    compiled = fc.compile(
+        body,
+        engine=engine,
+        cache=False,
+        requirement=fc.Requirement(numerics="bitwise"),
+        on_miss="compile",
+    )
     assert torch.equal(compiled(x).data, body(x).data)
 
 
@@ -126,7 +151,14 @@ def test_compiled_call_on_a_side_stream_matches_eager():
     engine, keys, x = _setup("cuda:0")
     body = _square_rotate(engine, keys)
     expected = body(x)
-    compiled = fc.compile(body, engine=engine, cache=False, graph="auto")
+    compiled = fc.compile(
+        body,
+        engine=engine,
+        cache=False,
+        graph="auto",
+        requirement=fc.Requirement(numerics="bitwise"),
+        on_miss="compile",
+    )
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -156,9 +188,15 @@ def test_declared_keys_compile_without_key_data(device, tmp_path):
     assert all(key.data.device.type == "meta" for key in declared.values())
     body = _keyed(engine)
     expected = body(x, keys)
-    compiled = fc.compile(body, engine=engine, cache=False)
+    compiled = fc.compile(
+        body,
+        engine=engine,
+        cache=False,
+        requirement=fc.Requirement(numerics="bitwise"),
+        on_miss="compile",
+    )
     path = tmp_path / "keyed.fhelium"
-    fc.export(compiled, path, signatures=[(x, declared)])
+    fc.export(compiled, path, signatures={"call0": (x, declared)})
     loaded = fc.load(path, keys=[keys[1], keys["relinearization"]])
     assert torch.equal(loaded(x, keys).data, expected.data)
     compiled.prepare(x, declared)
@@ -171,14 +209,12 @@ def test_declared_keys_compile_without_key_data(device, tmp_path):
 def _masked(engine):
     def body(x, mask):
         plain = engine.prepare_plaintext_for_multiplication(
-            engine.encode(mask, depth=x.depth, device=mask.device)
+            engine.encode(mask, basis=x.prime_ids, device=mask.device)
         )
         product = engine.multiply_plaintext(
             engine.coefficient_domain_to_ntt_domain(x), plain
         )
-        return engine.rescale_to_next_depth(
-            engine.ntt_domain_to_coefficient_domain(product)
-        )
+        return engine.rescale(engine.ntt_domain_to_coefficient_domain(product))
 
     return body
 
@@ -196,13 +232,15 @@ def test_exported_tensor_arguments_are_encoded_per_call(device, tmp_path):
 
     path = tmp_path / "masked.fhelium"
     fc.export(
-        fc.compile(_masked(engine), engine=engine, cache=False),
+        fc.compile(
+            _masked(engine), engine=engine, cache=False, on_miss="compile"
+        ),
         path,
-        signatures=[(x, mask(0))],
+        signatures={"call0": (x, mask(0))},
     )
     # Encoding draws from the stream that Engine(rng_seed=99) starts on the device.
     loaded = fc.load(path, seed=99)
-    reference = _masked(Engine(Preset.slots8192_scale40_depth7, rng_seed=99))
+    reference = _masked(Engine(Preset.slots8192_scale40_levels7, rng_seed=99))
     first = mask(1)
     result = loaded(x, first)
     assert torch.equal(result.data, reference(x, first).data)
@@ -217,7 +255,7 @@ def test_exported_tensor_arguments_are_encoded_per_call(device, tmp_path):
     artifact.seed_rounding(99)
     artifact.prepare()
     (signature,) = json.loads(artifact.manifest())["signatures"]
-    reference = _masked(Engine(Preset.slots8192_scale40_depth7, rng_seed=99))
+    reference = _masked(Engine(Preset.slots8192_scale40_levels7, rng_seed=99))
     artifact.refresh(signature["prepare"], [second])
     runner = artifact.runner(signature["entry"], None, "off", False)
     (data,) = runner.run([x.data], [], [])
@@ -227,26 +265,28 @@ def test_exported_tensor_arguments_are_encoded_per_call(device, tmp_path):
 @pytest.mark.parametrize("restoring", [False, True])
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=CUDA)])
 def test_rescaling_rotation_sums_match_eager(device, restoring):
-    config = CkksConfig.catalog_suffix_chain(
-        logN=8,
-        scale_bits=40,
-        depth=7,
-        p_count=1,
-        catalog_logN=14,
-        enforce_security_budget=False,
+    parameters = assemble_chain(
+        ring=Ring(logN=8, enforce_security_budget=False),
+        rescales=(40,) * 7,
+        terminal=40,
+        auxiliary=(1, 60),
+        scale=2.0**40,
+        prime_logN=14,
     )
     start = int(restoring)
     if restoring:
-        # Rescaling from depth 1 drops primes 0 and 1 and restores prime 6.
-        fields = config.dumps()
+        # Rescaling from consumed_levels 1 drops primes 0 and 1 and restores prime 6.
+        fields = parameters.dumps()
         fields["q_bases"] = [
             list(range(8)),
             list(range(6)),
             list(range(2, 7)),
             *(list(range(d, 8)) for d in range(3, 8)),
         ]
-        config = CkksConfig.parse(fields)
-    engine = Engine(config, rng_seed=137, allow_automatic_key_generation=False)
+        parameters = CkksParameters.parse(fields)
+    engine = Engine(
+        parameters, rng_seed=137, allow_automatic_key_generation=False
+    )
     secret = engine.create_secret_key(device=device)
     public = engine.create_public_key(secret, device=device)
     keys = [
@@ -254,13 +294,19 @@ def test_rescaling_rotation_sums_match_eager(device, restoring):
         for step in (1, -3)
     ]
     message = torch.linspace(
-        -0.02, 0.03, config.num_slots, dtype=torch.float64, device=device
+        -0.02,
+        0.03,
+        parameters.ring.num_slots,
+        dtype=torch.float64,
+        device=device,
     )
     identity = engine.prepare_plaintext_for_multiplication(
         engine.encode(
             torch.ones_like(message),
-            depth=start,
-            scale=float(config.rescale_divisor(start)),
+            basis=engine.parameters.chain[-1 - (start)],
+            scale=float(
+                parameters.rescale_divisor(parameters.chain[-1 - (start)])
+            ),
             device=device,
         )
     )
@@ -268,7 +314,10 @@ def test_rescaling_rotation_sums_match_eager(device, restoring):
         engine.multiply_plaintext(
             engine.coefficient_domain_to_ntt_domain(
                 engine.encrypt_message(
-                    message, public, depth=start, device=device
+                    message,
+                    public,
+                    basis=engine.parameters.chain[-1 - (start)],
+                    device=device,
                 )
             ),
             identity,
@@ -292,18 +341,39 @@ def test_rescaling_rotation_sums_match_eager(device, restoring):
 
     eager = aggregate(high)
     expected = message + torch.roll(message, 1) + torch.roll(message, -3)
-    assert eager.depth == start + 1
-    assert eager.prime_ids == tuple(config.q_bases[start + 1])
+    assert (
+        len(engine.parameters.chain)
+        - 1
+        - engine.parameters.chain.level(eager.prime_ids)
+    ) == start + 1
+    assert eager.prime_ids == tuple(parameters.chain[-1 - (start + 1)])
     torch.testing.assert_close(
         engine.decrypt_message(eager, secret).real, expected, rtol=0, atol=1e-5
     )
     for lowering in (None, whole):
         compiled = fc.compile(
-            aggregate, engine=engine, lowering=lowering, cache=False
+            aggregate,
+            engine=engine,
+            lowering=lowering,
+            cache=False,
+            requirement=fc.Requirement(numerics="bitwise"),
+            on_miss="compile",
         )
         result = compiled(high)
-        assert (result.depth, result.scale, result.prime_ids) == (
-            eager.depth,
+        assert (
+            (
+                len(engine.parameters.chain)
+                - 1
+                - engine.parameters.chain.level(result.prime_ids)
+            ),
+            result.scale,
+            result.prime_ids,
+        ) == (
+            (
+                len(engine.parameters.chain)
+                - 1
+                - engine.parameters.chain.level(eager.prime_ids)
+            ),
             eager.scale,
             eager.prime_ids,
         )

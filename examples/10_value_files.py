@@ -32,10 +32,10 @@ def _persistence_demo(
     factor_message = torch.full_like(message, 1.25)
     encoded_factor = engine.encode(
         factor_message,
-        depth=ciphertext.depth,
+        basis=ciphertext.prime_ids,
     )
     factor = engine.prepare_plaintext_for_multiplication(
-        engine.encode(factor_message, depth=ciphertext.depth)
+        engine.encode(factor_message, basis=ciphertext.prime_ids)
     )
     encoded_bytes = encoded_factor.nbytes
 
@@ -69,7 +69,7 @@ def _persistence_demo(
         expected_type=fh.Plaintext,
     )
 
-    result = engine.rescale_to_next_depth(
+    result = engine.rescale(
         engine.ntt_domain_to_coefficient_domain(
             engine.multiply_plaintext(
                 engine.coefficient_domain_to_ntt_domain(restored_ciphertext),
@@ -78,7 +78,7 @@ def _persistence_demo(
         )
     )
     decoded = engine.decrypt_message(result).cpu()[: message.numel()]
-    expected = (message * 1.25).to(decoded.dtype)
+    expected = (message * 1.25).to(device=decoded.device, dtype=decoded.dtype)
     torch.testing.assert_close(decoded, expected, atol=3e-5, rtol=0)
 
     print("\nValue movement and file roundtrip:")
@@ -94,7 +94,7 @@ def _persistence_demo(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     add_engine_args(parser)
-    parser.add_argument("--depth", type=int, default=0)
+    parser.add_argument("--level", type=int)
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -103,10 +103,14 @@ def main() -> None:
     args = parser.parse_args()
 
     engine = make_engine(args)
+    if args.level is None:
+        args.level = len(engine.parameters.chain) - 1
     message = small_complex_vector(
         engine.num_slots, seed=42, device=args.device
     )
-    plaintext = engine.encode(message, depth=args.depth)
+    plaintext = engine.encode(
+        message, basis=engine.parameters.chain[args.level]
+    )
     ciphertext = engine.encrypt(plaintext)
     print_table(
         ["value", "device", "logical bytes"],

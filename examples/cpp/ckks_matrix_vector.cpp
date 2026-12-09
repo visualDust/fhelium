@@ -1,6 +1,6 @@
 // Encrypted matrix-vector product with libfhelium from C++.
 //
-// The program takes the built-in preset slots8192-scale40-depth7, generates
+// The program takes the built-in preset slots8192-scale40-levels7, generates
 // a secret key, a public key, and the seeded Galois keys of seven rotations,
 // keeps them compact (k_0 and the seed rows; the rotations generate k_1), and
 // encrypts a vector v of length d = 8 replicated over all slots. It evaluates
@@ -10,11 +10,12 @@
 //
 // where rot(x, s) = torch.roll(x, s) and * multiplies slots. The products
 // with the encoded diagonals form one NTT-domain weighted sum, which is
-// rescaled from depth 0 to depth 1, decrypted, decoded, and compared with
-// the product computed in double precision on the host. It also checks
-// Montgomery multiplication and the two-component ciphertext product against
-// host modular arithmetic. The program runs on CPU and, when available, on
-// the first CUDA device, and returns a nonzero status when a check fails.
+// rescaled from the highest chain level to the next lower level, decrypted,
+// decoded, and compared with the product computed in double precision on the
+// host. It also checks Montgomery multiplication and the two-component
+// ciphertext product against host modular arithmetic. The program runs on CPU
+// and, when available, on the first CUDA device, and returns a nonzero status
+// when a check fails.
 
 #include <fhelium/fhelium.h>
 #include <torch/torch.h>
@@ -30,10 +31,9 @@
 
 namespace {
 
-constexpr int64_t kGenerator = 5;
 constexpr int64_t kDimension = 8;
 constexpr double kTolerance = 1e-4;
-const char* const kPreset = "slots8192-scale40-depth7";
+const char* const kPreset = "slots8192-scale40-levels7";
 const char* const kNttBackend = "radix2_indexed";
 
 std::vector<int64_t> select(const std::vector<int64_t>& values,
@@ -67,13 +67,10 @@ class Tables {
  public:
   Tables(const fhelium::ckks::CkksParameters& parameters,
          const torch::Device& device)
-      : moduli_(parameters.q_moduli),
+      : moduli_(parameters.primes),
         log_n_(parameters.log_n),
-        scale_(parameters.scales[0]),
-        device_(device) {
-    moduli_.insert(
-        moduli_.end(), parameters.p_moduli.begin(), parameters.p_moduli.end());
-  }
+        scale_(parameters.scales.back()),
+        device_(device) {}
 
   const std::vector<int64_t>& moduli() const { return moduli_; }
 
@@ -164,15 +161,17 @@ bool check_matrix_vector(const torch::Device& device) {
   const auto parameters = fhelium::ckks::preset_parameters(kPreset);
   const int64_t n = int64_t{1} << parameters.log_n;
   const int64_t slots = n / 2;
-  const auto q_count = static_cast<int64_t>(parameters.q_moduli.size());
-  const auto p_count = static_cast<int64_t>(parameters.p_moduli.size());
   const Tables tables(parameters, device);
 
-  // Depth 0 holds every Q prime; the key rows are Q followed by P.
-  const auto& q_ids = parameters.q_bases[0];
+  // The highest-level chain basis holds every chain prime; the key rows are
+  // that basis followed by the remaining pool primes, which form P.
+  const auto& q_ids = parameters.bases.back();
   std::vector<int64_t> p_ids;
-  for (int64_t i = 0; i < p_count; ++i) {
-    p_ids.push_back(q_count + i);
+  for (int64_t id = 0; id < static_cast<int64_t>(parameters.primes.size());
+       ++id) {
+    if (std::find(q_ids.begin(), q_ids.end(), id) == q_ids.end()) {
+      p_ids.push_back(id);
+    }
   }
   std::vector<int64_t> qp_ids(q_ids);
   qp_ids.insert(qp_ids.end(), p_ids.begin(), p_ids.end());
@@ -207,20 +206,20 @@ bool check_matrix_vector(const torch::Device& device) {
   // seed, halving key memory; the key products generate k_1 from the seed.
   std::vector<fhelium::ckks::KeySwitchKey> galois_keys;
   for (int64_t i = 1; i < kDimension; ++i) {
-    galois_keys.push_back(fhelium::ckks::compact_key_switch_key(
-        fhelium::ckks::create_galois_key(secret_key,
-                                         fhelium::ckks::rotation_galois_element(
-                                             parameters.log_n, -i, kGenerator),
-                                         key_tables,
-                                         seed,
-                                         cdt,
-                                         layout,
-                                         std::nullopt,
-                                         std::nullopt)));
+    galois_keys.push_back(
+        fhelium::ckks::compact_key_switch_key(fhelium::ckks::create_galois_key(
+            secret_key,
+            fhelium::ckks::rotation_galois_element(parameters.log_n, -i),
+            key_tables,
+            seed,
+            cdt,
+            layout,
+            std::nullopt,
+            std::nullopt)));
     advance(seed, 1 + static_cast<int64_t>(layout.digit_sizes.size()));
   }
 
-  // Encode and encrypt v at depth 0 and the default scale.
+  // Encode and encrypt v on the highest-level chain basis at its default scale.
   std::mt19937_64 rng(7);
   std::uniform_real_distribution<double> uniform(-1.0, 1.0);
   std::vector<double> matrix(kDimension * kDimension);
@@ -231,8 +230,7 @@ bool check_matrix_vector(const torch::Device& device) {
   for (auto& value : vector) {
     value = uniform(rng);
   }
-  auto [pre, post] =
-      fhelium::ckks::slot_permutations(parameters.log_n, kGenerator);
+  auto [pre, post] = fhelium::ckks::slot_permutations(parameters.log_n);
   pre = pre.to(device);
   post = post.to(device);
   const auto twist = fhelium::ckks::slot_twist(n, false, device);
@@ -241,7 +239,7 @@ bool check_matrix_vector(const torch::Device& device) {
   for (int64_t j = 0; j < slots; ++j) {
     replicated[j] = vector[j % kDimension];
   }
-  const double input_scale = parameters.scales[0];
+  const double input_scale = parameters.scales.back();
   const auto q_tables = tables.ring(q_ids);
   auto ciphertext =
       fhelium::ckks::encrypt(encode(replicated, pre, twist, seed, input_scale),
@@ -273,7 +271,7 @@ bool check_matrix_vector(const torch::Device& device) {
   fhelium::ckks::KeySwitchOptions options;
   options.ntt_backend = kNttBackend;
   options.basis_conversion = "normalized_crt";
-  options.p_count = p_count;
+  options.p_count = static_cast<int64_t>(p_ids.size());
   rotation_tables.digits.resize(layout.digit_sizes.size());
   int64_t start = 0;
   for (size_t digit = 0; digit < layout.digit_sizes.size(); ++digit) {
@@ -294,8 +292,8 @@ bool check_matrix_vector(const torch::Device& device) {
   }
 
   // Diagonal plaintexts at the scale that makes the rescaled product carry
-  // the depth-1 default scale: input * plaintext * R / D = scales[1].
-  const auto& target_ids = parameters.q_bases[1];
+  // the default scale of the next basis: input * plaintext * R / D = scales[1].
+  const auto& target_ids = parameters.bases[parameters.bases.size() - 2];
   std::vector<int64_t> dropped_ids;
   std::vector<int64_t> kept_ids;
   std::vector<int64_t> restored_ids;
@@ -311,15 +309,15 @@ bool check_matrix_vector(const torch::Device& device) {
   }
   const double ratio = product(select(tables.moduli(), dropped_ids)) /
                        product(select(tables.moduli(), restored_ids));
-  const double plaintext_scale = parameters.scales[1] * ratio / input_scale;
+  const double plaintext_scale =
+      parameters.scales[parameters.scales.size() - 2] * ratio / input_scale;
   const auto& q_parameters = rotation_tables.q_parameters;
-  // Rotation by -i applies the automorphism of Galois element g^i.
+  // Rotation by -i applies the automorphism of Galois element 5^i.
   const auto galois = [&](int64_t step) {
-    const auto slots =
-        fhelium::ckks::galois_table_set(parameters.log_n,
-                                        fhelium::ckks::rotation_galois_element(
-                                            parameters.log_n, step, kGenerator),
-                                        device);
+    const auto slots = fhelium::ckks::galois_table_set(
+        parameters.log_n,
+        fhelium::ckks::rotation_galois_element(parameters.log_n, step),
+        device);
     return fhelium::GaloisTables{slots[0], slots[1], slots[2]};
   };
 
@@ -348,12 +346,12 @@ bool check_matrix_vector(const torch::Device& device) {
                                                 kNttBackend,
                                                 "forward_to_montgomery"));
   }
-  auto sum =
-      fhelium::rns::montgomery_weighted_sum(rotated, diagonals, q_parameters);
+  auto sum = fhelium::rns::montgomery_weighted_sum(
+      rotated, diagonals, {}, {}, q_parameters);
   fhelium::ntt::transform_(
       sum, rotation_tables.q_inverse, kNttBackend, "inverse_to_standard");
 
-  // Rescale from the depth-0 basis B to the depth-1 basis B'.
+  // Rescale from the highest-level chain basis B to the next lower basis B'.
   std::vector<int64_t> ordered_ids(target_ids);
   ordered_ids.insert(ordered_ids.end(), dropped_ids.begin(), dropped_ids.end());
   const auto dropped_moduli = select(tables.moduli(), dropped_ids);
@@ -384,6 +382,12 @@ bool check_matrix_vector(const torch::Device& device) {
           torch::kInt32));
   rescale_tables.dropped_offset = offset(dropped_ids);
   rescale_tables.target_offset = offset(target_ids);
+  rescale_tables.product_inverse = tables.to_device(
+      fhelium::rns::product_residues(dropped_moduli,
+                                     select(tables.moduli(), target_ids),
+                                     -1,
+                                     true,
+                                     torch::kInt32));
   if (!restored_ids.empty()) {
     rescale_tables.target_keep_positions =
         tables.to_device(positions(kept_ids, target_ids));
@@ -411,7 +415,7 @@ bool check_matrix_vector(const torch::Device& device) {
                                        rotation_tables,
                                        options));
 
-  // Decrypt at depth 1 and decode at the depth-1 scale.
+  // Decrypt on B' and decode at the rescaled scale.
   const auto target_moduli = select(tables.moduli(), target_ids);
   fhelium::DecryptionTables decrypt_tables;
   decrypt_tables.ring = tables.ring(target_ids);
@@ -427,8 +431,11 @@ bool check_matrix_vector(const torch::Device& device) {
   const auto coefficients = fhelium::ckks::decrypt(
       result, secret_rows, decrypt_tables, kNttBackend, 0, "coefficient");
   const auto decoded =
-      fhelium::ckks::decode(
-          coefficients, post, skew, parameters.scales[1], false)
+      fhelium::ckks::decode(coefficients,
+                            post,
+                            skew,
+                            parameters.scales[parameters.scales.size() - 2],
+                            false)
           .cpu();
 
   double max_error = 0.0;
@@ -443,8 +450,10 @@ bool check_matrix_vector(const torch::Device& device) {
                          std::abs(std::complex<double>(values[j]) - expected));
   }
   std::cout << "  " << kDimension << "x" << kDimension
-            << " matrix-vector product over " << slots
-            << " slots, depth 0 -> 1: max error " << max_error << "\n"
+            << " matrix-vector product over " << slots << " slots, level "
+            << parameters.bases.size() - 1 << " -> "
+            << parameters.bases.size() - 2 << ": max error " << max_error
+            << "\n"
             << "  compact and expanded key rotations: "
             << (forms_match ? "match" : "MISMATCH") << "\n";
   return max_error < kTolerance && forms_match;

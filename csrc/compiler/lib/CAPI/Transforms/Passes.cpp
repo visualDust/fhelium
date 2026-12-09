@@ -8,14 +8,18 @@
 void fheliumRegisterCompilerPasses(void) {
   fhelium::registerFHEliumLogicalPasses();
   fhelium::registerLowerLogicalToCkks();
-  fhelium::registerAssignCkksDepths();
+  fhelium::registerAssignCkksBases();
   fhelium::registerAssignCkksScales();
   fhelium::registerSinkModSwitch();
+  fhelium::registerFusingCse();
   fhelium::registerOutlinePreparation();
 }
 
 void fheliumRegisterBackendPasses(void) {
   fhelium::registerLowerCkksToRns();
   fhelium::registerHoistRotations();
+  fhelium::registerSelectKeyLayouts();
+  fhelium::registerRecoverStructuredSums();
+  fhelium::registerGroupPlaintextOperands();
   fhelium::registerFHEliumRNSPasses();
 }

@@ -8,18 +8,17 @@
 
 using namespace mlir;
 
-void fheliumRequiredKeys(MlirOperation op,
-                         MlirStringCallback callback,
-                         void* userData) {
-  fhelium::KeyRequirements found = fhelium::requiredKeys(unwrap(op));
-  auto emit = [&](const std::string& text) {
-    callback(mlirStringRefCreate(text.data(), text.size()), userData);
-  };
-  if (found.relinearization) emit("relinearization");
-  if (found.conjugation) emit("conjugation");
-  for (int64_t step : found.rotationSteps)
-    emit("rotation:" + std::to_string(step));
-  for (const std::string& role : found.otherRoles) emit("role:" + role);
+void fheliumKeyUses(MlirOperation op,
+                    void (*callback)(MlirStringRef symbol,
+                                     const int64_t* primeIds,
+                                     intptr_t count,
+                                     void* userData),
+                    void* userData) {
+  for (const auto& [symbol, basis] : fhelium::keyUses(unwrap(op)))
+    callback(mlirStringRefCreate(symbol.data(), symbol.size()),
+             basis.data(),
+             static_cast<intptr_t>(basis.size()),
+             userData);
 }
 
 static fhelium::LinkPlan& plan(FheliumLinkPlan value) {

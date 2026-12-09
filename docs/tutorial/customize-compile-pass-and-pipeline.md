@@ -18,7 +18,7 @@ def triple(x):
     return engine.add(engine.add(y, y), x)
 ```
 
-The captured function has five operations: two `fhelium_ckks.negate`, two `fhelium_ckks.add`, and the return. Both rewrites preserve the arithmetic: $-(-z) = z$ modulo every prime, and $z + z = 2z$ residue for residue. `multiply_integer_scalar` multiplies the residues by an integer without consuming depth or changing the actual scale, so the result needs no plaintext and no rescale.
+The captured function has five operations: two `fhelium_ckks.negate`, two `fhelium_ckks.add`, and the return. Both rewrites preserve the arithmetic: $-(-z) = z$ modulo every prime, and $z + z = 2z$ residue for residue. `multiply_integer_scalar` multiplies the residues by an integer without consuming level or changing the actual scale, so the result needs no plaintext and no rescale.
 
 ## The pass
 

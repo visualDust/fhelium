@@ -48,8 +48,11 @@ include(AddLLVM)
 include(AddMLIR)
 include(HandleLLVMOptions)
 
-include_directories(${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS}
-                    ${PROJECT_SOURCE_DIR}/include ${PROJECT_BINARY_DIR}/include)
+# ${PROJECT_SOURCE_DIR}/../include holds the standard-library-only headers that
+# the compiler shares with libfhelium, such as fhelium/key_layouts.h.
+include_directories(
+  ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS} ${PROJECT_SOURCE_DIR}/include
+  ${PROJECT_BINARY_DIR}/include ${PROJECT_SOURCE_DIR}/../include)
 add_definitions(${LLVM_DEFINITIONS})
 
 add_subdirectory(include)

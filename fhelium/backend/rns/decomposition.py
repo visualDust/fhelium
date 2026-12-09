@@ -6,9 +6,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from fhelium.config import CkksConfig
+    from fhelium.config import CkksParameters
 
-from fhelium.backend.rns.chain import RnsChain
 from fhelium.native.wrapper import ckks_ops
 
 
@@ -35,77 +34,44 @@ class RnsDecompositionDigit:
 
 
 class HybridRnsDecomposition:
-    r"""Partition $Q$ into composite RNS digits for hybrid key switching.
+    r"""Partition the chain primes $Q$ into composite RNS digits for hybrid key switching.
 
-    Contiguous Q rows form digits whose product is below the special modulus
-    $P$. A single Q prime at or above $P$ forms its own digit. The active
-    basis of a later depth may remove primes from a digit or remove it, but
-    every remaining digit keeps its depth-zero ``key_digit_index`` so it selects
-    the correct axis of the depth-zero key-switching key. ``digit_index`` enumerates the active digits at the requested depth; ``key_digit_index`` identifies their stored key planes.
+    Consecutive chain primes form digits whose product is below the special modulus $P$ of the spare primes. A single prime at or above $P$ forms its own digit. A basis that holds only some chain primes may remove primes from a digit or remove it, but every remaining digit keeps its ``key_digit_index``, which selects the stored planes of a key generated for the whole chain.
     """
 
     def __init__(
         self,
-        chain: RnsChain,
+        q_prime_ids: tuple[int, ...],
         q_moduli: tuple[int, ...],
         p_moduli: tuple[int, ...],
     ) -> None:
-        self.chain = chain
-        q_prime_ids = chain.q_prime_ids
-        if (
-            len(q_moduli) != chain.num_q_primes
-            or len(p_moduli) != chain.num_p_primes
-        ):
-            raise ValueError("decomposition moduli differ from the RNS chain")
-        self.depth_zero_digits = _partition_q_digits(
-            q_prime_ids, q_moduli, p_moduli
-        )
+        self.digits = _partition_q_digits(q_prime_ids, q_moduli, p_moduli)
 
     @property
     def digit_count(self) -> int:
-        return len(self.depth_zero_digits)
+        return len(self.digits)
 
-    def digits_at_depth(self, depth: int) -> tuple[RnsDecompositionDigit, ...]:
-        basis = set(self.chain.q_prime_ids_at_depth(depth))
+    def digits_on(
+        self, basis: tuple[int, ...]
+    ) -> tuple[RnsDecompositionDigit, ...]:
+        """The digits restricted to the primes of ``basis``, without empty digits."""
+
+        members = set(basis)
         active: list[RnsDecompositionDigit] = []
-        for key_digit_index, fixed_digit in enumerate(self.depth_zero_digits):
+        for key_digit_index, fixed_digit in enumerate(self.digits):
             prime_ids = tuple(
-                prime_id for prime_id in fixed_digit if prime_id in basis
+                prime_id for prime_id in fixed_digit if prime_id in members
             )
             if prime_ids:
                 active.append(RnsDecompositionDigit(key_digit_index, prime_ids))
         return tuple(active)
 
-    def digit_rows(
-        self, depth: int, *, include_p: bool = False
-    ) -> tuple[tuple[int, ...], ...]:
-        """Return ordered parameter rows for active Q digits."""
-
-        rows = tuple(digit.prime_ids for digit in self.digits_at_depth(depth))
-        if include_p:
-            rows += (self.chain.p_prime_ids,)
-        return rows
-
-    def component_digit_rows(self, depth: int) -> tuple[tuple[int, ...], ...]:
-        """Return digit rows relative to a compact depth-specific component."""
-
-        position = {
-            prime_id: index
-            for index, prime_id in enumerate(
-                self.chain.q_prime_ids_at_depth(depth)
-            )
-        }
-        return tuple(
-            tuple(position[prime_id] for prime_id in digit.prime_ids)
-            for digit in self.digits_at_depth(depth)
-        )
-
 
 def key_decomposition_facts(
-    config: CkksConfig, depth: int, key_prime_ids, digit_prime_ids
+    parameters: CkksParameters, basis, key_prime_ids, digit_prime_ids
 ) -> dict[str, object]:
-    """Describe intersections with the Q supports encrypted in stored key planes."""
-    q_ids = config.q_prime_ids(depth)
+    """Describe intersections of the source basis with the Q supports encrypted in stored key planes."""
+    q_ids = tuple(basis)
     key_prime_ids = tuple(key_prime_ids)
     digit_prime_ids = tuple(tuple(rows) for rows in digit_prime_ids)
     stored_q = tuple(i for rows in digit_prime_ids for i in rows)
@@ -114,10 +80,10 @@ def key_decomposition_facts(
         key_prime_ids[: len(stored_q)] != stored_q
         or not p_ids
         or len(set(key_prime_ids)) != len(key_prime_ids)
-        or any(not 0 <= i < config.total_num_primes for i in key_prime_ids)
+        or any(not 0 <= i < len(parameters.primes) for i in key_prime_ids)
     ):
         raise ValueError(
-            "Key rows must store their Q supports before distinct auxiliary catalog rows"
+            "Key rows must store their Q supports before distinct auxiliary pool rows"
         )
     active = tuple(
         (index, tuple(i for i in rows if i in q_ids))

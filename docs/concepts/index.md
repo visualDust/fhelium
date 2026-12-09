@@ -70,7 +70,7 @@ Eager and Compile differ in when CKKS state and scheduling decisions are made. E
   />
   <DocCard
     title="Reason about CKKS values"
-    description="Start from value identity, value-state axes, and the scale and depth effects of each operation."
+    description="Start from value identity, value-state axes, and the scale and level effects of each operation."
     href="/concepts/ckks/value-model-and-identity"
   />
   <DocCard

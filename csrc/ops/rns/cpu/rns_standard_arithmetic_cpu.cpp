@@ -18,27 +18,23 @@ namespace {
 enum class StandardBinaryOperation : int { kAdd, kSubtract, kNegate };
 
 template <typename scalar_t, StandardBinaryOperation operation>
-void standard_binary_loop(torch::Tensor out,
-                          const torch::Tensor lhs,
-                          const torch::Tensor rhs,
+void standard_binary_loop(const RnsRows& out,
+                          const RnsRows& lhs,
+                          const RnsRows& rhs,
                           const torch::Tensor params) {
-  scalar_t* out_values = out.data_ptr<scalar_t>();
-  const scalar_t* lhs_values = lhs.data_ptr<scalar_t>();
-  const scalar_t* rhs_values = rhs.data_ptr<scalar_t>();
+  scalar_t* out_values = out.data<scalar_t>();
+  const scalar_t* lhs_values = lhs.data<scalar_t>();
+  const scalar_t* rhs_values = rhs.data<scalar_t>();
   const scalar_t* parameter_values = params.data_ptr<scalar_t>();
   const int64_t batch_count = lhs.size(0);
-  const int64_t rhs_batch_count = rhs.size(0);
   const int64_t limb_count = lhs.size(1);
   const int64_t coefficient_count = lhs.size(2);
   const int64_t parameter_row_stride = params.stride(0);
   const int64_t parameter_limb_stride = params.stride(1);
-  const int64_t lhs_stride0 = lhs.stride(0);
   const int64_t lhs_stride1 = lhs.stride(1);
   const int64_t lhs_stride2 = lhs.stride(2);
-  const int64_t rhs_stride0 = rhs.stride(0);
   const int64_t rhs_stride1 = rhs.stride(1);
   const int64_t rhs_stride2 = rhs.stride(2);
-  const int64_t out_stride0 = out.stride(0);
   const int64_t out_stride1 = out.stride(1);
   const int64_t out_stride2 = out.stride(2);
   const int64_t element_count = batch_count * limb_count * coefficient_count;
@@ -53,7 +49,6 @@ void standard_binary_loop(torch::Tensor out,
           const int64_t batch_limb = begin / coefficient_count;
           const int64_t limb = batch_limb % limb_count;
           const int64_t batch = batch_limb / limb_count;
-          const int64_t rhs_batch = rhs_batch_count == batch_count ? batch : 0;
           const int64_t row_end =
               std::min(end, begin + coefficient_count - coefficient);
           const int64_t twice_modulus = static_cast<int64_t>(
@@ -61,11 +56,11 @@ void standard_binary_loop(torch::Tensor out,
                                limb * parameter_limb_stride]);
           const int64_t modulus = twice_modulus >> 1;
           const scalar_t* lhs_row =
-              lhs_values + batch * lhs_stride0 + limb * lhs_stride1;
+              lhs_values + lhs.batch_offset(batch) + limb * lhs_stride1;
           const scalar_t* rhs_row =
-              rhs_values + rhs_batch * rhs_stride0 + limb * rhs_stride1;
+              rhs_values + rhs.batch_offset(batch) + limb * rhs_stride1;
           scalar_t* out_row =
-              out_values + batch * out_stride0 + limb * out_stride1;
+              out_values + out.batch_offset(batch) + limb * out_stride1;
 
           for (int64_t index = begin; index < row_end; ++index) {
             const int64_t offset = coefficient + index - begin;
@@ -132,13 +127,12 @@ void standard_binary_into(torch::Tensor out,
                           const torch::Tensor rhs,
                           const torch::Tensor params,
                           const char* operation_name) {
-  auto out_rows = view_rns_batch_3d(out, "out");
-  const auto lhs_rows = view_rns_batch_3d(lhs, "lhs");
-  const auto rhs_rows = view_rns_batch_3d(rhs, "rhs");
-  check_rns_binary_3d(lhs_rows, rhs_rows, operation_name, true);
-  check_rns_parameter_rows(lhs_rows, params, operation_name);
-  check_cpu_standard_binary(
-      out_rows, lhs_rows, rhs_rows, params, operation_name);
+  const auto out_rows = view_rns_rows(out, "out");
+  const auto lhs_rows = view_rns_rows(lhs, "lhs");
+  const auto rhs_rows = view_rns_rows(rhs, "rhs");
+  check_rns_rows_binary(lhs_rows, rhs_rows, operation_name);
+  check_rns_rows_parameters(lhs_rows, params, operation_name);
+  check_cpu_standard_binary(out, lhs, rhs, params, operation_name);
   AT_DISPATCH_INTEGRAL_TYPES(lhs.scalar_type(), "rns_standard_binary_cpu", [&] {
     standard_binary_loop<scalar_t, operation>(
         out_rows, lhs_rows, rhs_rows, params);
@@ -236,9 +230,11 @@ void standard_negate_into(torch::Tensor out,
   at::assert_no_internal_overlap(out_rows);
   at::assert_no_partial_overlap(out_rows, source_rows);
   at::assert_no_overlap(out_rows, params);
+  const auto output = view_rns_rows(out, "out");
+  const auto input = view_rns_rows(source, "source");
   AT_DISPATCH_INTEGRAL_TYPES(source.scalar_type(), operation_name, [&] {
     standard_binary_loop<scalar_t, StandardBinaryOperation::kNegate>(
-        out_rows, source_rows, source_rows, params);
+        output, input, input, params);
   });
 }
 
@@ -387,6 +383,30 @@ void sum_standard_batch_out(const at::Tensor& source,
                             const at::Tensor& rns_params,
                             at::Tensor& out) {
   ::rns_sum_standard_batch_cpu(source, dim, rns_params, out);
+}
+
+void moddown_rescale_numerator_out(const at::Tensor& base,
+                                   const at::Tensor& products,
+                                   const at::Tensor& p_times_base,
+                                   const at::Tensor& q_parameters,
+                                   int64_t drop_count,
+                                   at::Tensor& numerator,
+                                   at::Tensor& dropped) {
+  const auto q_rows = base.size(-2);
+  auto value = at::empty_like(base);
+  ::rns_montgomery_mul_row_scalars_standard_out_cpu(
+      base, p_times_base, q_parameters, value);
+  ::standard_binary_into<::StandardBinaryOperation::kAdd>(
+      value,
+      value,
+      products.narrow(-2, 0, q_rows),
+      q_parameters,
+      "moddown_rescale_numerator");
+  dropped.narrow(-2, 0, drop_count).copy_(value.narrow(-2, 0, drop_count));
+  numerator.narrow(-2, drop_count, q_rows - drop_count)
+      .copy_(value.narrow(-2, drop_count, q_rows - drop_count));
+  dropped.narrow(-2, drop_count, dropped.size(-2) - drop_count)
+      .copy_(products.narrow(-2, q_rows, products.size(-2) - q_rows));
 }
 
 }  // namespace fhelium::rns::cpu

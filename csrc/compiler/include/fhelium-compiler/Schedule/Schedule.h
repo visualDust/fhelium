@@ -122,6 +122,9 @@ struct Instruction {
   // live, and a collective issued on a communication stream.
   std::vector<int64_t> keeps;
   bool side = false;
+  // The program step whose operation the instruction translates (the line of
+  // a `step` file location, see `instantiate`), -1 for none.
+  int64_t step = -1;
 };
 
 struct BufferSpec {
@@ -172,6 +175,11 @@ struct Schedule {
   std::vector<int64_t> readInPlace;
   bool fixedRank = false;
   bool graphs = false;
+  // The interface of a separately compiled function, which another Runner
+  // executes: inputs and outputs without instructions, capture-safe when
+  // `opaqueSafe`.
+  bool opaque = false;
+  bool opaqueSafe = false;
 };
 
 // Alias information of one schema argument or return.
@@ -236,6 +244,10 @@ MLIR_CAPI_EXPORTED std::shared_ptr<Schedule> planSchedule(
 // emit an `exec.call` per entry of `calls` (see `_schedule.instantiate`).
 // Ids with a nonempty `materials` symbol read that material instead of
 // being function arguments. Returns an error message, empty on success.
+// Whether every instruction of `schedule` may run in a captured segment.
+MLIR_CAPI_EXPORTED bool captureSafe(const Schedule& schedule,
+                                    const ModuleSchedules& module);
+
 MLIR_CAPI_EXPORTED std::string instantiate(
     MlirOperation module,
     const std::string& name,

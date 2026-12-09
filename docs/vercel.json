@@ -415,6 +415,21 @@
       "permanent": true
     },
     {
+      "source": "/tutorial/multiparty-ckks",
+      "destination": "/how-to/use-multiparty-ckks",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/experimental",
+      "destination": "/api/",
+      "permanent": true
+    },
+    {
+      "source": "/api/fhelium/experimental/mpc",
+      "destination": "/api/",
+      "permanent": true
+    },
+    {
       "source": "/api/fhelium/experimental/bootstrap",
       "destination": "/api/fhelium/bootstrap",
       "permanent": true
@@ -721,7 +736,7 @@
     },
     {
       "source": "/tutorial/explicit-scale-management",
-      "destination": "/tutorial/depth-and-scale",
+      "destination": "/tutorial/level-and-scale",
       "permanent": true
     },
     {
@@ -746,7 +761,7 @@
     },
     {
       "source": "/tutorial/modulus-chain-depth",
-      "destination": "/tutorial/depth-and-scale",
+      "destination": "/tutorial/level-and-scale",
       "permanent": true
     },
     {

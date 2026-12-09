@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from fhelium.config.ckks import CkksConfig
+from fhelium.config.ckks import CkksParameters
 from fhelium.backend.rns.montgomery import MontgomeryParameters
 from fhelium.backend.rns.format import RnsExecutionFormat
 from fhelium.backend.rns.layout import RnsLayout
@@ -21,8 +21,8 @@ class RnsContext:
     Unless a method states otherwise, an RNS operand is an integral tensor
     with shape ``[*batch, limb, coefficient_or_ntt_index]`` and final extent
     $N$. Limb row ``j`` represents the modulus whose parameter id is
-    ``prime_ids[j]``.  Public full-basis calls derive those ids from ``depth``
-    and internal calls supply ``parameter_row_start`` for a contiguous
+    ``prime_ids[j]``.  Public full-basis calls derive those ids from a Q
+    ``basis`` and internal calls supply ``parameter_row_start`` for a contiguous
     row interval.  ``include_p`` is only this internal row selector; it is not
     public ``modulus_basis`` metadata.
 
@@ -33,7 +33,7 @@ class RnsContext:
 
     def __init__(
         self,
-        ckks_config: CkksConfig,
+        parameters: CkksParameters,
         device: str | torch.device | None = None,
         *,
         rns_layout: RnsLayout | None = None,
@@ -48,81 +48,71 @@ class RnsContext:
         from fhelium.native import require_native_backend
 
         require_native_backend(self.device.type)
-        self.config: CkksConfig = ckks_config
+        self.parameters: CkksParameters = parameters
         self.execution_format = RnsExecutionFormat.select(
-            ckks_config.moduli, dtype
+            parameters.primes, dtype
         )
         self.dtype = self.execution_format.dtype
         self.montgomery_parameters = MontgomeryParameters(
-            ckks_config, self.execution_format
+            parameters, self.execution_format
         )
 
         if rns_layout is None:
-            rns_layout = RnsLayout.from_config(self.config)
-        elif (
-            rns_layout.chain.num_q_primes != self.config.num_q_primes
-            or rns_layout.chain.num_p_primes != self.config.num_p_primes
-        ):
-            raise ValueError(
-                "RNS layout Q/P rows differ from the CKKS configuration"
-            )
+            rns_layout = RnsLayout.from_parameters(self.parameters)
         self.rns_layout = rns_layout
-        self.rns_chain = rns_layout.chain
         self.hybrid_decomposition = rns_layout.hybrid_decomposition
 
         # =============================================
 
         self._prepare_context_parameters()
 
-        self.modulus_values = [
-            self.montgomery_parameters.moduli[index]
-            for index in self.rns_layout.prime_ids(0, include_p=True)
-        ]
+        self.modulus_values = self.montgomery_parameters.moduli
 
-        self.qp_row_stop = len(self.rns_layout.prime_ids(0, include_p=True))
-        self.q_row_stop = len(self.rns_layout.prime_ids(0))
+        self.qp_row_stop = len(self.rns_layout.qp_prime_ids)
+        self.q_row_stop = len(self.rns_layout.q_prime_ids)
 
         self._build_parameter_store()
-        self._integer_scalar_parameters: dict[int, torch.Tensor] = {}
-
-    @property
-    def basis_count(self) -> int:
-        """Number of public CKKS basis positions, excluding the structural basis."""
-
-        return self.rns_chain.basis_count
+        self._integer_scalar_parameters: dict[
+            tuple[int, tuple[int, ...] | None], torch.Tensor
+        ] = {}
 
     # -------------------------------------------------------------------------------------------------
     # Arrange according to partitioning scheme input variables, and copy to GPUs for fast access.
     # -------------------------------------------------------------------------------------------------
 
-    def integer_scalar_parameters(self, scalar: int) -> torch.Tensor:
-        r"""Return the reusable QP row vector $kR \bmod q_i$ for integer $k$."""
-
-        parameters = self._integer_scalar_parameters.get(scalar)
+    def integer_scalar_parameters(
+        self, scalar: int, prime_ids: tuple[int, ...] | None = None
+    ) -> torch.Tensor:
+        r"""Return the cached row vector $kR \bmod q_i$ for integer $k$ in ``prime_ids`` order, or full pool order when omitted."""
+        key = (scalar, prime_ids)
+        parameters = self._integer_scalar_parameters.get(key)
         if parameters is None:
+            moduli = self.parameters.primes
             parameters = rns_ops.integer_scalar_table(
-                list(self.config.moduli),
+                list(moduli)
+                if prime_ids is None
+                else [moduli[i] for i in prime_ids],
                 str(int(scalar)),
                 self.dtype,
                 self.device,
             )
-            self._integer_scalar_parameters[scalar] = parameters
+            self._integer_scalar_parameters[key] = parameters
         return parameters
 
     def _prepare_context_parameters(self):
-        # Integral tensor [parameter, limb] in depth-zero QP prime-id order,
+        # Integral tensor [parameter, pool prime] in prime-id order,
         # built by libfhelium. Parameter rows are [2q_i, q_i low, q_i high,
         # -q_i^{-1} low, -q_i^{-1} high, R^2 mod q_i, Delta_0 R^2 mod q_i,
         # N^{-1} R mod q_i]. The scaled-R2 row remains stored for
         # parameter-table compatibility; no public conversion op implicitly
         # applies Delta_0. Native operands receive the corresponding limb
         # slice, so parameter column j always describes operand limb j.
-        moduli = [
-            self.config.moduli[index]
-            for index in self.rns_layout.prime_ids(0, include_p=True)
-        ]
+        moduli = list(self.parameters.primes)
         self.rns_parameter_tensor = rns_ops.parameter_table(
-            moduli, self.config.logN, self.config.scales[0], self.dtype
+            moduli,
+            self.parameters.ring.logN,
+            self.parameters.chain.scales[-1],
+            self.dtype,
         ).to(self.device)
         (
             self.twice_modulus,
@@ -165,16 +155,16 @@ class RnsContext:
                 self.parameter_store.row_parameters((row_id,))
             )
         self._cache_row_parameters(
-            self.parameter_store.row_parameters(self.rns_chain.p_prime_ids)
+            self.parameter_store.row_parameters(self.rns_layout.p_prime_ids)
         )
-        for depth in range(self.rns_chain.basis_count):
+        for basis in self.rns_layout.chain:
             for include_p in (False, True):
                 self._cache_row_parameters(
                     self.parameter_store.basis_parameters(
-                        depth, include_p=include_p
+                        basis, include_p=include_p
                     )
                 )
-            for digit_spec in self.rns_layout.digit_specs(depth):
+            for digit_spec in self.rns_layout.digit_specs(basis):
                 self._cache_row_parameters(
                     self.parameter_store.row_parameters(digit_spec.prime_ids)
                 )
@@ -211,9 +201,9 @@ class RnsContext:
     ) -> tuple[int, ...]:
         """Return the context prime ids of a physical RNS operand's rows.
 
-        A complete Q or QP depth basis is identified by its row count.
+        A complete Q or QP chain basis is identified by its row count.
         Internal digit operations pass a ``parameter_row_start`` because a
-        key-switch digit is one prime interval rather than a depth basis.
+        key-switch digit is one prime interval rather than a chain basis.
         """
 
         row_count = tensor.size(rns_dimension)
@@ -226,10 +216,10 @@ class RnsContext:
                     f"include_p={include_p}"
                 )
             return tuple(range(parameter_row_start, stop))
-        depth = self.rns_layout.depth_for_active_row_count(
+        basis = self.rns_layout.basis_for_row_count(
             row_count, include_p=include_p
         )
-        return self.rns_layout.prime_ids(depth, include_p=include_p)
+        return self.rns_layout.prime_ids(basis, include_p=include_p)
 
     def _active_rns_parameters(
         self,
@@ -241,7 +231,7 @@ class RnsContext:
     ) -> tuple[torch.Tensor, tuple[int, ...]]:
         """Return parameter rows in the operand's RNS prime order.
 
-        The context stores one complete ``[parameter, Q | P]`` tensor. Native
+        The context stores one complete ``[parameter, pool prime]`` tensor. Native
         primitives receive a table with the same row count and order as their
         operand, so parameter row ``i`` describes operand row ``i``.
         """
@@ -346,27 +336,25 @@ class RnsContext:
         return self.parameter_store.row_parameters(key)
 
     def basis_parameters(
-        self, depth: int, *, include_p: bool = False
+        self, basis, *, include_p: bool = False
     ) -> RnsRowParameters:
-        """Return parameters for the Q or QP rows active at ``depth``."""
+        """Return parameters for the Q or QP rows of the Q basis ``basis``."""
 
-        return self.parameter_store.basis_parameters(depth, include_p=include_p)
+        return self.parameter_store.basis_parameters(basis, include_p=include_p)
 
     def twice_modulus_for_basis(
-        self, depth: int, *, include_p: bool = False
+        self, basis, *, include_p: bool = False
     ) -> torch.Tensor:
         r"""Return integral row vector $[2q_i]$ for the active basis."""
 
         return self.parameter_store.twice_modulus_for_basis(
-            depth, include_p=include_p
+            basis, include_p=include_p
         )
 
-    def moduli_for_basis(
-        self, depth: int, *, include_p: bool = False
-    ) -> list[int]:
+    def moduli_for_basis(self, basis, *, include_p: bool = False) -> list[int]:
         """Return host integers in the active basis's ``prime_ids`` order."""
 
-        return self.parameter_store.moduli_for_basis(depth, include_p=include_p)
+        return self.parameter_store.moduli_for_basis(basis, include_p=include_p)
 
     # -------------------------------------------------------------------------------------------------
     # Helper functions to do the Montgomery and NTT operations.
@@ -478,10 +466,10 @@ class RnsContext:
         ``a`` is integral ``[*batch, limb, N]`` and ``compressed_b`` is
         ``[*compressed_batch, limb, unique_index]`` on the same device, domain,
         prime rows, and Montgomery form. The compact final axis repeats
-        cyclically to extent $N$. After leading axes are collapsed, the compact
-        batch count must equal the dense batch count or be one; no other
-        broadcasting occurs. Output is lazy Montgomery RNS and aliases neither
-        input.
+        cyclically to extent $N$. The batch shapes of ``a`` and
+        ``compressed_b`` broadcast as in :func:`torch.broadcast_shapes`.
+        Output is lazy Montgomery RNS of the broadcast batch shape and aliases
+        neither input.
         """
 
         params = self._operand_rns_parameters(
@@ -633,23 +621,25 @@ class RnsContext:
     def lift_integer_coefficients(
         self,
         coefficients: torch.Tensor,
-        depth: int = 0,
+        basis,
         *,
         include_p: bool = False,
     ) -> torch.Tensor:
         r"""Lift signed ``[*batch, coefficient]`` integers into coefficient RNS.
 
-        ``coefficients`` is an int32 or int64 tensor of final extent $N$.
-        Output is ``[*batch, limb, coefficient]`` in standard representation
-        with limb order ``rns_layout.prime_ids(depth, include_p=include_p)``;
-        row $i$ holds $x+q_i$ for $-q_i\le x<q_i$ and $x \bmod q_i$
-        otherwise, both in the lazy range $[0,2q_i)$. The functional result
-        does not alias ``coefficients``.
+        ``coefficients`` is an int32, int64 or integer-valued float64 tensor
+        of final extent $N$. Output is ``[*batch, limb, coefficient]`` in
+        standard representation with limb order
+        ``rns_layout.prime_ids(basis, include_p=include_p)``; row $i$ holds
+        $x+q_i$ for $-q_i\le x<q_i$ and $x \bmod q_i$ otherwise, both in the
+        lazy range $[0,2q_i)$. Float64 input requires
+        $\max|x| < \prod_i q_i/2$ over the selected rows. The functional
+        result does not alias ``coefficients``.
         """
 
         return rns_ops.lift_integer_coefficients(
             coefficients,
-            self.twice_modulus_for_basis(depth, include_p=include_p),
+            self.twice_modulus_for_basis(basis, include_p=include_p),
         )
 
     def add_standard(
@@ -755,12 +745,10 @@ class RnsContext:
 
     def __str__(self):
         return (
-            f"RnsContext(logN={self.config.logN}, N={self.config.N}, "
-            f"depths={self.basis_count}, "
-            f"q_prime_count={self.config.num_q_primes}, "
-            f"p_prime_count={self.config.num_p_primes}, "
-            f"device={self.device}, "
-            f"row_count_depth0={len(self.rns_layout.prime_ids(0))}, "
-            f"row_count_qp_depth0="
-            f"{len(self.rns_layout.prime_ids(0, include_p=True))})"
+            f"RnsContext(logN={self.parameters.ring.logN}, "
+            f"N={self.parameters.ring.N}, "
+            f"chain_length={len(self.parameters.chain)}, "
+            f"q_prime_count={len(self.rns_layout.q_prime_ids)}, "
+            f"p_prime_count={len(self.rns_layout.p_prime_ids)}, "
+            f"device={self.device})"
         )

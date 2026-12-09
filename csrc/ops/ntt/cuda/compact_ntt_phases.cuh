@@ -23,9 +23,9 @@
 
 namespace fhelium::ntt::compact {
 
-constexpr int kRoundBits = 3;
+constexpr int kRoundBits = fhelium::work::kNttRoundBits;
 constexpr int kRoundSize = 1 << kRoundBits;
-constexpr int kPassThreads = 256;
+constexpr int kPassThreads = fhelium::work::kNttPassThreads;
 
 template <typename T>
 struct Modulus {
@@ -296,6 +296,16 @@ struct AccumulateKeyProducts {
 
 __device__ __forceinline__ int padded(int i) { return i + (i >> 5); }
 
+// Operand rows [start, start + count) that a transform leaves untouched; grid
+// row z addresses operand row z, or z + count from `start` on.
+struct RowSkip {
+  int start = 0;
+  int count = 0;
+  __device__ __forceinline__ int row(int z) const {
+    return z >= start ? z + count : z;
+  }
+};
+
 // One radix-2 stage acting on register bit BIT of a 2^K register window.
 // Pairs that differ only below BIT share a twiddle; the C distinct twiddles
 // are consecutive table entries starting at `index`.
@@ -362,14 +372,15 @@ __global__ void __launch_bounds__(kPassThreads)
                             int64_t param_stride,
                             int log_n,
                             int first_stage,
-                            int log_columns) {
+                            int log_columns,
+                            RowSkip skip) {
   constexpr int K = kRoundBits;
   constexpr int E = kRoundSize;
   constexpr int ROUNDS = (M + K - 1) / K;
   extern __shared__ unsigned char shared_raw[];
   T* shared = reinterpret_cast<T*>(shared_raw);
-  const int row = blockIdx.z;
-  const int batch = blockIdx.y;
+  const int row = skip.row(blockIdx.z);
+  const int batch = blockIdx.x;
   const int N = 1 << log_n;
   const Modulus<T> m(params, param_stride, row);
   const auto tw = twiddles.row(row);
@@ -383,7 +394,7 @@ __global__ void __launch_bounds__(kPassThreads)
     rest = tid & ((1 << (M - K)) - 1);
     lane = tid >> (M - K);
   }
-  const int group = blockIdx.x * columns + lane;
+  const int group = blockIdx.y * columns + lane;
   auto global_index = [&](int r) {
     return COLUMN ? (r << (log_n - M)) + group : (group << M) + r;
   };
@@ -464,6 +475,42 @@ __global__ void __launch_bounds__(kPassThreads)
   }
 }
 
+// L1 output and operands of a final-pass output (fhelium::work::ntt_pass):
+// slots 2 and later of the pass.
+struct OutputWork {
+  fhelium::work::NttOutput kind;
+  int64_t modmuls;
+  fhelium::describe::Operand data;
+  fhelium::describe::Operand second;
+  fhelium::describe::Operand third;
+};
+
+template <typename T>
+OutputWork output_work(const StoreValues&, const T* destination) {
+  return {fhelium::work::NttOutput::store, 0, destination};
+}
+
+template <typename T, InverseOutput Output>
+OutputWork output_work(const StoreInverse<T, Output>& output, const T*) {
+  return {fhelium::work::NttOutput::scale,
+          Output == InverseOutput::Montgomery ? 1 : 2,
+          output.data};
+}
+
+template <typename T>
+OutputWork output_work(const StoreAddScaled<T>& output, const T*) {
+  return {fhelium::work::NttOutput::add_scaled, 1, output.data, output.addend};
+}
+
+template <typename T>
+OutputWork output_work(const AccumulateKeyProducts<T>& output, const T*) {
+  return {fhelium::work::NttOutput::key_products,
+          2,
+          output.accumulator0,
+          output.key,
+          output.accumulator1};
+}
+
 struct PassGeometry {
   int log_n;
   int column_bits;      // stages of the column pass
@@ -495,30 +542,52 @@ void launch_pass_m(const T* source,
                    int first_stage,
                    int rows,
                    int batches,
+                   RowSkip skip,
                    cudaStream_t stream) {
-  constexpr int K = kRoundBits;
-  const int lanes_per_block = kPassThreads >> (M - K);
-  const int groups = 1 << (log_n - M);
-  const int lanes = lanes_per_block < groups ? lanes_per_block : groups;
-  int log_columns = 0;
-  while ((1 << log_columns) < lanes) ++log_columns;
-  const int tile = (1 << M) << log_columns;
-  const size_t shared_bytes =
-      static_cast<size_t>(tile + tile / 32 + 1) * sizeof(T);
-  // Batches of one row run adjacently and share its twiddles in L2.
-  const dim3 grid(groups >> log_columns, batches, rows);
-  compact_ntt_pass_kernel<T, Twiddles, INVERSE, M, COLUMN, LOAD, Output>
-      <<<grid, lanes << (M - K), shared_bytes, stream>>>(source,
-                                                         source_layout,
-                                                         destination,
-                                                         destination_layout,
-                                                         output,
-                                                         twiddles,
-                                                         params,
-                                                         param_stride,
-                                                         log_n,
-                                                         first_stage,
-                                                         log_columns);
+  const fhelium::work::NttPass pass{log_n,
+                                    M,
+                                    COLUMN,
+                                    INVERSE,
+                                    LOAD == Load::ToMontgomery,
+                                    std::is_same_v<Twiddles, Shoup32Twiddles>};
+  const fhelium::work::Planes planes{
+      batches, rows - skip.count, int64_t{1} << log_n};
+  const int log_columns =
+      static_cast<int>(fhelium::work::ntt_pass_log_columns(pass));
+  fhelium_launch(
+      compact_ntt_pass_kernel<T, Twiddles, INVERSE, M, COLUMN, LOAD, Output>,
+      fhelium::work::ntt_pass_config(pass, planes, sizeof(T)),
+      stream,
+      [&](fhelium::describe::Work& work) {
+        const auto out =
+            output_work(output, static_cast<const T*>(destination));
+        const fhelium::describe::Operands operands{
+            source,
+            twiddles.data,
+            COLUMN == INVERSE ? out.data
+                              : fhelium::describe::Operand(destination),
+            out.second,
+            out.third};
+        work.add(fhelium::work::ntt_pass(pass,
+                                         out.kind,
+                                         out.modmuls,
+                                         planes,
+                                         sizeof(T),
+                                         operands.bytes()),
+                 operands);
+      },
+      source,
+      source_layout,
+      destination,
+      destination_layout,
+      output,
+      twiddles,
+      params,
+      param_stride,
+      log_n,
+      first_stage,
+      log_columns,
+      skip);
 }
 
 template <typename T,
@@ -540,6 +609,7 @@ void launch_pass(int stages,
                  int first_stage,
                  int rows,
                  int batches,
+                 RowSkip skip,
                  cudaStream_t stream) {
 #define FHELIUM_COMPACT_PASS(M)                                   \
   case M:                                                         \
@@ -556,6 +626,7 @@ void launch_pass(int stages,
         first_stage,                                              \
         rows,                                                     \
         batches,                                                  \
+        skip,                                                     \
         stream);                                                  \
     break;
   switch (stages) {
@@ -614,14 +685,15 @@ void with_twiddles(const torch::Tensor& table, Function&& function) {
 }
 
 // Forward transform of `source` into `destination` (which may alias it),
-// with the final values delivered to `output`.
+// with the final values delivered to `output`; rows in `skip` are omitted.
 template <typename T, Load LOAD, typename Output>
 void forward(const Operand<T>& source,
              const Operand<T>& destination,
              const Output& output,
              const torch::Tensor& twiddles,
              const torch::Tensor& params,
-             cudaStream_t stream) {
+             cudaStream_t stream,
+             RowSkip skip = {}) {
   TORCH_CHECK(params.stride(1) == 1, "RNS parameter rows must be contiguous");
   const auto g = pass_geometry(destination.n);
   const T* p = params.data_ptr<T>();
@@ -641,6 +713,7 @@ void forward(const Operand<T>& source,
                                           0,
                                           destination.rows,
                                           destination.batches,
+                                          skip,
                                           stream);
     launch_pass<T, Tw, false, false, Load::Plain>(g.contiguous_bits,
                                                   destination.data,
@@ -655,6 +728,7 @@ void forward(const Operand<T>& source,
                                                   g.column_bits,
                                                   destination.rows,
                                                   destination.batches,
+                                                  skip,
                                                   stream);
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -685,6 +759,7 @@ void inverse(const Operand<T>& values,
                                                  0,
                                                  values.rows,
                                                  values.batches,
+                                                 RowSkip{},
                                                  stream);
     launch_pass<T, Tw, true, true, Load::Plain>(g.column_bits,
                                                 values.data,
@@ -699,6 +774,7 @@ void inverse(const Operand<T>& values,
                                                 g.contiguous_bits,
                                                 values.rows,
                                                 values.batches,
+                                                RowSkip{},
                                                 stream);
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();

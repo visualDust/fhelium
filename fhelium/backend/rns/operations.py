@@ -60,23 +60,6 @@ class NativeRnsLinearImplementation(_TensorOperandImplementation):
             if invocation.operation == "fhelium_rns.add_standard"
             else rns_ops.sub_standard_
         )
-        try:
-            lhs.view(-1, lhs.size(-2), lhs.size(-1))
-            rhs.view(-1, rhs.size(-2), rhs.size(-1))
-        except (RuntimeError, ValueError):
-            # Placeholder Tensors raise ValueError for a non-viewable layout.
-            if invocation.in_place:
-                for index in range(lhs.size(0)):
-                    mutate(lhs[index], rhs[index], parameters)
-                return (lhs,)
-            return (
-                torch.stack(
-                    tuple(
-                        operation(a, b, parameters)
-                        for a, b in zip(lhs, rhs, strict=True)
-                    )
-                ),
-            )
         if invocation.in_place:
             mutate(lhs, rhs, parameters)
             return (lhs,)
@@ -107,14 +90,14 @@ class NativeBatchSumImplementation(_TensorOperandImplementation):
 
 @dataclass(frozen=True)
 class NativeRnsTransitionImplementation(_TensorOperandImplementation):
-    """Execute residue conversion, depth restriction, and scale metadata ops."""
+    """Execute residue conversion, basis restriction, and scale metadata ops."""
 
     name: str = "native-rns-transition"
     supports_in_place: bool = True
     operations: tuple[str, ...] = (
         "fhelium_rns.standard_to_montgomery",
         "fhelium_rns.montgomery_to_standard",
-        "fhelium_rns.restrict_depth",
+        "fhelium_rns.restrict_basis",
         "fhelium_rns.reinterpret_scale",
     )
 
@@ -138,17 +121,17 @@ class NativeRnsTransitionImplementation(_TensorOperandImplementation):
             else:
                 rns_ops.from_montgomery_(data, parameters)
             return (data,)
-        if invocation.operation == "fhelium_rns.restrict_depth":
+        if invocation.operation == "fhelium_rns.restrict_basis":
             expected_prime_ids = invocation.result_prime_ids[0]
             if expected_prime_ids is None:
                 raise ValueError(
-                    "Depth restriction requires a physical result row count"
+                    "Basis restriction requires a physical result row count"
                 )
             result_rows = len(expected_prime_ids)
             source_rows = source.size(-2)
             if not 0 < result_rows <= source_rows:
                 raise ValueError(
-                    "Depth restriction result rows must be within the source "
+                    "Basis restriction result rows must be within the source "
                     "Tensor extent"
                 )
             source_ids = (
@@ -180,8 +163,8 @@ class NativeRnsTransitionImplementation(_TensorOperandImplementation):
                             ),
                         ),
                     )
-            data = selected if invocation.in_place else selected.clone()
-            return (data,)
+            # The retained rows are a view of the source rows.
+            return (selected,)
         return (source if invocation.in_place else source.clone(),)
 
 
@@ -207,61 +190,136 @@ class NativePlaintextArithmeticImplementation(_TensorOperandImplementation):
         del resources
         ciphertext, plaintext, parameters = values
         if invocation.operation == "fhelium_rns.add_plaintext":
-            if (
-                invocation.attributes.get("polynomial_domain", "coefficient")
-                == "ntt"
-            ):
-                component = rns_ops.add_lazy(
-                    ciphertext[0], plaintext, parameters
-                )
-                if invocation.in_place:
-                    ciphertext[0].copy_(component)
-                    return (ciphertext,)
-            elif invocation.in_place:
-                ckks_ops.add_prepared_plaintext_component_(
-                    ciphertext[0], plaintext, parameters
-                )
-                return (ciphertext,)
+            if invocation.in_place:
+                out = ciphertext
             else:
-                component = ckks_ops.add_prepared_plaintext_component(
-                    ciphertext[0], plaintext, parameters
+                # Components after component zero repeat along the axes of
+                # the plaintext batch.
+                batch = torch.broadcast_shapes(
+                    ciphertext.shape[1:-2], plaintext.shape[:-2]
                 )
-            return (torch.cat((component.unsqueeze(0), ciphertext[1:]), dim=0),)
-        if plaintext.shape[:-2].numel() == 1:
-            return (rns_ops.montgomery_mul(ciphertext, plaintext, parameters),)
-        result = torch.empty_like(ciphertext)
-        for component, out in zip(ciphertext, result, strict=True):
-            rns_ops.montgomery_mul_out(component, plaintext, parameters, out)
-        return (result,)
+                out = ciphertext.new_empty(
+                    (ciphertext.size(0), *batch, *ciphertext.shape[-2:])
+                )
+                out[1:].copy_(ciphertext[1:])
+            add = (
+                rns_ops.add_lazy_out
+                if invocation.attributes.get("polynomial_domain") == "ntt"
+                else ckks_ops.add_prepared_plaintext_component_out
+            )
+            add(ciphertext[0], plaintext, parameters, out[0])
+            return (out,)
+        # The plaintext batch broadcasts over the component axis.
+        if invocation.in_place:
+            rns_ops.montgomery_mul_out(
+                ciphertext, plaintext, parameters, ciphertext
+            )
+            return (ciphertext,)
+        return (rns_ops.montgomery_mul(ciphertext, plaintext, parameters),)
+
+
+@dataclass(frozen=True)
+class StackedPlaintexts:
+    """The plaintexts of a weighted sum as one Tensor ``rows`` of shape ``[G, T, *batch, limb, U]``, with the implicit rows ``[G, T, *batch, limb]`` of a ``strided_sparse`` ``layout``."""
+
+    rows: torch.Tensor
+    layout: str
+    implicit: torch.Tensor | None
+
+
+@dataclass(frozen=True)
+class PlaintextTable:
+    """The plaintexts of a weighted sum as a device table of item addresses (:func:`~fhelium.native.wrapper.rns_ops.weighted_sum_plaintext_table`); every item has ``batch`` batch elements of ``extent`` stored values per limb."""
+
+    table: torch.Tensor
+    layout: str
+    extent: int
+    batch: int
 
 
 def weighted_sum_operands(invocation, values):
-    """Separate ciphertexts, represented plaintexts, sparse rows and parameters."""
+    """Separate ciphertexts, plaintexts and parameters.
+
+    Operands are the ``term_count`` ciphertexts, then the plaintexts, then the parameters. Without ``plaintext_form`` each plaintext's rows are followed, for a ``strided_sparse`` layout, by its implicit rows, and the plaintexts are a tuple of ``(rows, layout, implicit)``. With ``plaintext_form = "stacked"`` one value, followed by its implicit rows, enumerates the row-major group and term items along its leading axes (:class:`StackedPlaintexts`); with ``"table"`` the operand is a :class:`PlaintextTable`.
+    """
     terms = int(invocation.attributes["term_count"])
     groups = int(invocation.attributes.get("group_count", 1))
     layouts = tuple(invocation.attributes.get("plaintext_layouts", ())) or (
         "dense",
     ) * (terms * groups)
     ciphertexts = values[:terms]
-    if "plaintext_term_axis" in invocation.attributes:
-        # Rows of one stacked plaintext are views; layouts holds their common layout.
+    form = invocation.attributes.get("plaintext_form")
+    if form == "table":
+        (table,) = values[terms:-1]
         return (
             ciphertexts,
-            tuple((p, layouts[0], None) for p in values[terms].unbind(0)),
+            PlaintextTable(
+                table,
+                layouts[0],
+                int(
+                    invocation.attributes.get(
+                        "plaintext_extent", ciphertexts[0].shape[-1]
+                    )
+                ),
+                int(invocation.attributes["plaintext_batch"]),
+            ),
             values[-1],
         )
-    plaintexts = values[terms : terms * (groups + 1)]
-    implicit = iter(values[terms * (groups + 1) : -1])
+    if form == "stacked":
+
+        def items(value: torch.Tensor) -> torch.Tensor:
+            # [G*T, ...] or [G, T, ...] -> [G, T, ...]
+            if groups > 1 and value.shape[0] == groups * terms:
+                return value.unflatten(0, (groups, terms))
+            return value if groups > 1 else value.unsqueeze(0)
+
+        layout = layouts[0]
+        return (
+            ciphertexts,
+            StackedPlaintexts(
+                items(values[terms]),
+                layout,
+                items(values[terms + 1])
+                if layout == "strided_sparse"
+                else None,
+            ),
+            values[-1],
+        )
+    operands = iter(values[terms:-1])
     represented = tuple(
-        (p, layout, next(implicit) if layout == "strided_sparse" else None)
-        for p, layout in zip(plaintexts, layouts, strict=True)
+        (
+            next(operands),
+            layout,
+            next(operands) if layout == "strided_sparse" else None,
+        )
+        for layout in layouts
     )
     return ciphertexts, represented, values[-1]
 
 
+def represented_items(plaintexts):
+    """The ``(rows, layout, implicit)`` items of the list or stacked plaintexts of :func:`weighted_sum_operands`, in row-major group and term order; stacked items are views."""
+    if not isinstance(plaintexts, StackedPlaintexts):
+        return plaintexts
+    rows = plaintexts.rows.flatten(0, 1).unbind(0)
+    implicit = (
+        (None,) * len(rows)
+        if plaintexts.implicit is None
+        else plaintexts.implicit.flatten(0, 1).unbind(0)
+    )
+    return tuple(
+        (p, plaintexts.layout, i) for p, i in zip(rows, implicit, strict=True)
+    )
+
+
 @dataclass(frozen=True)
 class NativeMontgomeryWeightedSumImplementation(_TensorOperandImplementation):
-    r"""Compute one or more $\sum_t c_t p_t$ results without term products."""
+    r"""Compute $y_g = \sum_t c_t \tilde p_{g,t} R^{-1} \bmod q_j$ for one or more groups $g$.
+
+    $\tilde p_{g,t}$ is the dense or compressed plaintext row expanded to the
+    ring dimension; compressed rows are read in their stored layout, so no term
+    product or expanded plaintext is materialized.
+    """
 
     name: str = "native-montgomery-weighted-sum"
     supports_in_place: bool = False
@@ -278,71 +336,58 @@ class NativeMontgomeryWeightedSumImplementation(_TensorOperandImplementation):
         builder: ExecBuilder,
         /,
     ) -> tuple[torch.Tensor, ...]:
-        del resources
-        count = cast(int, invocation.attributes["term_count"])
+        del resources, builder
         ciphertexts, represented, parameters = weighted_sum_operands(
             invocation, values
         )
-        plaintexts = tuple(p for p, _, _ in represented)
-        if any(layout != "dense" for _, layout, _ in represented):
-            from fhelium.backend.ckks.arithmetic import (
-                NativeCompressedPlaintextImplementation,
+        grouped = invocation.operation == "fhelium_rns.montgomery_weighted_sums"
+        if isinstance(represented, (StackedPlaintexts, PlaintextTable)):
+            # The group axis of the result follows the component axis.
+            shape = list(ciphertexts[0].shape)
+            if grouped:
+                shape.insert(1, cast(int, invocation.attributes["group_count"]))
+            result = torch.empty(
+                shape, dtype=ciphertexts[0].dtype, device=ciphertexts[0].device
             )
-
-            compact = NativeCompressedPlaintextImplementation()
-            dense = NativePlaintextArithmeticImplementation()
-            outputs = []
-            for start in range(0, len(represented), count):
-                total = None
-                for ciphertext, (plaintext, layout, implicit) in zip(
-                    ciphertexts, represented[start : start + count], strict=True
-                ):
-                    operands = (ciphertext, plaintext)
-                    if implicit is not None:
-                        operands += (implicit.unsqueeze(-1),)
-                    operands += (parameters,)
-                    op_type = (
-                        "fhelium_rns.multiply_plaintext"
-                        if layout == "dense"
-                        else "fhelium_rns.multiply_compressed_plaintext"
-                    )
-                    call = OperationInvocation._from_eager(
-                        op_type,
-                        len(operands),
-                        1,
-                        {
-                            "compression_layout": layout,
-                            "polynomial_domain": "ntt",
-                        }
-                        if layout != "dense"
-                        else {},
-                    )
-                    term = (dense if layout == "dense" else compact).lower(
-                        call, operands, (), builder
-                    )[0]
-                    if total is None:
-                        total = term
-                    else:
-                        rns_ops.add_standard_(total, term, parameters)
-                outputs.append(total)
-            return (
-                torch.stack(outputs, dim=1)
-                if invocation.operation
-                == "fhelium_rns.montgomery_weighted_sums"
-                else outputs[0],
-            )
-        if invocation.operation == "fhelium_rns.montgomery_weighted_sums":
+            out = result if grouped else result.unsqueeze(1)
+            if isinstance(represented, StackedPlaintexts):
+                rns_ops.montgomery_weighted_sums_stacked_out(
+                    list(ciphertexts),
+                    represented.rows,
+                    represented.layout,
+                    represented.implicit,
+                    parameters,
+                    out,
+                )
+            else:
+                rns_ops.montgomery_weighted_sums_table_out(
+                    list(ciphertexts),
+                    represented.table,
+                    represented.layout,
+                    represented.extent,
+                    represented.batch,
+                    out.shape[1],
+                    parameters,
+                    out,
+                )
+            return (result,)
+        plaintexts = [p for p, _, _ in represented]
+        layouts = [layout for _, layout, _ in represented]
+        implicit = [i for _, _, i in represented if i is not None]
+        if grouped:
             return (
                 rns_ops.montgomery_weighted_sums(
                     list(ciphertexts),
-                    list(plaintexts),
+                    plaintexts,
+                    layouts,
+                    implicit,
                     cast(int, invocation.attributes["group_count"]),
                     parameters,
                 ),
             )
         return (
             rns_ops.montgomery_weighted_sum(
-                list(ciphertexts), list(plaintexts), parameters
+                list(ciphertexts), plaintexts, layouts, implicit, parameters
             ),
         )
 
@@ -466,7 +511,8 @@ class NativeRnsStructureImplementation(_TensorOperandImplementation):
             raise ValueError(
                 f"RNS component packing requires {expected_count} values"
             )
-        return (torch.stack(values, dim=0),)
+        # Components of different operands broadcast to one batch shape.
+        return (torch.stack(torch.broadcast_tensors(*values), dim=0),)
 
 
 @dataclass(frozen=True)

@@ -3,6 +3,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from fhelium._cli.platform import platform_group
 from fhelium.config import Preset
 
 console = Console()
@@ -194,7 +195,7 @@ def benchmark_recommend_group() -> None:
     "--preset",
     "preset_name",
     type=click.Choice(tuple(preset.value for preset in Preset)),
-    default=Preset.slots32768_scale40_depth34.value,
+    default=Preset.slots32768_scale40_levels34.value,
     show_default=True,
 )
 @click.option("--device", default="cuda:0", show_default=True)
@@ -271,77 +272,7 @@ def benchmark_recommend_ntt(
         console.print(f"[green]Saved {path.resolve()}[/green]")
 
 
-@cli.group(name="cuda")
-def cuda_group():
-    """Inspect PyTorch GPU devices using the CUDA or HIP runtime."""
-
-
-@cuda_group.command(name="info")
-@click.option(
-    "--device",
-    "device_id",
-    type=int,
-    help="Show a detailed panel for one device after the summary.",
-)
-@click.option(
-    "--json", "as_json", is_flag=True, help="Emit machine-readable JSON."
-)
-def cuda_info(device_id: int | None, as_json: bool) -> None:
-    """Show a GPU inventory and optional device details."""
-
-    import json
-
-    from fhelium._cli.cuda_view import render_device_info
-    from fhelium.native.cuda import get_cuda_device_properties
-
-    try:
-        devices = get_cuda_device_properties()
-    except Exception as error:
-        raise click.ClickException(str(error)) from error
-    if not devices:
-        raise click.ClickException("No CUDA devices found")
-    if device_id is not None and device_id not in devices:
-        raise click.ClickException(
-            f"Unknown CUDA device {device_id}; available: {list(devices)}"
-        )
-    if as_json:
-        click.echo(json.dumps({"devices": devices}, indent=2))
-        return
-    render_device_info(console, devices, detail_device=device_id)
-
-
-@cuda_group.command(name="topo")
-@click.option(
-    "--bandwidth",
-    is_flag=True,
-    help="Run the native host-staged and P2P transfer benchmark.",
-)
-@click.option(
-    "--json", "as_json", is_flag=True, help="Emit machine-readable JSON."
-)
-def cuda_topo(bandwidth: bool, as_json: bool) -> None:
-    """Show CUDA peer access and optional measured bandwidth."""
-
-    import json
-
-    from fhelium._cli.cuda_view import render_topology
-    from fhelium.native.cuda import get_cuda_info
-
-    try:
-        info = get_cuda_info(test_p2p_bandwidth=bandwidth)
-    except Exception as error:
-        raise click.ClickException(str(error)) from error
-    if not info or not info.get("p2p"):
-        raise click.ClickException("No CUDA peer topology is available")
-    if as_json:
-        click.echo(json.dumps(info, indent=2))
-        return
-    render_topology(
-        console,
-        info.get("devices", {}),
-        info["p2p"],
-        bandwidth_requested=bandwidth,
-    )
+cli.add_command(platform_group)
 
 
 if __name__ == "__main__":

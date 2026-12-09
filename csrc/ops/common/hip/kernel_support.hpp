@@ -3,6 +3,8 @@
 #include <c10/hip/HIPStream.h>
 #include <torch/torch.h>
 
+#include "../launch.h"
+
 // HIP launch and tensor-access helpers for native operator kernels.
 constexpr int kHipBlockSize = 256;
 
@@ -15,5 +17,7 @@ using HipTensorAccessor32 = torch::
 
 inline void check_hip_launch() {
   const auto status = hipGetLastError();
-  TORCH_CHECK(status == hipSuccess, "HIP kernel launch failed: ", hipGetErrorString(status));
+  TORCH_CHECK(status == hipSuccess,
+              "HIP kernel launch failed: ",
+              hipGetErrorString(status));
 }

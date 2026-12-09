@@ -71,6 +71,7 @@ class FusedRegion:
     operations: tuple[RegionOperation, ...]
     outputs: tuple[RegionValue, ...]
     implementation: str
+    montgomery_sites: int
 
     def add(
         self,
@@ -95,6 +96,7 @@ class FusedRegion:
         number = {id(value): index for index, value in enumerate(self.inputs)}
         parts: list[object] = [
             self.implementation,
+            self.montgomery_sites,
             tuple((value.kind, _facts(value.state)) for value in self.inputs),
         ]
         for operation in self.operations:

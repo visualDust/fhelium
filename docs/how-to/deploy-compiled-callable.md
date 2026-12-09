@@ -1,6 +1,6 @@
 # Deploy a compiled callable
 
-`fhelium.compile.export` writes the planned execution of a compiled callable for a set of call signatures to one artifact file: Runner schedules, kernel images, link-time constants, the builder calls that produce its tables, and the materials it embeds. `fhelium.compile.load` in Python and `fhelium::Artifact` in C++ run that file in another process without capture, the MLIR compiler, linking, or Triton compilation. Keys are not stored in the artifact; the loading process supplies them.
+`fhelium.compile.export` writes the planned execution of a compiled callable for a set of named example calls to one artifact file: Runner schedules, kernel images, link-time constants, the builder calls that produce its tables, and the materials it embeds. `fhelium.compile.load` in Python and `fhelium::Artifact` in C++ run that file in another process without capture, the MLIR compiler, linking, or Triton compilation. Keys are not stored in the artifact; the loading process supplies them.
 
 ## Prerequisites
 
@@ -15,7 +15,7 @@ from fhelium import compile as fc
 from fhelium.eager import Engine
 from fhelium.values import RotationKey
 
-engine = Engine(fh.CkksConfig.parse(fh.Preset.slots8192_scale40_depth7))
+engine = Engine(fh.CkksParameters.parse(fh.Preset.slots8192_scale40_levels7))
 secret = engine.create_secret_key(device="cuda")
 public = engine.create_public_key(secret, device="cuda")
 rotation = engine.declare_key(RotationKey, rotation_step=1)
@@ -24,17 +24,17 @@ weight = torch.linspace(0.1, 0.2, 16, dtype=torch.float64, device="cuda")
 
 @fc.compile
 def layer(value, weight):
-    plain = engine.prepare_compressed_plaintext(weight, depth=value.depth, device=value.device)
+    plain = engine.prepare_compressed_plaintext(weight, basis=value.prime_ids, device=value.device)
     rotated = engine.add(value, engine.rotate_with_key(value, rotation))
     return engine.multiply_plaintext(engine.coefficient_domain_to_ntt_domain(rotated), plain)
 
-fc.export(layer, "layer.fhelium", signatures=[(x, weight)])
+fc.export(layer, "layer.fhelium", signatures={"layer": (x, weight)})
 fh.save_value(engine.create_rotation_key(1, secret, device="cuda"), "key-rotation-1.fhelium")
 ```
 
-`engine.declare_key(role, rotation_step=..., source_depth=0, digit_prime_ids=None, p_prime_ids=None)` returns a `RotationKey`, `RelinearizationKey`, or `ConjugationKey` with the prime rows and digit partition that the matching `create_*_key` call produces and its data on the `meta` device. It needs no secret key. Export compiles against such a key wherever the function reads one, as an argument or from its closure, globals, or bound objects; the generated key with the same role and layout is bound when the artifact is loaded. The example ciphertext supplies the signature of the call: its depth, scale, layout, and device. Generated keys work in the same way; export reads only their layouts. A compact key raises `ExportError`; expand it with `KeySwitchKey.expand` first.
+`engine.declare_key(role, rotation_step=..., source_basis=None, digit_prime_ids=None, p_prime_ids=None)` returns a `RotationKey`, `RelinearizationKey`, or `ConjugationKey` with the prime rows and digit partition that the matching `create_*_key` call produces and its data on the `meta` device. It needs no secret key. Export compiles against such a key wherever the function reads one, as an argument or from its closure, globals, or bound objects; the generated key with the same role and layout is bound when the artifact is loaded. The example ciphertext supplies the input state of the entry: its prime ids, scale, layout, and device. Generated keys work in the same way; export reads only their layouts. A compact key raises `ExportError`; expand it with `KeySwitchKey.expand` first.
 
-`signatures` lists example calls, as positional-argument sequences or keyword mappings. Each one is compiled without the callable's caches and without running it, and stored as entry `call<i>`, together with entry `call<i>.graphs`, the same schedule planned with CUDA Graph segments, for CUDA examples.
+`signatures` maps entry names to example calls, each a positional-argument sequence or a keyword mapping. Each call is compiled without the callable's caches and without running it, and stored as the entry of its name, here `layer`, together with entry `layer.graphs`, the same schedule planned with CUDA Graph segments, for CUDA examples.
 
 | Option | Effect |
 | --- | --- |
@@ -49,8 +49,9 @@ The materials of each entry are recorded by binding:
 | `built` | NTT, RNS, and key-switching tables: the artifact stores the registered builder calls that produce them, and the loader runs those calls once on fresh Backend resources of its device |
 | `embedded` | Prepared plaintexts of weights that the function reads from its closure or bound objects, and other Tensors and plaintexts the function reads |
 | `prepare` | Prepared plaintexts computed from call arguments by the per-call preparation entry |
+| `table` | Address tables of the plaintexts of grouped weighted sums, which the loader writes from the bound plaintexts |
 
-When the preparation function reads a material located in the call arguments, such as the `weight` argument above, export writes it as the per-call preparation entry `call<i>.prepare`. Its inputs are the caller's Tensors and the embedded materials it reads, and its outputs are the `prepare` materials that `call<i>` reads. A preparation function that reads only materials of the function runs during export, and its results are embedded.
+When the preparation function reads a material located in the call arguments, such as the `weight` argument above, export writes it as the per-call preparation entry `layer.prepare`. Its inputs are the caller's Tensors and the embedded materials it reads, and its outputs are the `prepare` materials that `layer` reads. A preparation function that reads only materials of the function runs during export, and its results are embedded.
 
 Export raises `fhelium.compile.ExportError` when a schedule calls Python, when the examples use Engines of different CKKS configurations, or when an example call reads a compact key.
 
@@ -81,7 +82,7 @@ loaded.devices  # {device('cuda:0'): device('cuda:1'), device('cuda:1'): device(
 
 Ciphertext arguments lie on the placed execution device, and keys are supplied there.
 
-Loading runs the artifact's `tables` entry once. A call selects the stored signature whose argument conditions match and raises `SpecializationMiss` when none matches. Embedded materials that were located in the call arguments are bound from each call's arguments. A signature with a preparation entry runs it before the call when one of the Tensors it reads was replaced or modified since its last run, as the Tensor version counters record; with `seed=s`, its encoding draws the rounding stream that `Engine(rng_seed=s)` draws on that device. `loaded.bind({symbol: tensor})` replaces another embedded material with a Tensor of the declared shape, dtype, and device, and `loaded.bind_key(key)` binds a key to every key material whose role and layout it matches.
+Loading runs the artifact's `tables` entry once and returns a mapping from entry name to `LoadedFunction`, or the function itself when the artifact has one entry. Each loaded function is the fixed program of its example call: a call passes the payloads of its Ciphertext arguments, given as Ciphertexts or as payload Tensors, to the entry without reading their CKKS state, and wraps the results as Ciphertexts in the recorded result states. `loaded.states` reports the input and output states of an entry. Embedded materials that were located in the call arguments are bound from each call's arguments. An entry with a preparation entry runs it before the call when one of the Tensors it reads was replaced or modified since its last run, as the Tensor version counters record; with `seed=s`, its encoding draws the rounding stream that `Engine(rng_seed=s)` draws on that device. `loaded.bind({symbol: tensor})` replaces another embedded material with a Tensor of the declared shape, dtype, and device, and `loaded.bind_key(key)` binds a key to every key material whose role and layout it matches.
 
 ## 3. Load and call in C++
 

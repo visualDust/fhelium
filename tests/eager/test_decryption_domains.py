@@ -19,7 +19,7 @@ def test_decryption_phase_matches_across_input_domains(
     component_count: int,
 ) -> None:
     engine = Engine(
-        fh.Preset.slots8192_scale40_depth7,
+        fh.Preset.slots8192_scale40_levels7,
         rng_seed=20260905,
         rng_nonce=component_count,
     )
@@ -50,7 +50,7 @@ def test_decryption_phase_matches_across_input_domains(
     ntt_before = ntt.data.clone()
     secret_before = secret.data.clone()
     rns_context = engine.rns_context(torch.device("cpu"))
-    ntt_context = engine._ntt_context_for(torch.device("cpu"))
+    ntt_context = engine.ntt_context(torch.device("cpu"))
     ids = coefficient.prime_ids
     forward = ntt_context.tensor_operands(ids, inverse=False)
     inverse = ntt_context.tensor_operands(ids, inverse=True)
@@ -86,11 +86,15 @@ def test_delayed_rescale_decrypts_actual_scale_independently_of_default(
 ) -> None:
     if device.startswith("cuda") and not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
-    base = fh.CkksConfig.parse(fh.Preset.slots16384_scale30_depth22)
-    config = fh.CkksConfig.parse(
-        base.dumps(), scales=(2.0**16,) * len(base.scales)
+    base = fh.CkksParameters.parse(fh.Preset.slots16384_scale30_levels22)
+    parameters = fh.CkksParameters(
+        ring=base.ring,
+        primes=base.primes,
+        chain=fh.ModulusChain(
+            base.chain.bases, (2.0**16,) * len(base.chain.scales)
+        ),
     )
-    engine = Engine(config, rng_seed=91, rng_nonce=3)
+    engine = Engine(parameters, rng_seed=91, rng_nonce=3)
     secret = engine.create_secret_key(device=device)
     public = engine.create_public_key(secret, device=device)
     relin = engine.create_relinearization_key(secret, device=device)
@@ -104,16 +108,61 @@ def test_delayed_rescale_decrypts_actual_scale_independently_of_default(
         engine.multiply(source, source), relin, output_domain="ntt"
     )
     cubed = engine.multiply(squared, source)
-    assert cubed.depth == 0
+    assert (
+        len(engine.parameters.chain)
+        - 1
+        - engine.parameters.chain.level(cubed.prime_ids)
+    ) == 0
     assert cubed.scale == 2.0**150
     decoded = engine.decrypt_message(cubed, secret, is_real=True)
     torch.testing.assert_close(decoded, message**3, rtol=0.0, atol=1e-5)
-    rescaled = engine.rescale_to_next_depth(cubed)
-    assert rescaled.depth == 1
-    assert rescaled.scale == cubed.scale / config.rescale_divisor(0)
+    rescaled = engine.rescale(cubed)
+    assert (
+        len(engine.parameters.chain)
+        - 1
+        - engine.parameters.chain.level(rescaled.prime_ids)
+    ) == 1
+    assert rescaled.scale == cubed.scale / parameters.rescale_divisor(
+        parameters.chain[-1]
+    )
     torch.testing.assert_close(
         engine.decrypt_message(rescaled, secret, is_real=True),
         message**3,
         rtol=0.0,
         atol=1e-5,
     )
+
+
+def test_domain_round_trip_at_every_consumed_levels_of_a_non_nested_chain() -> (
+    None
+):
+    # The boot13 chain restores dropped primes after basis 16, so later
+    # bases are not row intervals of the first basis.
+    preset = fh.CkksParameters.parse(
+        fh.Preset.slots32768_scale40_levels29_boot13
+    )
+    engine = Engine(
+        fh.CkksParameters(
+            ring=fh.Ring(logN=12, enforce_security_budget=False),
+            primes=preset.primes,
+            chain=preset.chain,
+        ),
+        allow_automatic_key_generation=False,
+    )
+    secret = engine.create_secret_key(device="cpu")
+    public = engine.create_public_key(secret)
+    message = torch.linspace(-1, 1, engine.num_slots, dtype=torch.float64)
+    for consumed_levels in range(len(engine.parameters.chain)):
+        coefficient = engine.encrypt_message(
+            message,
+            public,
+            basis=engine.parameters.chain[-1 - (consumed_levels)],
+        )
+        ntt = cast(
+            Ciphertext, engine.coefficient_domain_to_ntt_domain(coefficient)
+        )
+        back = cast(Ciphertext, engine.ntt_domain_to_coefficient_domain(ntt))
+        assert torch.equal(back.data, coefficient.data)
+        for value in (ntt, back, ntt):
+            decrypted = engine.decrypt_message(value, secret, is_real=True)
+            assert (decrypted - message).abs().max() < 1e-4, consumed_levels

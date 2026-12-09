@@ -1,6 +1,6 @@
 import torch
 
-from fhelium import CkksConfig, Preset
+from fhelium import CkksParameters, Preset
 from fhelium.backend.random.stream import RandomStream
 from fhelium.eager import Engine
 
@@ -18,19 +18,19 @@ def test_seeded_streams_reproduce_and_advance() -> None:
     assert not torch.equal(*entropy)
 
 
-def test_cpu_engine_rng_uses_the_configured_int32_dtype() -> None:
-    config = CkksConfig.parse(Preset.slots8192_scale30_depth9)
-    engine = Engine(config)
+def test_cpu_engine_rng_uses_the_parametersured_int32_dtype() -> None:
+    parameters = CkksParameters.parse(Preset.slots8192_scale30_levels9)
+    engine = Engine(parameters)
     ciphertext = engine.encrypt_message(
         torch.zeros(16, dtype=torch.float64), device="cpu"
     )
     assert ciphertext.data.dtype is torch.int32
 
 
-def test_engine_owns_seeded_rng_configuration() -> None:
-    config = CkksConfig.parse(Preset.slots8192_scale40_depth7)
-    first = Engine(config, rng_seed=7, rng_nonce=11)
-    second = Engine(config, rng_seed=7, rng_nonce=11)
+def test_engine_owns_seeded_rng_parametersuration() -> None:
+    parameters = CkksParameters.parse(Preset.slots8192_scale40_levels7)
+    first = Engine(parameters, rng_seed=7, rng_nonce=11)
+    second = Engine(parameters, rng_seed=7, rng_nonce=11)
     assert torch.equal(first._rng_for("cpu").seed, second._rng_for("cpu").seed)
     assert torch.equal(
         first.create_secret_key(device="cpu").data,
@@ -38,10 +38,9 @@ def test_engine_owns_seeded_rng_configuration() -> None:
     )
 
 
-def test_engine_passes_configured_gaussian_sigma() -> None:
-    config = CkksConfig.parse(
-        Preset.slots8192_scale40_depth7,
-        sigma=4.25,
-        enforce_security_budget=False,
+def test_engine_passes_parametersured_gaussian_sigma() -> None:
+    parameters = CkksParameters.parse(
+        Preset.slots8192_scale40_levels7,
+        ring={"sigma": 4.25, "enforce_security_budget": False},
     )
-    assert Engine(config)._rng_for("cpu").sigma == 4.25
+    assert Engine(parameters)._rng_for("cpu").sigma == 4.25

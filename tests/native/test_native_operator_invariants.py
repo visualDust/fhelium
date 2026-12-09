@@ -289,13 +289,12 @@ def test_keyswitch_moddown_does_not_mutate_public_p_residues() -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
 
-    engine = Engine(Preset.slots8192_scale40_depth7)
+    engine = Engine(Preset.slots8192_scale40_levels7)
     rns = engine.rns_context("cuda:0")
-    depth = 0
-    q_row_count = len(rns.rns_layout.prime_ids(depth))
-    p_row_count = engine.config.num_p_primes
+    q_row_count = len(engine.parameters.chain[-1])
+    p_row_count = len(engine.parameters.spare_prime_ids)
     q_residues = torch.zeros(
-        (q_row_count, engine.config.N),
+        (q_row_count, engine.parameters.ring.N),
         dtype=rns.dtype,
         device="cuda:0",
     )
@@ -303,7 +302,7 @@ def test_keyswitch_moddown_does_not_mutate_public_p_residues() -> None:
         p_row_count,
         dtype=rns.dtype,
         device="cuda:0",
-    )[:, None].repeat(1, engine.config.N)
+    )[:, None].repeat(1, engine.parameters.ring.N)
     p_before = p_residues.clone()
     active_parameters = rns.rns_parameters_for(
         torch.cat((q_residues, p_residues)),
@@ -313,7 +312,7 @@ def test_keyswitch_moddown_does_not_mutate_public_p_residues() -> None:
     result = ckks_ops.keyswitch_moddown_qp_to_q(
         q_residues,
         p_residues,
-        moddown_inverse_tables(rns)[depth],
+        moddown_inverse_tables(rns)[-1],
         active_parameters,
         rounding="floor",
     )
@@ -325,7 +324,7 @@ def test_keyswitch_moddown_does_not_mutate_public_p_residues() -> None:
         ckks_ops.keyswitch_moddown_qp_to_q(
             q_residues,
             p_residues.cpu(),
-            moddown_inverse_tables(rns)[depth],
+            moddown_inverse_tables(rns)[-1],
             active_parameters,
             rounding="floor",
         )
@@ -333,7 +332,7 @@ def test_keyswitch_moddown_does_not_mutate_public_p_residues() -> None:
         ckks_ops.keyswitch_moddown_qp_to_q(
             q_residues,
             p_residues,
-            moddown_inverse_tables(rns)[depth].to(torch.int64),
+            moddown_inverse_tables(rns)[-1].to(torch.int64),
             active_parameters,
             rounding="floor",
         )
@@ -417,29 +416,29 @@ def test_cpu_and_cuda_complete_native_dispatch_sets_match() -> None:
 
 
 @pytest.mark.gpu
-def test_native_binary_op_rejects_incompatible_batch_counts() -> None:
+def test_native_binary_op_rejects_nonbroadcasting_batches() -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
 
     engine = Engine(
-        Preset.slots8192_scale40_depth7,
+        Preset.slots8192_scale40_levels7,
         allow_automatic_key_generation=False,
     )
     rns = engine.rns_context("cuda:0")
-    limb_count = len(rns.rns_layout.prime_ids(0))
+    limb_count = len(rns.rns_layout.q_prime_ids)
     lhs = torch.zeros(
-        (3, limb_count, engine.config.N),
+        (3, limb_count, engine.parameters.ring.N),
         dtype=rns.dtype,
         device="cuda:0",
     )
     rhs = torch.zeros(
-        (2, limb_count, engine.config.N),
+        (2, limb_count, engine.parameters.ring.N),
         dtype=rns.dtype,
         device="cuda:0",
     )
     parameters = rns.rns_parameters_for(lhs)
 
-    with pytest.raises(RuntimeError, match="batch counts differ"):
+    with pytest.raises(RuntimeError, match="do not broadcast"):
         rns_ops.add_standard(lhs, rhs, parameters)
 
 
@@ -449,12 +448,12 @@ def test_standard_subtraction_returns_residues_below_modulus() -> None:
         pytest.skip("CUDA is not available")
 
     engine = Engine(
-        Preset.slots8192_scale40_depth7,
+        Preset.slots8192_scale40_levels7,
         allow_automatic_key_generation=False,
     )
     rns = engine.rns_context("cuda:0")
     moduli = torch.tensor(
-        rns.moduli_for_basis(0),
+        rns.moduli_for_basis(engine.parameters.chain[-1]),
         dtype=rns.dtype,
         device="cuda:0",
     )[:, None]
@@ -480,13 +479,13 @@ def test_native_compressed_arithmetic_rejects_invalid_storage_and_dtype() -> (
         pytest.skip("CUDA is not available")
 
     engine = Engine(
-        Preset.slots8192_scale40_depth7,
+        Preset.slots8192_scale40_levels7,
         allow_automatic_key_generation=False,
     )
     rns = engine.rns_context("cuda:0")
-    limb_count = len(rns.rns_layout.prime_ids(0))
+    limb_count = len(rns.rns_layout.q_prime_ids)
     valid_ring = torch.zeros(
-        (limb_count, engine.config.N),
+        (limb_count, engine.parameters.ring.N),
         dtype=rns.dtype,
         device="cuda:0",
     )
@@ -502,7 +501,7 @@ def test_native_compressed_arithmetic_rejects_invalid_storage_and_dtype() -> (
         device="cuda:0",
     )
 
-    with pytest.raises(RuntimeError, match="ring dimension must be"):
+    with pytest.raises(RuntimeError, match="power-of-two ring dimension"):
         rns_ops.montgomery_mul_cyclic_compressed(
             invalid_ring,
             compressed,
@@ -530,17 +529,17 @@ def test_mixed_radix_output_buffers_and_table_extents(
 
     from fhelium.backend.rns.context import RnsContext
     from fhelium.backend.rns.tables import centered_basis_extension_tables
-    from fhelium.config import CkksConfig
+    from fhelium.config import CkksParameters
 
-    config = CkksConfig.parse(Preset.slots32768_scale30_depth46)
-    context = RnsContext(config, dtype=dtype, device=device)
+    parameters = CkksParameters.parse(Preset.slots32768_scale30_levels46)
+    context = RnsContext(parameters, dtype=dtype, device=device)
     target_ids = (0, 17, 18)
     for width in (1, 4, 17):
         ids = tuple(range(width))
         tables = centered_basis_extension_tables(
             context, context, ids, target_ids
         )
-        moduli = tuple(config.moduli[i] for i in ids)
+        moduli = tuple(parameters.primes[i] for i in ids)
         product = math.prod(moduli)
         integers = [0, 1, product // 2, product - 1, *range(28)]
         source = (
@@ -596,11 +595,11 @@ def test_mixed_radix_output_buffers_and_table_extents(
             dtype=dtype,
             device=device,
         )[..., ::2]
-        parameters = tables['target_parameters']
+        rns_parameters = tables['target_parameters']
         extension_arguments = (
             digits,
             tables['extension'],
-            parameters,
+            rns_parameters,
             len(target_ids),
         )
         storage = extended.untyped_storage().data_ptr()
@@ -619,7 +618,7 @@ def test_mixed_radix_output_buffers_and_table_extents(
         assert extended.untyped_storage().data_ptr() == storage
 
         bindings = {
-            "qp_parameters": parameters,
+            "qp_parameters": rns_parameters,
             "digit0_normalizers": tables["normalizers"],
             "digit0_propagation": tables["propagation"],
             "digit0_extension": tables["extension"],
@@ -643,7 +642,11 @@ def test_mixed_radix_output_buffers_and_table_extents(
         if source.is_cuda and not torch.version.hip:
             decomposition = list(arguments[1:]) if width > 1 else []
             rns_ops.mixed_radix_modup_tiled_out(
-                source, decomposition, tables["extension"], parameters, extended
+                source,
+                decomposition,
+                tables["extension"],
+                rns_parameters,
+                extended,
             )
             torch.testing.assert_close(extended, reference, rtol=0, atol=0)
             assert extended.untyped_storage().data_ptr() == storage
@@ -653,15 +656,15 @@ def test_mixed_radix_output_buffers_and_table_extents(
                         source,
                         decomposition,
                         tables["extension"],
-                        parameters,
+                        rns_parameters,
                         source[:, : len(target_ids), :],
                     )
-        rns_ops.from_montgomery_(extended, parameters)
-        rns_ops.reduce_to_standard_(extended, parameters)
+        rns_ops.from_montgomery_(extended, rns_parameters)
+        rns_ops.reduce_to_standard_(extended, rns_parameters)
         oracle = (
             torch.tensor(
                 [
-                    [value % config.moduli[i] for value in integers]
+                    [value % parameters.primes[i] for value in integers]
                     for i in target_ids
                 ],
                 dtype=dtype,
@@ -701,7 +704,7 @@ def test_mixed_radix_output_buffers_and_table_extents(
                     operation(
                         digits,
                         tables['extension'],
-                        parameters[:7],
+                        rns_parameters[:7],
                         len(target_ids),
                         *extra,
                     )

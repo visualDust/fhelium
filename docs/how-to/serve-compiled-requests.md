@@ -6,6 +6,22 @@ A service that evaluates encrypted requests with compiled callables prepares or 
 
 Have a compiled callable that produces the correct decoded result for representative requests, and the evaluation keys it needs on the serving device.
 
+## Configure calibration
+
+Calibrate the serving machine with `fhelium platform calibrate`. Install matching exported data with `fhelium platform import calibration.json`. For a cluster, container, CI job or read-only home, select shared data with `FHELIUM_CALIBRATION` or `knobs.calibration` before preparing the callables:
+
+```bash
+FHELIUM_CALIBRATION=/shared/calibration.json FHELIUM_CACHE_DIR=/tmp/fhelium python serve.py
+```
+
+```python
+from fhelium import knobs
+
+knobs.calibration = "/shared/calibration.json"
+```
+
+The setting also accepts an imported name and checks device and build identities. `FHELIUM_CACHE_DIR` controls the common root of compile caches and `targets/`, `cost/`, `platforms/`; `off` disables compile-cache persistence while calibration directories use `~/.cache/fhelium`.
+
 ## 1. Fix the admitted signatures at startup
 
 Construct the callable with `on_miss="error"` and call `prepare` for every admitted combination of argument shapes, CKKS states, and Python scalar values:
@@ -38,7 +54,7 @@ for request, value in buffers.feed(host_requests):
 
 `feed` keeps `count - 1` copies in flight ahead of the value being evaluated, and each copy starts after the work already issued on the current stream, including the readers of that buffer's previous value. A loaded value stays valid until its buffer is filled again, `count` calls of `put` later. `feed` also reads a `queue.Queue` until it returns `None`. Pinned host memory lets the copies overlap with evaluation.
 
-A ciphertext or evaluation-key argument (`KeySwitchKey`, `RotationKey`, `RelinearizationKey`) held on the host can instead be moved inside the compiled function with `.to(device)`. The move is a transfer of the schedule, so keys that do not fit on the device at once can be streamed per stage; pinned host storage (`pin_memory()`) lets a schedule that issues its transfers on copy streams overlap them with computation ([Compiled execution](../concepts/execution/compiled-execution.md#transfers-streams-and-the-cpu-lane)). A specialization with host-resident Tensor inputs runs without CUDA Graphs. `.to(device)` on a plaintext argument is part of plaintext preparation, which runs before the schedule whenever the argument changes, so streamed plaintext weights go through `DoubleBuffer`.
+A ciphertext argument held on the host can instead be moved inside the compiled function with `.to(device)`. The move is a transfer of the schedule; pinned host storage (`pin_memory()`) lets a schedule that issues its transfers on copy streams overlap them with computation ([Compiled execution](../concepts/execution/compiled-execution.md#transfers-streams-and-the-cpu-lane)). A specialization with host-resident Tensor inputs runs without CUDA Graphs. `.to(device)` on an evaluation key inside a compiled function executes once during capture and leaves the moved key as a constant of the specialization, and `.to(device)` on a plaintext argument is part of plaintext preparation, which runs before the schedule whenever the argument changes. Keys or plaintext weights that do not fit on the device at once are therefore streamed by the caller: `DoubleBuffer` copies the next stage's keys or plaintexts while the current stage runs, and the compiled function receives them as arguments.
 
 ## 4. Release results before the next call
 

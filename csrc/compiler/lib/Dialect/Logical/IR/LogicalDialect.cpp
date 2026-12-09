@@ -2,6 +2,7 @@
 // folders.
 
 #include "fhelium-compiler/Dialect/Logical/IR/LogicalDialect.h"
+#include "fhelium-compiler/Dialect/CKKS/Utils/Utils.h"
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
@@ -28,8 +29,7 @@ void fhelium::logical::LogicalDialect::initialize() {
 //===----------------------------------------------------------------------===//
 
 CiphertextType logical::materialized(CiphertextType type) {
-  return CiphertextType::get(type.getChain(),
-                             type.getDepth(),
+  return CiphertextType::get(type.getPrimeIds(),
                              type.getScale(),
                              Domain::coefficient,
                              Residues::standard,
@@ -45,53 +45,70 @@ int64_t logical::normalizeStep(int64_t step, int64_t ringDimension) {
   return shifted - slots / 2;
 }
 
-static double switchedScale(CiphertextType type, int64_t target) {
-  ChainAttr chain = type.getChain();
-  return chain.isSubbasis(type.getDepth(), target) ? type.getScaleValue()
-                                                   : chain.getScales()[target];
+static double switchedScale(CiphertextType type,
+                            ChainAttr chain,
+                            int64_t target) {
+  return isSubbasis(type.getPrimeIds(), chain.basis(target))
+             ? type.getScaleValue()
+             : chain.getScales()[target];
 }
 
-FailureOr<logical::Alignment> logical::planAlignment(CiphertextType lhs,
-                                                     CiphertextType rhs,
-                                                     std::string& error,
-                                                     bool depthOnly) {
+FailureOr<logical::Alignment> logical::planAlignment(
+    const Parameters& parameters,
+    CiphertextType lhs,
+    CiphertextType rhs,
+    std::string& error,
+    bool basesOnly) {
   Alignment plan;
-  int64_t dl = lhs.getDepth(), dr = rhs.getDepth();
-  if (dl < 0 || dr < 0 ||
-      (dl == dr && (depthOnly || lhs.getScaleValue() == rhs.getScaleValue())))
-    return plan;
-  // The operand with more remaining capacity (lower depth) moves; lhs when
-  // the depths agree.
-  plan.adjusted = dl <= dr ? 0 : 1;
-  CiphertextType a = plan.adjusted ? rhs : lhs, b = plan.adjusted ? lhs : rhs;
-  int64_t da = a.getDepth(), db = b.getDepth();
-  ChainAttr chain = a.getChain();
-  if (da < db && (depthOnly || switchedScale(a, db) == b.getScaleValue())) {
-    plan.kind = Alignment::Kind::modSwitch;
-    plan.target = db;
-    plan.scale = switchedScale(a, db);
-    return plan;
-  }
-  plan.target = da < db ? db : db + 1;
+  if (lhs.getPrimeIds().empty() || rhs.getPrimeIds().empty()) return plan;
+  ChainAttr chain = parameters.chain;
   auto describe = [&] {
     std::ostringstream text;
     text.precision(17);
     text << "cannot align actual scales " << lhs.getScaleValue() << " and "
-         << rhs.getScaleValue() << " at depths " << dl << " and " << dr;
+         << rhs.getScaleValue() << " on bases of " << lhs.getPrimeIds().size()
+         << " and " << rhs.getPrimeIds().size() << " primes";
     return text.str();
   };
-  if (plan.target > chain.getMaxDepth()) {
-    error = describe() + ": the chain has no further depth";
+  std::optional<int64_t> left = chain.level(lhs.getPrimeIds());
+  std::optional<int64_t> right = chain.level(rhs.getPrimeIds());
+  if (!left || !right) {
+    if (lhs.getPrimeIds() == rhs.getPrimeIds() &&
+        (basesOnly || lhs.getScaleValue() == rhs.getScaleValue()))
+      return plan;
+    error = describe() + ": a basis is not on the chain";
+    return failure();
+  }
+  int64_t dl = *left, dr = *right;
+  if (dl == dr && (basesOnly || lhs.getScaleValue() == rhs.getScaleValue()))
+    return plan;
+  // The operand earlier on the chain moves; lhs when the positions agree.
+  plan.adjusted = dl >= dr ? 0 : 1;
+  CiphertextType a = plan.adjusted ? rhs : lhs, b = plan.adjusted ? lhs : rhs;
+  int64_t da = plan.adjusted ? dr : dl, db = plan.adjusted ? dl : dr;
+  if (da > db &&
+      (basesOnly || switchedScale(a, chain, db) == b.getScaleValue())) {
+    plan.kind = Alignment::Kind::modSwitch;
+    plan.target = db;
+    plan.scale = switchedScale(a, chain, db);
+    return plan;
+  }
+  plan.target = da > db ? db : db - 1;
+  if (plan.target < 0) {
+    error = describe() + ": the chain has no further basis";
     return failure();
   }
   plan.switchOther = da == db;
-  plan.scale =
-      plan.switchOther ? switchedScale(b, plan.target) : b.getScaleValue();
-  plan.preSwitch = plan.target - 1 > da;
-  double source =
-      plan.preSwitch ? switchedScale(a, plan.target - 1) : a.getScaleValue();
-  plan.multiplier = transitionMultiplier(
-      chain, plan.target - 1, plan.target, source, plan.scale);
+  plan.scale = plan.switchOther ? switchedScale(b, chain, plan.target)
+                                : b.getScaleValue();
+  plan.preSwitch = plan.target + 1 < da;
+  double source = plan.preSwitch ? switchedScale(a, chain, plan.target + 1)
+                                 : a.getScaleValue();
+  plan.multiplier = transitionMultiplier(parameters,
+                                         chain.basis(plan.target + 1),
+                                         chain.basis(plan.target),
+                                         source,
+                                         plan.scale);
   if (plan.multiplier.isZero()) {
     error = describe() + ": the scale multiplier rounds to zero";
     return failure();
@@ -108,9 +125,10 @@ static FloatAttr f64(MLIRContext* context, double value) {
   return FloatAttr::get(Float64Type::get(context), value);
 }
 
-static CiphertextType at(CiphertextType type, int64_t depth, double scale) {
-  return CiphertextType::get(type.getChain(),
-                             depth,
+static CiphertextType at(CiphertextType type,
+                         ArrayRef<int64_t> basis,
+                         double scale) {
+  return CiphertextType::get(basis,
                              f64(type.getContext(), scale),
                              Domain::coefficient,
                              Residues::standard,
@@ -129,50 +147,117 @@ static FailureOr<CiphertextType> encrypted(std::optional<Location> location,
   return emitOptionalError(location, "requires a ciphertext operand");
 }
 
-// Materialized product of `type` and a plaintext or real scalar encoded at
-// the default scale of its depth, after one rescale.
-static FailureOr<CiphertextType> rescaledProduct(
-    std::optional<Location> location, CiphertextType type, double factor) {
-  int64_t depth = type.getDepth();
-  if (depth < 0) return type;
-  ChainAttr chain = type.getChain();
-  if (depth >= chain.getMaxDepth())
+// The program parameters of a managed operation, or an error when its
+// module carries no prime pool and chain.
+static FailureOr<Parameters> managed(std::optional<Location> location,
+                                     ValueRange operands) {
+  Parameters parameters = parametersOf(operands[0]);
+  if (!parameters)
+    return emitOptionalError(location,
+                             "managed arithmetic requires the module "
+                             "attributes fhelium_ckks.primes and "
+                             "fhelium_ckks.chain");
+  return parameters;
+}
+
+// The position of an assigned basis on the chain, or an error.
+static FailureOr<int64_t> positionOf(std::optional<Location> location,
+                                     const Parameters& parameters,
+                                     CiphertextType type) {
+  std::optional<int64_t> position = parameters.chain.level(type.getPrimeIds());
+  if (!position)
     return emitOptionalError(
-        location, "a product at depth ", depth, " exceeds the chain");
-  return at(type,
-            depth + 1,
-            type.getScaleValue() * factor / chain.getRescaleDivisors()[depth]);
+        location, "a managed value's basis is not on the module chain");
+  return *position;
+}
+
+// The default scale of the chain basis of `type`, or 0 while unassigned.
+static FailureOr<double> defaultScale(std::optional<Location> location,
+                                      const Parameters& parameters,
+                                      CiphertextType type) {
+  if (type.getPrimeIds().empty()) return 0.0;
+  FailureOr<int64_t> position = positionOf(location, parameters, type);
+  if (failed(position)) return failure();
+  return parameters.chain.getScales()[*position];
+}
+
+// Materialized product of `type` and a plaintext or real scalar encoded at
+// the default scale of its basis, after one rescale.
+static FailureOr<CiphertextType> rescaledProduct(
+    std::optional<Location> location,
+    const Parameters& parameters,
+    CiphertextType type,
+    double factor) {
+  if (type.getPrimeIds().empty()) return type;
+  FailureOr<int64_t> position = positionOf(location, parameters, type);
+  if (failed(position)) return failure();
+  ChainAttr chain = parameters.chain;
+  if (*position == 0)
+    return emitOptionalError(
+        location, "a product on the last chain basis exceeds the chain");
+  return at(
+      type,
+      chain.basis(*position - 1),
+      type.getScaleValue() * factor / chain.getRescaleDivisors()[*position]);
+}
+
+// The batch shape of a ciphertext or of a public message Tensor
+// `[*batch, slots]`.
+static ArrayRef<int64_t> operandBatch(Value operand) {
+  if (auto type = dyn_cast<CiphertextType>(operand.getType()))
+    return type.getBatchShape();
+  if (auto tensor = dyn_cast<RankedTensorType>(operand.getType());
+      tensor && tensor.getRank())
+    return tensor.getShape().drop_back();
+  return {};
+}
+
+static FailureOr<CiphertextType> inferJoined(std::optional<Location> location,
+                                             ValueRange operands,
+                                             bool product) {
+  auto lhs = dyn_cast<CiphertextType>(operands[0].getType());
+  auto rhs = dyn_cast<CiphertextType>(operands[1].getType());
+  // Equal states join as they are, three-component and NTT values included.
+  if (lhs && rhs && !product && lhs == rhs) return lhs;
+  FailureOr<Parameters> parameters = managed(location, operands);
+  if (failed(parameters)) return failure();
+  if (!lhs || !rhs) {
+    FailureOr<CiphertextType> value = encrypted(location, operands);
+    if (failed(value) || !product) return value;
+    FailureOr<double> scale = defaultScale(location, *parameters, *value);
+    if (failed(scale)) return failure();
+    return rescaledProduct(location, *parameters, *value, *scale);
+  }
+  lhs = logical::materialized(lhs);
+  rhs = logical::materialized(rhs);
+  if (lhs.getPrimeIds().empty() || rhs.getPrimeIds().empty()) return lhs;
+  std::string error;
+  FailureOr<logical::Alignment> plan =
+      logical::planAlignment(*parameters, lhs, rhs, error, product);
+  if (failed(plan)) return emitOptionalError(location, error);
+  double left = lhs.getScaleValue(), right = rhs.getScaleValue();
+  ArrayRef<int64_t> basis = lhs.getPrimeIds();
+  if (plan->kind != logical::Alignment::Kind::none) {
+    basis = parameters->chain.basis(plan->target);
+    (plan->adjusted ? right : left) = plan->scale;
+    if (!product) (plan->adjusted ? left : right) = plan->scale;
+  }
+  CiphertextType joined = at(lhs, basis, left);
+  return product ? rescaledProduct(location, *parameters, joined, right)
+                 : joined;
 }
 
 static FailureOr<CiphertextType> inferBinary(std::optional<Location> location,
                                              ValueRange operands,
                                              bool product) {
-  auto lhs = dyn_cast<CiphertextType>(operands[0].getType());
-  auto rhs = dyn_cast<CiphertextType>(operands[1].getType());
-  if (!lhs || !rhs) {
-    FailureOr<CiphertextType> value = encrypted(location, operands);
-    if (failed(value) || !product) return value;
-    return rescaledProduct(
-        location, *value, value->getChain().getScales()[value->getDepth()]);
-  }
-  // Equal states join as they are, three-component and NTT values included.
-  if (!product && lhs == rhs) return lhs;
-  lhs = logical::materialized(lhs);
-  rhs = logical::materialized(rhs);
-  if (lhs.getDepth() < 0 || rhs.getDepth() < 0) return lhs;
-  std::string error;
-  FailureOr<logical::Alignment> plan =
-      logical::planAlignment(lhs, rhs, error, product);
-  if (failed(plan)) return emitOptionalError(location, error);
-  double left = lhs.getScaleValue(), right = rhs.getScaleValue();
-  int64_t depth = lhs.getDepth();
-  if (plan->kind != logical::Alignment::Kind::none) {
-    depth = plan->target;
-    (plan->adjusted ? right : left) = plan->scale;
-    if (!product) (plan->adjusted ? left : right) = plan->scale;
-  }
-  CiphertextType joined = at(lhs, depth, left);
-  return product ? rescaledProduct(location, joined, right) : joined;
+  // Batch axes broadcast right-aligned; size-one and missing axes repeat.
+  FailureOr<SmallVector<int64_t>> batch = ckks::broadcastBatch(
+      operandBatch(operands[0]), operandBatch(operands[1]));
+  if (failed(batch))
+    return emitOptionalError(location, "batch shapes do not broadcast");
+  FailureOr<CiphertextType> joined = inferJoined(location, operands, product);
+  if (failed(joined)) return joined;
+  return cast<CiphertextType>(withBatch(*joined, *batch));
 }
 
 #define FHELIUM_LOGICAL_INFER(Op, body)                         \
@@ -200,8 +285,7 @@ static bool compatible(TypeRange inferred, TypeRange actual) {
   if (inferred.size() != 1 || actual.size() != 1) return false;
   auto left = dyn_cast<CiphertextType>(inferred[0]);
   auto right = dyn_cast<CiphertextType>(actual[0]);
-  return left && right && left.getChain() == right.getChain() &&
-         left.getModulusBasis() == right.getModulusBasis() &&
+  return left && right && left.getModulusBasis() == right.getModulusBasis() &&
          left.getBatchShape() == right.getBatchShape();
 }
 
@@ -222,10 +306,13 @@ FHELIUM_LOGICAL_INFER(
       Adaptor adaptor(operands, attributes, properties, regions);
       auto source = dyn_cast<CiphertextType>(operands[0].getType());
       // A rotation by a multiple of the slot count is the operand itself.
-      if (source &&
-          logical::normalizeStep(adaptor.getShift(),
-                                 source.getChain().getRingDimension()) == 0)
-        return source;
+      if (source) {
+        FailureOr<Parameters> parameters = managed(location, operands);
+        if (failed(parameters)) return failure();
+        if (logical::normalizeStep(adaptor.getShift(),
+                                   parameters->ringDimension()) == 0)
+          return source;
+      }
       return encrypted(location, operands);
     })())
 FHELIUM_LOGICAL_INFER(SumOp, encrypted(location, operands))
@@ -236,12 +323,11 @@ FHELIUM_LOGICAL_INFER(
         return unchanged(location, operands);
       FailureOr<CiphertextType> value = encrypted(location, operands);
       if (failed(value)) return value;
-      return rescaledProduct(
-          location,
-          *value,
-          value->getDepth() < 0
-              ? 0.0
-              : value->getChain().getScales()[value->getDepth()]);
+      FailureOr<Parameters> parameters = managed(location, operands);
+      if (failed(parameters)) return failure();
+      FailureOr<double> scale = defaultScale(location, *parameters, *value);
+      if (failed(scale)) return failure();
+      return rescaledProduct(location, *parameters, *value, *scale);
     })())
 
 #undef FHELIUM_LOGICAL_INFER
@@ -297,7 +383,7 @@ OpFoldResult logical::RollOp::fold(FoldAdaptor) {
   auto source = dyn_cast<CiphertextType>(getSource().getType());
   if (!source) return {};
   int64_t step =
-      normalizeStep(getShift(), source.getChain().getRingDimension());
+      normalizeStep(getShift(), parametersOf(getOperation()).ringDimension());
   if (step == 0 && source == getType()) return getSource();
   if (step == int64_t(getShift())) return {};
   setShift(step);

@@ -3,8 +3,8 @@
 // records, its suspended runs as torch.classes.fhelium.Execution, shared
 // arenas as torch.classes.fhelium.Arena and loaded artifacts as
 // torch.classes.fhelium.Artifact, and the container codec as the operators
-// fhelium_io::save_container, load_container, read_container_header and
-// native_identity.
+// fhelium_io::save_container, load_container, read_container_header,
+// encode_container, decode_container and native_identity.
 
 #include <torch/custom_class.h>
 #include <torch/library.h>
@@ -42,6 +42,27 @@ std::tuple<c10::Dict<std::string, at::Tensor>,
            c10::Dict<std::string, std::string>>
 load_container(const std::string& path, const c10::Device& device) {
   auto container = fhelium::io::load_container(path, device);
+  c10::Dict<std::string, at::Tensor> tensors;
+  for (auto& [name, tensor] : container.tensors) tensors.insert(name, tensor);
+  c10::Dict<std::string, std::string> metadata;
+  for (auto& [key, value] : container.metadata) metadata.insert(key, value);
+  return {std::move(tensors), std::move(metadata)};
+}
+
+at::Tensor encode_container(
+    const c10::Dict<std::string, at::Tensor>& tensors,
+    const c10::Dict<std::string, std::string>& metadata) {
+  std::vector<std::pair<std::string, at::Tensor>> items;
+  for (const auto& item : tensors) items.emplace_back(item.key(), item.value());
+  std::map<std::string, std::string> map;
+  for (const auto& item : metadata) map.emplace(item.key(), item.value());
+  return fhelium::io::encode_container(items, map);
+}
+
+std::tuple<c10::Dict<std::string, at::Tensor>,
+           c10::Dict<std::string, std::string>>
+decode_container(const at::Tensor& bytes, const c10::Device& device) {
+  auto container = fhelium::io::decode_container(bytes, device);
   c10::Dict<std::string, at::Tensor> tensors;
   for (auto& [name, tensor] : container.tensors) tensors.insert(name, tensor);
   c10::Dict<std::string, std::string> metadata;
@@ -182,8 +203,12 @@ TORCH_LIBRARY(fhelium, m) {
       .def("output_bytes", &Runner::output_bytes)
       .def("graph_stats", &Runner::graph_stats)
       .def("segment_stats", &Runner::segment_stats)
+      .def("lifetimes", &Runner::lifetimes)
+      .def("collectives", &Runner::collectives)
       .def("lane_stats", &Runner::lane_stats)
       .def("release_groups", &Runner::release_groups)
+      .def("detach_outputs", &Runner::detach_outputs)
+      .def("fix_inputs", &Runner::fix_inputs)
       .def("run", &Runner::run)
       .def("start", &Runner::start)
       .def("has_python_calls", &Runner::has_python_calls)
@@ -232,6 +257,7 @@ TORCH_LIBRARY(fhelium, m) {
            [](const c10::intrusive_ptr<fhelium::Artifact>& self,
               const std::string& symbol,
               const std::string& name) { self->bind_group(symbol, name); })
+      .def("bind_callee", &fhelium::Artifact::bind_callee)
       .def("unbound", &fhelium::Artifact::unbound)
       .def("prepare", &fhelium::Artifact::prepare)
       .def("refresh", &fhelium::Artifact::refresh)
@@ -249,6 +275,14 @@ TORCH_LIBRARY(fhelium_io, m) {
       &load_container);
   m.def("read_container_header(str path) -> (Dict(str, str), str)",
         &read_container_header);
+  m.def(
+      "encode_container(Dict(str, Tensor) tensors, Dict(str, str) metadata) "
+      "-> Tensor",
+      &encode_container);
+  m.def(
+      "decode_container(Tensor data, Device device) -> (Dict(str, Tensor), "
+      "Dict(str, str))",
+      &decode_container);
   m.def("native_identity() -> str", &fhelium::io::native_identity);
 }
 

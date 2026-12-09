@@ -10,7 +10,7 @@ import sqlite3
 import stat
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -272,7 +272,7 @@ class ValueStore:
             )
 
     @contextmanager
-    def _bootstrap_lock(self) -> Iterator[None]:
+    def _bootstrap_lock(self) -> Generator[None, None, None]:
         if self._bootstrap_lock_path.is_symlink():
             raise ValueError("Value store lock cannot be a symlink")
         flags = os.O_RDWR | os.O_CREAT

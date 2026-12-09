@@ -117,7 +117,9 @@ void compact_forward_ntt_keyswitch_accumulate_hip(
     torch::Tensor accumulator0_qp,
     torch::Tensor accumulator1_qp,
     int64_t key_row_start,
-    int64_t key_p_row_start) {
+    int64_t key_p_row_start,
+    int64_t skip_row_start,
+    int64_t skip_row_count) {
   for (const auto& tensor : {key_digit_qp, accumulator0_qp, accumulator1_qp}) {
     TORCH_CHECK(tensor.device() == coefficient_digit_qp.device() &&
                     tensor.scalar_type() == coefficient_digit_qp.scalar_type(),
@@ -167,6 +169,8 @@ void compact_forward_ntt_keyswitch_accumulate_hip(
         static_cast<int>(key_rows.q_rows),
         static_cast<int>(key_rows.p_row_start)};
     compact::forward<T, compact::Load::Plain>(
-        d, d, output, forward_twiddles, rns_params, stream);
+        d, d, output, forward_twiddles, rns_params, stream,
+        compact::RowSkip{static_cast<int>(skip_row_start),
+                         static_cast<int>(skip_row_count)});
   });
 }

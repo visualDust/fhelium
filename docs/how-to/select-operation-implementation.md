@@ -21,13 +21,15 @@ print(backend.registry.available("fhelium_rns.montgomery_weighted_sums"))
 
 ## 2. Request an implementation for weighted plaintext sums
 
-`Engine.sum_plaintext_products` and `Engine.sum_plaintext_product_groups` accept `implementation=`. `None` uses native dispatch, `"auto"` selects the Triton implementation for compressed plaintext operands on CUDA and native execution otherwise, and a name selects that implementation:
+`Engine.sum_plaintext_products` and `Engine.sum_plaintext_product_groups` accept `implementation=`. `None` selects the registry default, the native kernel, which reads dense and compressed plaintexts in their stored layouts. A name selects that implementation; `term_chunk_size=` sets the terms per launch of the Triton implementation:
 
 ```python
-total = engine.sum_plaintext_products(ciphertexts, plaintexts, implementation="auto")
+total = engine.sum_plaintext_products(
+    ciphertexts, plaintexts, implementation="triton-montgomery-weighted-sum", term_chunk_size=16
+)
 ```
 
-Under `fc.compile`, capture records the request as the `implementation` attribute of `fhelium_ckks.sum_plaintext_products`, and linking resolves the lowered weighted sum to the named implementation. `engine.plaintext_product_implementation(device, compressed=True, implementation="auto")` returns the name that `"auto"` selects on a device.
+Under `fc.compile`, capture records a named request as the `implementation` attribute of `fhelium_ckks.sum_plaintext_products`, and linking resolves the lowered weighted sum to that implementation.
 
 ## 3. Select the NTT policy
 
@@ -35,7 +37,7 @@ Under `fc.compile`, capture records the request as the `implementation` attribut
 import fhelium as fh
 from fhelium.eager import Engine
 
-engine = Engine(fh.Preset.slots8192_scale40_depth7, ntt_backend="radix2_indexed")
+engine = Engine(fh.Preset.slots8192_scale40_levels7, ntt_backend="radix2_indexed")
 ```
 
 The NTT policy selects the transform algorithm used by the NTT tables and kernels of every device the Engine uses, in Eager and in compiled functions of that Engine. [Choose an NTT implementation](choose-ntt-implementation.md) measures the compatible policies.

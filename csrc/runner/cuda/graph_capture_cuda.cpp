@@ -88,6 +88,9 @@ std::unique_ptr<CapturedGraph> capture_graph(
   const auto current = c10::cuda::getCurrentCUDAStream(index);
   // Captures share the stream of their device and run one at a time.
   std::lock_guard<std::mutex> capturing(capture_mutex());
+  // Capture cannot reclaim unused blocks from the default allocator pool.
+  // Release them before entering capture, as torch.cuda.graph does.
+  allocator::emptyCache();
   const auto side = capture_stream(index);
   c10::Event ready(c10::DeviceType::CUDA);
   ready.record(current);
@@ -115,7 +118,8 @@ std::unique_ptr<CapturedGraph> capture_graph(
     allocator::endAllocateToPool(index, pool);
     return status;
   };
-  const auto begin = cudaStreamBeginCapture(side, cudaStreamCaptureModeGlobal);
+  const auto begin =
+      cudaStreamBeginCapture(side, cudaStreamCaptureModeThreadLocal);
   if (begin != cudaSuccess) {
     allocator::endAllocateToPool(index, pool);
     allocator::releasePool(index, pool);

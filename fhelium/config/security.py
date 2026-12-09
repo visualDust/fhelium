@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Literal
 from fhelium.native.wrapper import ckks_ops
 
 if TYPE_CHECKING:
-    from fhelium.config import CkksConfig
+    from fhelium.config import CkksParameters
 
 
 _TABLE_ERROR_STANDARD_DEVIATION = 3.19
@@ -207,22 +207,22 @@ def assess_security(
     )
 
 
-def assess_config_security(config: CkksConfig) -> SecurityAssessment:
-    """Assess a :class:`~fhelium.config.CkksConfig` complete QP modulus."""
+def assess_parameter_security(parameters: CkksParameters) -> SecurityAssessment:
+    """Assess the product of every prime in a :class:`~fhelium.config.CkksParameters` prime pool."""
 
-    # Import lazily to keep the utility module independent of config import
+    # Import lazily to keep the utility module independent of parameters import
     # order while still checking the public type at runtime.
-    from fhelium.config import CkksConfig
+    from fhelium.config import CkksParameters
 
-    if not isinstance(config, CkksConfig):
-        raise TypeError("config must be a CkksConfig")
+    if not isinstance(parameters, CkksParameters):
+        raise TypeError("parameters must be a CkksParameters")
     return assess_security(
-        config.N,
-        moduli=config.moduli,
-        target_bits=config.security_bits,
+        parameters.ring.N,
+        moduli=parameters.primes,
+        target_bits=parameters.ring.security_bits,
         secret_distribution="ternary",
-        error_stddev=config.sigma,
+        error_stddev=parameters.ring.sigma,
     )
 
 
-__all__ = ["SecurityAssessment", "assess_config_security", "assess_security"]
+__all__ = ["SecurityAssessment", "assess_parameter_security", "assess_security"]

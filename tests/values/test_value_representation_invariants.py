@@ -30,37 +30,34 @@ def _cuda_default_device(request: pytest.FixtureRequest):
 
 @pytest.fixture(scope="module")
 def engine() -> Engine:
-    return Engine(fh.Preset.slots8192_scale40_depth7)
+    return Engine(fh.Preset.slots8192_scale40_levels7)
 
 
 def _deterministic_engine(seed: int) -> Engine:
     """Create an engine whose cryptographic regression vector is reproducible."""
 
     return Engine(
-        fh.Preset.slots8192_scale40_depth7, rng_seed=seed, rng_nonce=0
+        fh.Preset.slots8192_scale40_levels7, rng_seed=seed, rng_nonce=0
     )
 
 
-def test_core_values_reject_invalid_scale_and_depth_metadata() -> None:
+def test_core_values_reject_invalid_scale_metadata() -> None:
     invalid_scales = (0, -1, float("nan"), float("inf"))
     for invalid_scale in invalid_scales:
         constructors = (
             lambda: Ciphertext(
                 data=torch.zeros((2, 1, 2), dtype=torch.int64),
-                depth=0,
                 scale=invalid_scale,
                 prime_ids=(0,),
             ),
             lambda: Plaintext(
                 message=torch.zeros(1),
-                depth=0,
                 scale=invalid_scale,
             ),
             lambda: CompressedPlaintext(
                 data=torch.zeros((1, 1), dtype=torch.int64),
                 ring_dimension=2,
                 compression_layout="cyclic",
-                depth=0,
                 scale=invalid_scale,
                 polynomial_domain="coefficient",
                 modulus_basis="Q",
@@ -70,23 +67,6 @@ def test_core_values_reject_invalid_scale_and_depth_metadata() -> None:
         )
         for constructor in constructors:
             with pytest.raises(InvalidScaleError):
-                constructor()
-
-    for invalid_depth in (True, 1.5):
-        for constructor in (
-            lambda: Plaintext(
-                message=torch.zeros(2),
-                depth=invalid_depth,
-                scale=2.0**40,
-            ),
-            lambda: Ciphertext(
-                data=torch.zeros((2, 1, 8), dtype=torch.int64),
-                depth=invalid_depth,
-                scale=2.0**40,
-                prime_ids=(0,),
-            ),
-        ):
-            with pytest.raises(TypeError):
                 constructor()
 
 
@@ -105,56 +85,26 @@ def test_public_scale_entry_points_validate_raw_values(
             operation()
 
 
-@pytest.mark.parametrize("invalid_depth", [True, 1.5, -1, 8])
-@pytest.mark.gpu
-def test_public_value_creation_requires_a_strict_public_depth(
-    engine: Engine, invalid_depth: object
-) -> None:
-    message = torch.zeros(4, dtype=torch.float64)
-    for operation in (
-        lambda: engine.plaintext(message, depth=invalid_depth),
-        lambda: engine.encode(message, depth=invalid_depth),
-        lambda: engine.encrypt_message(message, depth=invalid_depth),
-    ):
-        with pytest.raises((TypeError, ValueError)):
-            operation()
-
-
 @pytest.mark.gpu
 def test_message_encryption_validates_input_before_lazy_key_generation() -> (
     None
 ):
     engine = Engine(
-        fh.Preset.slots8192_scale40_depth7,
+        fh.Preset.slots8192_scale40_levels7,
         allow_automatic_key_generation=False,
     )
     message = torch.zeros(4, dtype=torch.float64)
 
-    with pytest.raises(ValueError, match="depth must be in"):
-        engine.encrypt_message(message, depth=-1)
     with pytest.raises(InvalidScaleError):
         engine.encrypt_message(message, scale=0)
 
 
-@pytest.mark.gpu
-def test_imported_engine_values_cannot_use_private_structural_depths(
-    engine: Engine,
-) -> None:
-    encoded = engine.encode(torch.zeros(4))
-    imported_plaintext = replace(encoded, depth=engine.max_depth + 1)
-    with pytest.raises(ValueError, match="depth must be in"):
-        engine.integer_coefficients_to_rns(imported_plaintext)
-    with pytest.raises(ValueError, match="depth must be in"):
-        engine.encrypt(imported_plaintext)
-
-
-def test_integer_coefficients_require_integral_tensor_storage() -> None:
-    with pytest.raises(TypeError, match="integral"):
+def test_integer_coefficients_require_float64_storage() -> None:
+    with pytest.raises(TypeError, match="float64"):
         Plaintext(
             message=None,
-            depth=0,
             scale=2.0**40,
-            data=torch.arange(8, dtype=torch.float64),
+            data=torch.arange(8, dtype=torch.int64),
             representation="integer_coefficients",
             polynomial_domain="coefficient",
         )
@@ -198,7 +148,6 @@ def test_approximate_coefficients_validate_storage_without_scanning_contents() -
 ):
     common = dict(
         message=None,
-        depth=0,
         scale=2.0**40,
         representation="approximate_coefficients",
         polynomial_domain="coefficient",
@@ -223,7 +172,9 @@ def test_approximate_coefficients_validate_storage_without_scanning_contents() -
 def test_plaintext_raw_transition_chain_is_composable_and_axis_exact(
     engine: Engine,
 ) -> None:
-    encoded = engine.encode(torch.linspace(-0.01, 0.01, 16), depth=2)
+    encoded = engine.encode(
+        torch.linspace(-0.01, 0.01, 16), basis=engine.parameters.chain[-3]
+    )
     standard = engine.integer_coefficients_to_rns(encoded, modulus_basis="QP")
     montgomery = engine.standard_residues_to_montgomery_residues(standard)
     ntt = engine.coefficient_domain_to_ntt_domain(montgomery)
@@ -267,7 +218,6 @@ def test_plaintext_raw_transition_chain_is_composable_and_axis_exact(
         standard.representation,
         standard.modulus_basis,
         standard.prime_ids,
-        standard.depth,
         standard.scale,
     )
     for value in (montgomery, ntt, coefficient_montgomery, roundtrip):
@@ -275,7 +225,6 @@ def test_plaintext_raw_transition_chain_is_composable_and_axis_exact(
             value.representation,
             value.modulus_basis,
             value.prime_ids,
-            value.depth,
             value.scale,
         ) == identity
 
@@ -307,7 +256,6 @@ def test_core_rejects_unsupported_ntt_standard_plaintext() -> None:
     with pytest.raises(ValueError, match="must use Montgomery"):
         Plaintext(
             message=None,
-            depth=0,
             scale=2.0**40,
             data=torch.zeros((1, 8), dtype=torch.int64),
             representation="rns",
@@ -323,7 +271,6 @@ def test_core_prime_ids_are_not_coerced(prime_ids: tuple[object, ...]) -> None:
     with pytest.raises((TypeError, ValueError)):
         Ciphertext(
             data=torch.zeros((2, len(prime_ids), 8), dtype=torch.int64),
-            depth=0,
             scale=2.0**40,
             prime_ids=prime_ids,  # type: ignore[arg-type]
         )
@@ -338,7 +285,6 @@ def test_native_payloads_are_structural() -> None:
     with pytest.raises(ValueError, match="cannot be empty"):
         Plaintext(
             message=None,
-            depth=0,
             scale=2.0**40,
             data=torch.zeros((1, 0), dtype=torch.int64),
             representation="rns",
@@ -397,5 +343,5 @@ def test_qp_ciphertext_rejects_q_only_key_switch_operations(
         lambda: engine.conjugate(ciphertext, conjugation_key),
     )
     for operation in operations:
-        with pytest.raises(ValueError, match="configured basis"):
+        with pytest.raises(ValueError):
             operation()

@@ -35,6 +35,20 @@ void appendBody(fhelium::rns::FusedOp fused, std::vector<const void*>& key) {
 }
 }  // namespace
 
+std::vector<const void*> fhelium::loweringKey(Operation& op) {
+  std::vector<const void*> key{
+      op.getName().getAsOpaquePointer(),
+      op.getPropertiesAsAttribute().getAsOpaquePointer(),
+      op.getDiscardableAttrDictionary().getAsOpaquePointer()};
+  for (Type type : op.getOperandTypes())
+    key.push_back(type.getAsOpaquePointer());
+  key.push_back(nullptr);
+  for (Type type : op.getResultTypes())
+    key.push_back(type.getAsOpaquePointer());
+  if (auto fused = dyn_cast<fhelium::rns::FusedOp>(op)) appendBody(fused, key);
+  return key;
+}
+
 namespace {
 // Flattens `func.call` bodies into the plan: each callee's roots take one id
 // shared by its calls, and its operations share lowering keys across calls.
@@ -93,20 +107,10 @@ struct PlanBuilder {
           ids[result] = value;
         continue;
       }
-      std::vector<const void*> key{
-          op.getName().getAsOpaquePointer(),
-          op.getPropertiesAsAttribute().getAsOpaquePointer(),
-          op.getDiscardableAttrDictionary().getAsOpaquePointer()};
-      for (Type type : op.getOperandTypes())
-        key.push_back(type.getAsOpaquePointer());
-      key.push_back(nullptr);
-      for (Type type : op.getResultTypes())
-        key.push_back(type.getAsOpaquePointer());
-      if (auto fused = dyn_cast<fhelium::rns::FusedOp>(op))
-        appendBody(fused, key);
       auto [found, inserted] =
-          keys.try_emplace(std::move(key), plan.keys.size());
+          keys.try_emplace(fhelium::loweringKey(op), plan.keys.size());
       if (inserted) plan.keys.push_back(&op);
+      plan.operations.push_back(&op);
       plan.calls.push_back(found->second);
       plan.calls.push_back(op.getNumOperands());
       for (Value operand : op.getOperands()) plan.calls.push_back(id(operand));

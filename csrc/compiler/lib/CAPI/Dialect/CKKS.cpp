@@ -10,38 +10,51 @@ using namespace fhelium::ckks;
 
 MLIR_DEFINE_CAPI_DIALECT_REGISTRATION(FHEliumCKKS, fhelium_ckks, CKKSDialect)
 
+MlirAttribute fheliumPrimesGet(MlirContext context,
+                               intptr_t count,
+                               const int64_t* moduli,
+                               int64_t ringDimension) {
+  MLIRContext* ctx = unwrap(context);
+  return wrap(
+      PrimesAttr::get(ctx,
+                      DenseI64ArrayAttr::get(ctx, {moduli, size_t(count)}),
+                      ringDimension));
+}
+
 MlirAttribute fheliumChainGet(MlirContext context,
-                              intptr_t qCount,
-                              const int64_t* qModuli,
-                              intptr_t pCount,
-                              const int64_t* pModuli,
-                              intptr_t depths,
+                              intptr_t size,
                               const int64_t* basisOffsets,
                               intptr_t idCount,
                               const int64_t* basisIds,
                               const double* scales,
                               const double* rescaleDivisors,
-                              int64_t ringDimension,
-                              int64_t galoisGenerator) {
+                              const int64_t* auxiliaryOffsets,
+                              intptr_t auxiliaryCount,
+                              const int64_t* auxiliaryIds) {
   MLIRContext* ctx = unwrap(context);
+  DenseI64ArrayAttr offsets, auxiliary;
+  if (auxiliaryOffsets) {
+    offsets = DenseI64ArrayAttr::get(ctx, {auxiliaryOffsets, size_t(size + 1)});
+    auxiliary =
+        DenseI64ArrayAttr::get(ctx, {auxiliaryIds, size_t(auxiliaryCount)});
+  }
   return wrap(ChainAttr::get(
       ctx,
-      DenseI64ArrayAttr::get(ctx, {qModuli, size_t(qCount)}),
-      DenseI64ArrayAttr::get(ctx, {pModuli, size_t(pCount)}),
-      DenseI64ArrayAttr::get(ctx, {basisOffsets, size_t(depths + 1)}),
+      DenseI64ArrayAttr::get(ctx, {basisOffsets, size_t(size + 1)}),
       DenseI64ArrayAttr::get(ctx, {basisIds, size_t(idCount)}),
-      DenseF64ArrayAttr::get(ctx, {scales, size_t(depths)}),
-      DenseF64ArrayAttr::get(ctx, {rescaleDivisors, size_t(depths)}),
-      ringDimension,
-      galoisGenerator));
+      DenseF64ArrayAttr::get(ctx, {scales, size_t(size)}),
+      DenseF64ArrayAttr::get(ctx, {rescaleDivisors, size_t(size)}),
+      offsets,
+      auxiliary));
 }
 
 static FloatAttr f64(MLIRContext* context, double value) {
   return FloatAttr::get(Float64Type::get(context), value);
 }
 
-MlirType fheliumCiphertextTypeGet(MlirAttribute chain,
-                                  int64_t depth,
+MlirType fheliumCiphertextTypeGet(MlirContext context,
+                                  intptr_t primeCount,
+                                  const int64_t* primeIds,
                                   double scale,
                                   int32_t domain,
                                   int32_t residues,
@@ -49,10 +62,8 @@ MlirType fheliumCiphertextTypeGet(MlirAttribute chain,
                                   int32_t modulusBasis,
                                   intptr_t batchRank,
                                   const int64_t* batchShape) {
-  auto attr = cast<ChainAttr>(unwrap(chain));
-  return wrap(CiphertextType::get(attr,
-                                  depth,
-                                  f64(attr.getContext(), scale),
+  return wrap(CiphertextType::get(ArrayRef<int64_t>(primeIds, primeCount),
+                                  f64(unwrap(context), scale),
                                   Domain(domain),
                                   Residues(residues),
                                   components,
@@ -60,8 +71,9 @@ MlirType fheliumCiphertextTypeGet(MlirAttribute chain,
                                   ArrayRef<int64_t>(batchShape, batchRank)));
 }
 
-MlirType fheliumPlaintextTypeGet(MlirAttribute chain,
-                                 int64_t depth,
+MlirType fheliumPlaintextTypeGet(MlirContext context,
+                                 intptr_t primeCount,
+                                 const int64_t* primeIds,
                                  double scale,
                                  int32_t encoding,
                                  int32_t domain,
@@ -69,10 +81,8 @@ MlirType fheliumPlaintextTypeGet(MlirAttribute chain,
                                  int32_t modulusBasis,
                                  intptr_t batchRank,
                                  const int64_t* batchShape) {
-  auto attr = cast<ChainAttr>(unwrap(chain));
-  return wrap(PlaintextType::get(attr,
-                                 depth,
-                                 f64(attr.getContext(), scale),
+  return wrap(PlaintextType::get(ArrayRef<int64_t>(primeIds, primeCount),
+                                 f64(unwrap(context), scale),
                                  Encoding(encoding),
                                  Domain(domain),
                                  Residues(residues),
@@ -80,8 +90,9 @@ MlirType fheliumPlaintextTypeGet(MlirAttribute chain,
                                  ArrayRef<int64_t>(batchShape, batchRank)));
 }
 
-MlirType fheliumCompressedPlaintextTypeGet(MlirAttribute chain,
-                                           int64_t depth,
+MlirType fheliumCompressedPlaintextTypeGet(MlirContext context,
+                                           intptr_t primeCount,
+                                           const int64_t* primeIds,
                                            double scale,
                                            int32_t domain,
                                            int32_t residues,
@@ -90,12 +101,10 @@ MlirType fheliumCompressedPlaintextTypeGet(MlirAttribute chain,
                                            int32_t modulusBasis,
                                            intptr_t batchRank,
                                            const int64_t* batchShape) {
-  auto attr = cast<ChainAttr>(unwrap(chain));
-  MLIRContext* ctx = attr.getContext();
+  MLIRContext* ctx = unwrap(context);
   return wrap(
       CompressedPlaintextType::get(ctx,
-                                   attr,
-                                   depth,
+                                   ArrayRef<int64_t>(primeIds, primeCount),
                                    f64(ctx, scale),
                                    Domain(domain),
                                    Residues(residues),
@@ -123,13 +132,13 @@ MlirType fheliumKeyTypeGet(MlirContext context,
 FheliumValueState fheliumValueState(MlirType type) {
   Type value = unwrap(type);
   FheliumValueState state{};
-  ArrayRef<int64_t> batch;
+  ArrayRef<int64_t> batch, ids;
   if (auto ct = dyn_cast<CiphertextType>(value)) {
     state.kind = 1;
     state.domain = int32_t(ct.getDomain());
     state.residues = int32_t(ct.getResidues());
     state.modulusBasis = int32_t(ct.getModulusBasis());
-    state.depth = ct.getDepth();
+    ids = ct.getPrimeIds();
     state.components = ct.getComponents();
     state.scale = ct.getScaleValue();
     batch = ct.getBatchShape();
@@ -139,7 +148,7 @@ FheliumValueState fheliumValueState(MlirType type) {
     state.residues = int32_t(pt.getResidues());
     state.encoding = int32_t(pt.getEncoding());
     state.modulusBasis = int32_t(pt.getModulusBasis());
-    state.depth = pt.getDepth();
+    ids = pt.getPrimeIds();
     state.scale = pt.getScaleValue();
     batch = pt.getBatchShape();
   } else if (auto cp = dyn_cast<CompressedPlaintextType>(value)) {
@@ -148,11 +157,13 @@ FheliumValueState fheliumValueState(MlirType type) {
     state.residues = int32_t(cp.getResidues());
     state.modulusBasis = int32_t(cp.getModulusBasis());
     state.layout = int32_t(cp.getLayout());
-    state.depth = cp.getDepth();
+    ids = cp.getPrimeIds();
     state.uniqueCount = cp.getUniqueCount();
     state.scale = cp.getScaleValue();
     batch = cp.getBatchShape();
   }
+  state.primeCount = ids.size();
+  state.primeIds = ids.data();
   state.batchRank = batch.size();
   state.batchShape = batch.data();
   return state;

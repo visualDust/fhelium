@@ -10,23 +10,22 @@ The Python reference covers the public module tree: modules whose path contains 
 
 | Task | Start with | Related guidance |
 | --- | --- | --- |
-| Configure CKKS parameters | [`fhelium.config.ckks`](fhelium/config/ckks.md) and [`fhelium.config.ntt`](fhelium/config/ntt.md) | [Choose a preset and depth](../how-to/choose-preset-and-depth.md) |
+| Configure CKKS parameters | [`fhelium.config.ckks`](fhelium/config/ckks.md) and [`fhelium.config.ntt`](fhelium/config/ntt.md) | [Choose a preset and level](../how-to/choose-preset-and-level.md) |
 | Assess a supported security-table row | [`fhelium.config.security`](fhelium/config/security.md) | [Security](../developer/security.md) |
 | Create and use an eager engine | [`fhelium.eager`](fhelium/eager.md) | [Basic CKKS workflow](../tutorial/basic-ckks-workflow.md) |
-| Control scale and depth with separate operations | [`fhelium.eager`](fhelium/eager.md) | [Value-state transitions](../concepts/ckks/value-state-transitions.md) |
+| Control scale and level with separate operations | [`fhelium.eager`](fhelium/eager.md) | [Value-state transitions](../concepts/ckks/value-state-transitions.md) |
 | Inspect typed values and keys | [`fhelium.values.ciphertext`](fhelium/values/ciphertext.md), [`fhelium.values.plaintext`](fhelium/values/plaintext.md), and [`fhelium.values.keys`](fhelium/values/keys.md) | [Value model and identity](../concepts/ckks/value-model-and-identity.md) |
 | Persist a value | [`fhelium.serialization.value`](fhelium/serialization/value.md) | [Persistence and artifacts](../concepts/execution/serialization-and-artifacts.md) |
 | Compile, export, and load a callable | [`fhelium.compile`](fhelium/compile.md) | [Compiled execution](../concepts/execution/compiled-execution.md) |
-| Set the cache location, compile bypass, compile logging, compilation threads, launcher ranks, or source-build options | [Environment variables](environment-variables.md) and [`fhelium.knobs`](fhelium/knobs.md) | [Compile a callable](../how-to/compile-callable.md) |
+| Set the cache location, compile bypass, compile logging, compilation workers, launcher ranks, or source-build options | [Environment variables](environment-variables.md) and [`fhelium.knobs`](fhelium/knobs.md) | [Compile a callable](../how-to/compile-callable.md) |
 | Stream inputs or capture Eager code | [`fhelium.runtime.buffer`](fhelium/runtime/buffer.md) and [`fhelium.runtime.cuda_graph`](fhelium/runtime/cuda_graph.md) | [Value signatures and buffers](../concepts/execution/signatures-and-buffers.md) |
-| Inspect CPU/CUDA topology and current host/CUDA memory | [`fhelium.runtime.topology`](fhelium/runtime/topology.md) and [`fhelium.runtime.memory`](fhelium/runtime/memory.md) | [Inspect runtime, memory, and CUDA topology](../how-to/inspect-runtime-and-cuda.md) |
+| Inspect CPU/CUDA topology and current host/CUDA memory | [`fhelium.compile.target`](fhelium/compile/target.md) and [`fhelium.runtime.memory`](fhelium/runtime/memory.md) | [Inspect runtime, memory, and CUDA topology](../how-to/inspect-runtime-and-cuda.md) |
 | Manage local value placement, admission, lifetimes, plans, and deterministic automation | [`fhelium.residency.manager`](fhelium/residency/manager.md), [`model`](fhelium/residency/model.md), [`plan`](fhelium/residency/plan.md), [`request`](fhelium/residency/request.md), and [`controller`](fhelium/residency/controller.md) | [Residency lifetimes](../concepts/execution/residency-lifetimes.md) |
 | Capture MLIR modules, compose pass pipelines, and execute them | [`fhelium.compile`](fhelium/compile.md), [`fhelium.compile.mlir`](fhelium/compile/mlir.md), [`fhelium.ir.ckks_state`](fhelium/ir/ckks_state.md), and [`fhelium.backend`](fhelium/backend.md) | [Compiler IR](../concepts/compiler-ir.md) |
 | Coordinate processes and collectives | [`fhelium.distributed`](fhelium/distributed.md) | [SPMD model](../concepts/distributed/spmd-model.md) |
 | Inspect native-extension availability and ABI diagnostics | [`fhelium.native`](fhelium/native.md) | [Inspect runtime, memory, and CUDA topology](../how-to/inspect-runtime-and-cuda.md) |
-| Inspect CUDA devices and peer topology programmatically | [`fhelium.native.cuda`](fhelium/native/cuda.md) | [Inspect runtime, memory, and CUDA topology](../how-to/inspect-runtime-and-cuda.md) |
+| Inspect CUDA devices and peer topology programmatically | [`fhelium.native.runtime`](fhelium/native/runtime.md) | [Inspect runtime, memory, and CUDA topology](../how-to/inspect-runtime-and-cuda.md) |
 | Refresh ciphertexts by bootstrapping | [`fhelium.bootstrap`](fhelium/bootstrap.md) and [`fhelium.algorithms`](fhelium/algorithms.md) | [Bootstrapping semantics and range requirements](../concepts/ckks/composable-bootstrapping.md) |
-| Use experimental multiparty CKKS | [`fhelium.experimental.mpc`](fhelium/experimental/mpc.md) | [Multiparty supported security scope](../how-to/use-multiparty-ckks.md) |
 
 ## Generation rule
 

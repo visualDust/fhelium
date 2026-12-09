@@ -27,15 +27,15 @@ void check_hip_status(const hipError_t status,
               hipGetErrorString(status));
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename offsets_t>
 __global__ void fused_scalar_kernel(
-    HipTensorAccessor32<scalar_t, 3> d0,
-    HipTensorAccessor32<scalar_t, 3> d1,
-    HipTensorAccessor32<scalar_t, 3> d2,
-    const HipTensorAccessor32<scalar_t, 3> lhs0,
-    const HipTensorAccessor32<scalar_t, 3> lhs1,
-    const HipTensorAccessor32<scalar_t, 3> rhs0,
-    const HipTensorAccessor32<scalar_t, 3> rhs1,
+    RnsRowsAccessor32<scalar_t, offsets_t> d0,
+    RnsRowsAccessor32<scalar_t, offsets_t> d1,
+    RnsRowsAccessor32<scalar_t, offsets_t> d2,
+    const RnsRowsAccessor32<scalar_t, offsets_t> lhs0,
+    const RnsRowsAccessor32<scalar_t, offsets_t> lhs1,
+    const RnsRowsAccessor32<scalar_t, offsets_t> rhs0,
+    const RnsRowsAccessor32<scalar_t, offsets_t> rhs1,
     const HipTensorAccessor32<scalar_t, 2> params) {
   const int row = blockIdx.x;
   const int coefficient = blockIdx.y * blockDim.x + threadIdx.x;
@@ -73,15 +73,31 @@ void launch(const TwoComponentMultiplyInputs& inputs,
   const dim3 grid(inputs.lhs0.size(1),
                   (inputs.lhs0.size(2) + kHipBlockSize - 1) / kHipBlockSize,
                   inputs.lhs0.size(0));
-  fused_scalar_kernel<scalar_t><<<grid, kHipBlockSize, 0, stream>>>(
-      FHELIUM_HIP_ACCESSOR32(output.d0, scalar_t, 3),
-      FHELIUM_HIP_ACCESSOR32(output.d1, scalar_t, 3),
-      FHELIUM_HIP_ACCESSOR32(output.d2, scalar_t, 3),
-      FHELIUM_HIP_ACCESSOR32(inputs.lhs0, scalar_t, 3),
-      FHELIUM_HIP_ACCESSOR32(inputs.lhs1, scalar_t, 3),
-      FHELIUM_HIP_ACCESSOR32(inputs.rhs0, scalar_t, 3),
-      FHELIUM_HIP_ACCESSOR32(inputs.rhs1, scalar_t, 3),
-      FHELIUM_HIP_ACCESSOR32(params, scalar_t, 2));
+  dispatch_rns_rows32<scalar_t>(
+      [&](auto d0_view,
+          auto d1_view,
+          auto d2_view,
+          auto lhs0_view,
+          auto lhs1_view,
+          auto rhs0_view,
+          auto rhs1_view) {
+        fused_scalar_kernel<scalar_t><<<grid, kHipBlockSize, 0, stream>>>(
+            d0_view,
+            d1_view,
+            d2_view,
+            lhs0_view,
+            lhs1_view,
+            rhs0_view,
+            rhs1_view,
+            FHELIUM_HIP_ACCESSOR32(params, scalar_t, 2));
+      },
+      output.d0,
+      output.d1,
+      output.d2,
+      inputs.lhs0,
+      inputs.lhs1,
+      inputs.rhs0,
+      inputs.rhs1);
 }
 
 void multiply_two_component_out_hip(const torch::Tensor lhs_components,

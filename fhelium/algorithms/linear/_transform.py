@@ -85,7 +85,7 @@ class LinearTransform:
 
         `values` must have shape `[slot]`. The returned CPU `complex128`
         array has shape `[slot]`. This plaintext oracle does not encode, rescale,
-        consume depths, or model CKKS error.
+        consume levels, or model CKKS error.
         """
 
         source = _as_complex_numpy(values)

@@ -12,7 +12,7 @@ import argparse
 import torch
 from common import print_table, time_ms
 
-from fhelium import CkksConfig, Preset, compile as fc
+from fhelium import CkksParameters, Preset, compile as fc
 from fhelium.algorithms import linear
 from fhelium.eager import Engine
 from fhelium.values import Ciphertext, EvaluationKeySet, RelinearizationKey
@@ -74,8 +74,8 @@ def main() -> None:
     args = parser.parse_args()
     device = torch.device(args.device)
 
-    config = CkksConfig.parse(Preset.slots8192_scale40_depth7)
-    engine = Engine(config, rng_seed=24)
+    parameters = CkksParameters.parse(Preset.slots8192_scale40_levels7)
+    engine = Engine(parameters, rng_seed=24)
     secret_key = engine.create_secret_key(device=device)
     public_key = engine.create_public_key(secret_key, device=device)
     relinearization_key = engine.create_relinearization_key(
@@ -85,14 +85,16 @@ def main() -> None:
     size = args.size
     generator = torch.Generator().manual_seed(12)
     clear_x = 0.5 * torch.rand(size, generator=generator, dtype=torch.float64)
-    tiled_x = clear_x.repeat(config.num_slots // size).to(device)
+    tiled_x = clear_x.repeat(parameters.ring.num_slots // size).to(device)
     x = engine.encrypt_message(tiled_x, public_key, device=device)
 
     weights = [
         0.2 * torch.randn(size, size, generator=generator, dtype=torch.float64)
         for _ in range(2)
     ]
-    transforms = [dense_transform(w, config.num_slots) for w in weights]
+    transforms = [
+        dense_transform(w, parameters.ring.num_slots) for w in weights
+    ]
     steps = {
         step
         for transform in transforms
@@ -118,14 +120,16 @@ def main() -> None:
                 [
                     index,
                     gain,
-                    result.depth,
+                    engine.parameters.chain.level(result.prime_ids),
                     f"{result.scale:.6e}",
                     f"{error:.3e}",
                 ]
             )
-    print_table(["layer", "gain", "depth", "scale", "max abs error"], rows)
+    print_table(["layer", "gain", "level", "scale", "max abs error"], rows)
 
     layer = layers[0]
+    # Calls run in Eager mode until their specializations are compiled.
+    layer.forward.wait()
     steady, _ = time_ms(
         lambda: layer.forward(x, 1.0), warmup=3, runs=args.runs, device=device
     )

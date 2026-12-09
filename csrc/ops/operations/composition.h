@@ -3,6 +3,8 @@
 #include <ATen/core/Tensor.h>
 #include <fhelium/operation_tables.h>
 
+#include "../ntt/writeback.h"
+
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -18,6 +20,7 @@ enum class NttFamily { kIndexed, kCompact, kFixedRadix };
 
 struct NttPolicy {
   NttFamily family;
+  ntt::ForwardWriteback forward_writeback = nullptr;
 };
 
 // Resolves an FHElium NTT backend name.
@@ -135,12 +138,15 @@ at::Tensor portable_crt_basis_extend(
     const std::optional<at::Tensor>& target_offsets);
 
 // Lifts one digit by the selected modup method (exact, crt, normalized_crt).
+// With `skip_source_rows`, a CRT lift into a defined `out` may leave the
+// digit's own rows unwritten.
 at::Tensor lift_key_switch_digit(const at::Tensor& source,
                                  const KeySwitchTables& tables,
                                  std::string_view basis_conversion,
                                  int64_t digit_index,
                                  const DigitSpan& span,
                                  const at::Tensor& out,
-                                 const at::Tensor& scratch);
+                                 const at::Tensor& scratch,
+                                 bool skip_source_rows = false);
 
 }  // namespace fhelium::detail_operations

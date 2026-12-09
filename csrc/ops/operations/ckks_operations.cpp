@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "../common/backend_dispatch.h"
 #include "../common/overlap.h"
 #include "../common/workspace.h"
 #include "composition.h"
@@ -244,8 +245,8 @@ at::Tensor accumulate_rotations(const at::Tensor& prepared,
   }
   // The grouped product kernel overwrites every accumulator and reads the
   // digits once for all rotations; the per-digit path accumulates into zeros.
-  const bool grouped =
-      prototype.is_cuda() && ordered && options.key_q_rows.empty();
+  const bool grouped = fhelium::detail::on_gpu(prototype) && ordered &&
+                       options.key_q_rows.empty();
   at::Tensor accumulators;
   if (buffer.defined()) {
     accumulators = buffer;
@@ -498,14 +499,20 @@ at::Tensor rotate_hoisted_into(const at::Tensor& c0,
 namespace {
 
 // key_switch_products; defined `digit` and `scratch` hold each lifted digit
-// and its exact-lift scratch.
-at::Tensor key_switch_products_into(const at::Tensor& component,
-                                    const at::Tensor& key,
-                                    const KeySwitchTables& tables,
-                                    const KeySwitchOptions& options,
-                                    at::Tensor result,
-                                    const at::Tensor& digit = at::Tensor(),
-                                    const at::Tensor& scratch = at::Tensor()) {
+// and its exact-lift scratch. A defined `component_ntt` holds the NTT-domain
+// Montgomery rows of `component`, permuted by `component_indices` when
+// supplied; the extended digit equals them on its own rows, so the fused
+// compact path multiplies those rows directly and transforms the other rows.
+at::Tensor key_switch_products_into(
+    const at::Tensor& component,
+    const at::Tensor& key,
+    const KeySwitchTables& tables,
+    const KeySwitchOptions& options,
+    at::Tensor result,
+    const at::Tensor& digit = at::Tensor(),
+    const at::Tensor& scratch = at::Tensor(),
+    const at::Tensor& component_ntt = at::Tensor(),
+    const std::optional<at::Tensor>& component_indices = std::nullopt) {
   const auto policy = detail_operations::ntt_policy(options.ntt_backend);
   const auto spans = detail_operations::digit_spans(options.digits);
   TORCH_CHECK_VALUE(!spans.empty(),
@@ -513,6 +520,11 @@ at::Tensor key_switch_products_into(const at::Tensor& component,
   const auto& parameters = tables.qp_parameters;
   for (size_t index = 0; index < spans.size(); ++index) {
     const auto& span = spans[index];
+    const auto seed = key_seed(options, 0, span.key_digit);
+    const bool fused = policy.family == NttFamily::kCompact &&
+                       options.key_q_rows.empty() && !seed.has_value();
+    const auto width =
+        fused && component_ntt.defined() ? span.stop - span.start : 0;
     auto lifted =
         detail_operations::lift_key_switch_digit(component,
                                                  tables,
@@ -520,7 +532,8 @@ at::Tensor key_switch_products_into(const at::Tensor& component,
                                                  static_cast<int64_t>(index),
                                                  span,
                                                  digit,
-                                                 scratch);
+                                                 scratch,
+                                                 width > 0 && digit.defined());
     if (!result.defined()) {
       auto shape = lifted.sizes().vec();
       shape.insert(shape.begin(), 2);
@@ -529,9 +542,20 @@ at::Tensor key_switch_products_into(const at::Tensor& component,
     auto accumulator0 = result.select(0, 0);
     auto accumulator1 = result.select(0, 1);
     const auto key_digit = key.select(0, span.key_digit);
-    const auto seed = key_seed(options, 0, span.key_digit);
-    if (policy.family == NttFamily::kCompact && options.key_q_rows.empty() &&
-        !seed.has_value()) {
+    if (fused) {
+      if (width > 0) {
+        auto source0 = accumulator0.narrow(-2, span.start, width);
+        auto source1 = accumulator1.narrow(-2, span.start, width);
+        keyswitch_accumulate_digit_products_(
+            source0,
+            source1,
+            component_ntt.narrow(-2, span.start, width),
+            key_digit,
+            parameters.narrow(1, span.start, width),
+            options.key_row_start + span.start,
+            -1,
+            component_indices);
+      }
       ntt::forward_ntt_montgomery_compact_keyswitch_accumulate_(
           lifted,
           tables.qp_forward.schedule[0],
@@ -540,7 +564,9 @@ at::Tensor key_switch_products_into(const at::Tensor& component,
           accumulator0,
           accumulator1,
           options.key_row_start,
-          options.key_p_row_start);
+          options.key_p_row_start,
+          span.start,
+          width);
     } else {
       ntt::transform_(
           lifted, tables.qp_forward, options.ntt_backend, "forward_montgomery");
@@ -712,7 +738,8 @@ at::Tensor relinearize_into(const at::Tensor& source,
                            options,
                            products,
                            temporary(plan.digit),
-                           lift_scratch(view(plan.scratch), source, tables));
+                           lift_scratch(view(plan.scratch), source, tables),
+                           source.select(0, 2));
   const auto moddown = view(plan.moddown);
   if (rescale.has_value()) {
     if (out.defined()) {
@@ -1024,8 +1051,15 @@ void rotation_sum_add_into(at::Tensor& ordinary,
                     tables.q_inverse,
                     options.ntt_backend,
                     "inverse_to_standard");
-    key_switch_products_into(
-        component, *key, tables, options, products, digit, scratch);
+    key_switch_products_into(component,
+                             *key,
+                             tables,
+                             options,
+                             products,
+                             digit,
+                             scratch,
+                             source.select(0, 1),
+                             indices);
     auto ordinary0 = ordinary.select(0, 0);
     add_ntt_galois_automorphism_(
         ordinary0, source.select(0, 0), indices, q_parameters);
@@ -1314,11 +1348,11 @@ at::Tensor grouped_rotation_weighted_sum_into(
   if (out.defined()) {
     auto target = out;
     rns::montgomery_weighted_sums_out(
-        babies, plaintexts, group_count, tables.q_parameters, target);
+        babies, plaintexts, {}, {}, group_count, tables.q_parameters, target);
     return target;
   }
   return rns::montgomery_weighted_sums(
-      babies, plaintexts, group_count, tables.q_parameters);
+      babies, plaintexts, {}, {}, group_count, tables.q_parameters);
 }
 
 }  // namespace

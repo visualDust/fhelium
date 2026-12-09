@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "../common/overlap.h"
+#include "../common/rns_broadcast.h"
 #include "composition.h"
 
 namespace fhelium::ckks {
@@ -154,6 +155,18 @@ void check_ciphertext_out(const at::Tensor& out,
                     "device that is the ciphertext or disjoint from it");
 }
 
+// The ciphertext [component, *batch, limb, N] expanded to the batch shape to
+// which its batch and the plaintext batch broadcast.
+at::Tensor broadcast_ciphertext(const at::Tensor& ciphertext,
+                                const at::Tensor& plaintext,
+                                const char* operation) {
+  return fhelium::detail::expand_rns_batch(
+      ciphertext,
+      1,
+      fhelium::detail::broadcast_rns_batch(
+          ciphertext, 1, plaintext, 0, operation));
+}
+
 // Copies the components after component zero when `out` is a separate
 // Tensor.
 void copy_trailing_components(const at::Tensor& ciphertext, at::Tensor& out) {
@@ -205,7 +218,9 @@ void add_compressed_plaintext_out(const at::Tensor& ciphertext,
                                   std::string_view layout,
                                   std::string_view polynomial_domain,
                                   at::Tensor& out) {
-  check_ciphertext_out(out, ciphertext, "add_compressed_plaintext_out");
+  const auto source = broadcast_ciphertext(
+      ciphertext, compressed, "add_compressed_plaintext_out");
+  check_ciphertext_out(out, source, "add_compressed_plaintext_out");
   auto plaintext = compressed;
   auto implicit_rows = implicit;
   if (polynomial_domain == "ntt") {
@@ -216,8 +231,8 @@ void add_compressed_plaintext_out(const at::Tensor& ciphertext,
       rns::to_montgomery_(*implicit_rows, parameters);
     }
   }
-  copy_trailing_components(ciphertext, out);
-  const auto component = ciphertext.select(0, 0);
+  copy_trailing_components(source, out);
+  const auto component = source.select(0, 0);
   auto target = out.select(0, 0);
   if (layout == "cyclic") {
     add_cyclic_compressed_plaintext_component_out(
@@ -226,12 +241,8 @@ void add_compressed_plaintext_out(const at::Tensor& ciphertext,
     add_contiguous_compressed_plaintext_component_out(
         component, plaintext, parameters, target);
   } else if (layout == "strided_sparse" && implicit_rows.has_value()) {
-    auto rows = implicit_rows->squeeze(-1);
-    if (rows.device().is_cpu()) {
-      rows = rows.reshape({-1, rows.size(-1)}).contiguous();
-    }
     add_strided_plaintext_component_out(
-        component, plaintext, rows, parameters, target);
+        component, plaintext, implicit_rows->squeeze(-1), parameters, target);
   } else {
     TORCH_CHECK_VALUE(false,
                       "Compressed addition requires a supported layout and "
@@ -245,7 +256,9 @@ at::Tensor add_compressed_plaintext(const at::Tensor& ciphertext,
                                     const at::Tensor& parameters,
                                     std::string_view layout,
                                     std::string_view polynomial_domain) {
-  auto out = at::empty_like(ciphertext);
+  auto out = at::empty_like(
+      broadcast_ciphertext(ciphertext, compressed, "add_compressed_plaintext"),
+      at::MemoryFormat::Contiguous);
   add_compressed_plaintext_out(ciphertext,
                                compressed,
                                implicit,
@@ -279,24 +292,13 @@ void multiply_compressed_plaintext_out(
     const at::Tensor& parameters,
     std::string_view layout,
     at::Tensor& out) {
-  check_ciphertext_out(out, ciphertext, "multiply_compressed_plaintext_out");
-  int64_t leading = 1;
-  for (int64_t i = 0; i + 2 < compressed.dim(); ++i) {
-    leading *= compressed.size(i);
-  }
-  if (leading == 1) {
-    multiply_compressed_component(
-        ciphertext, compressed, implicit, parameters, layout, out);
-    return;
-  }
-  for (int64_t component = 0; component < ciphertext.size(0); ++component) {
-    multiply_compressed_component(ciphertext.select(0, component),
-                                  compressed,
-                                  implicit,
-                                  parameters,
-                                  layout,
-                                  out.select(0, component));
-  }
+  // After expansion, the plaintext batch right-aligns with the ciphertext
+  // batch and broadcasts over the component axis.
+  const auto source = broadcast_ciphertext(
+      ciphertext, compressed, "multiply_compressed_plaintext_out");
+  check_ciphertext_out(out, source, "multiply_compressed_plaintext_out");
+  multiply_compressed_component(
+      source, compressed, implicit, parameters, layout, out);
 }
 
 at::Tensor multiply_compressed_plaintext(
@@ -305,7 +307,10 @@ at::Tensor multiply_compressed_plaintext(
     const std::optional<at::Tensor>& implicit,
     const at::Tensor& parameters,
     std::string_view layout) {
-  auto out = at::empty_like(ciphertext);
+  auto out = at::empty_like(
+      broadcast_ciphertext(
+          ciphertext, compressed, "multiply_compressed_plaintext"),
+      at::MemoryFormat::Contiguous);
   multiply_compressed_plaintext_out(
       ciphertext, compressed, implicit, parameters, layout, out);
   return out;
@@ -364,7 +369,8 @@ at::Tensor encode(const at::Tensor& message,
                   const at::Tensor& pre,
                   const at::Tensor& twister,
                   at::Tensor& seed,
-                  double scale) {
+                  double scale,
+                  double coefficient_bound) {
   const auto slots = pre.numel();
   const auto full =
       message.dim() == 0 ? message.expand({slots}).contiguous() : message;
@@ -379,14 +385,15 @@ at::Tensor encode(const at::Tensor& message,
           : full;
   const auto coefficients = inverse_embed_slots(padded, pre, twister);
   const auto scaled = coefficients * scale;
-  // Rounded coefficients are stored as int64.
+  // A NaN magnitude fails the comparison.
   const auto magnitude = at::abs(scaled).max().item<double>();
-  TORCH_CHECK_VALUE(magnitude < 0x1p63,
+  TORCH_CHECK_VALUE(magnitude < coefficient_bound,
                     "Encoded coefficient magnitude ",
                     magnitude,
                     " at scale ",
                     scale,
-                    " reaches the signed 64-bit integer range 2^63");
+                    " is not below the coefficient bound ",
+                    coefficient_bound);
   return stochastic_round(scaled, seed);
 }
 
@@ -456,8 +463,12 @@ at::Tensor encrypt(const at::Tensor& coefficients,
     advance(stream);
     return out;
   };
-  const auto plaintext = rns::lift_integer_coefficients(
-      coefficients + sample(std::nullopt), parameters.select(0, 0));
+  // The plaintext error is added to the residues, so large float64
+  // coefficients receive it without binary64 rounding.
+  auto plaintext =
+      rns::lift_integer_coefficients(coefficients, parameters.select(0, 0));
+  random::add_discrete_gaussian_(plaintext, stream, cdt_table, parameters);
+  advance(stream);
   const auto keys = public_key.narrow(1, key_row_start, parameters.size(1));
   auto v = random::sample_ternary(stream, shape, 0.5, parameters);
   advance(stream);

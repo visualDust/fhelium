@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 import torch
 
+from fhelium import Ring, assemble_chain
 from fhelium import (
     Preset,
 )
@@ -18,7 +19,7 @@ from fhelium.values import Ciphertext, RelinearizationKey
 
 
 def test_eager_factories_follow_torch_default_device() -> None:
-    engine = Engine(Preset.slots8192_scale40_depth7)
+    engine = Engine(Preset.slots8192_scale40_levels7)
 
     encoded = engine.encode([0.125])
     secret_key = engine.create_secret_key()
@@ -33,7 +34,7 @@ def test_first_device_use_shares_one_serial_random_stream_across_threads() -> (
     None
 ):
     engine = Engine(
-        Preset.slots8192_scale40_depth7,
+        Preset.slots8192_scale40_levels7,
         rng_seed=47,
         rng_nonce=19,
     )
@@ -47,7 +48,7 @@ def test_first_device_use_shares_one_serial_random_stream_across_threads() -> (
 
 @pytest.mark.gpu
 def test_eager_boundary_device_selection_is_caller_controlled() -> None:
-    engine = Engine(Preset.slots8192_scale40_depth7)
+    engine = Engine(Preset.slots8192_scale40_levels7)
     message = torch.tensor([0.03125], dtype=torch.float64)
     secret_key = engine.create_secret_key()
     public_key = engine.create_public_key(secret_key)
@@ -79,7 +80,7 @@ def test_eager_boundary_device_selection_is_caller_controlled() -> None:
 @pytest.mark.gpu
 def test_eager_automatic_key_replication_is_opt_in() -> None:
     engine = Engine(
-        Preset.slots8192_scale40_depth7,
+        Preset.slots8192_scale40_levels7,
         allow_automatic_key_replication=True,
     )
     secret_key = engine.create_secret_key(device="cpu")
@@ -102,7 +103,7 @@ def test_eager_automatic_key_replication_is_opt_in() -> None:
 
 
 def test_eager_key_lifecycle_controls_dependent_operations() -> None:
-    preset = Preset.slots8192_scale40_depth7
+    preset = Preset.slots8192_scale40_levels7
     engine = Engine(preset, rng_seed=41, rng_nonce=13)
     runtime = Engine(
         preset,
@@ -131,7 +132,7 @@ def test_eager_key_lifecycle_controls_dependent_operations() -> None:
 
 
 def test_eager_repeated_calls_and_mutated_key_binding_behavior() -> None:
-    preset = Preset.slots8192_scale40_depth7
+    preset = Preset.slots8192_scale40_levels7
     engine = Engine(preset, rng_seed=43, rng_nonce=17)
     runtime = Engine(preset)
     ciphertext = engine.encrypt_message(
@@ -172,31 +173,35 @@ def test_eager_repeated_calls_and_mutated_key_binding_behavior() -> None:
 def test_eager_boundary_calls_reuse_dynamic_state_and_release_replaced_key() -> (
     None
 ):
-    runtime = Engine(Preset.slots8192_scale40_depth7)
+    runtime = Engine(Preset.slots8192_scale40_levels7)
     message = torch.zeros(runtime.num_slots, dtype=torch.float64)
-    depth_zero = runtime.encode(message, depth=0)
-    depth_one = runtime.encode(message, depth=1)
-    assert depth_zero.depth == 0
-    assert depth_one.depth == 1
+    consumed_levels_zero = runtime.encode(
+        message, basis=runtime.parameters.chain[-1]
+    )
+    consumed_levels_one = runtime.encode(
+        message, basis=runtime.parameters.chain[-2]
+    )
+    assert consumed_levels_zero.prime_ids == runtime.parameters.chain[-1]
+    assert consumed_levels_one.prime_ids == runtime.parameters.chain[-2]
 
     secret = runtime.create_secret_key()
     first_key = runtime.create_public_key(secret)
-    runtime.encrypt(depth_zero, first_key)
+    runtime.encrypt(consumed_levels_zero, first_key)
     first_key_reference = weakref.ref(first_key)
     second_key = runtime.create_public_key(secret)
-    runtime.encrypt(depth_zero, second_key)
+    runtime.encrypt(consumed_levels_zero, second_key)
     del first_key
     gc.collect()
     assert first_key_reference() is None
 
 
 def test_eager_metadata_operations_preserve_payload_and_update_state() -> None:
-    runtime = Engine(Preset.slots8192_scale40_depth7)
+    runtime = Engine(Preset.slots8192_scale40_levels7)
     ciphertext = runtime.encrypt_message(
         torch.full((runtime.num_slots,), 0.01, dtype=torch.float64)
     )
-    switched = runtime.mod_switch_to_next_depth(ciphertext)
-    rows = list(runtime.config.q_prime_ids(1))
+    switched = runtime.mod_switch(ciphertext, runtime.parameters.chain[-2])
+    rows = list(runtime.parameters.chain[-2])
     assert torch.equal(switched.data, ciphertext.data[..., rows, :])
 
     reinterpreted = runtime.reinterpret_at_scale(
@@ -210,22 +215,24 @@ def test_eager_metadata_operations_preserve_payload_and_update_state() -> None:
 def test_eager_limb_arithmetic_uses_declared_prime_rows(device: str) -> None:
     if device.startswith("cuda") and not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
-    engine = Engine(Preset.slots8192_scale40_depth7)
+    engine = Engine(Preset.slots8192_scale40_levels7)
     moduli = torch.tensor(
-        engine.config.q_moduli, dtype=torch.int64, device=device
+        engine.parameters.moduli_of(engine.parameters.chain[-1]),
+        dtype=torch.int64,
+        device=device,
     )
     data = (
         moduli.view(1, -1, 1)
         - torch.randint(
             1,
             65536,
-            (2, len(moduli), engine.config.N),
+            (2, len(moduli), engine.parameters.ring.N),
             dtype=torch.int64,
             device=device,
         )
     ).to(engine.dtype)
     source = Ciphertext(
-        data=data, depth=0, scale=2.0**40, prime_ids=tuple(range(len(moduli)))
+        data=data, scale=2.0**40, prime_ids=tuple(range(len(moduli)))
     )
 
     def evaluate(value: Ciphertext) -> Ciphertext:
@@ -252,27 +259,24 @@ def test_eager_limb_arithmetic_uses_declared_prime_rows(device: str) -> None:
 def test_secret_key_weight_and_basis_conversion(device):
     if device.startswith("cuda") and not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
-    from fhelium import CkksConfig
+    from fhelium import CkksParameters
 
-    config = CkksConfig.suffix_chain(
-        logN=8,
-        q_depth_groups=((254279681, 253493249), (205651969, 204865537)),
-        p_moduli=(257949697, 258605057),
+    parameters = CkksParameters.suffix_chain(
+        ring=Ring(logN=8, enforce_security_budget=False),
+        groups=((254279681, 253493249), (205651969, 204865537)),
+        auxiliary=(257949697, 258605057),
         scale=2.0**40,
-        galois_generator=5,
-        enforce_security_budget=False,
     )
-    target = CkksConfig.catalog_suffix_chain(
-        logN=8,
-        scale_bits=40,
-        depth=2,
-        p_count=1,
-        catalog_logN=14,
-        galois_generator=5,
-        enforce_security_budget=False,
+    target = assemble_chain(
+        ring=Ring(logN=8, enforce_security_budget=False),
+        rescales=(40,) * 2,
+        terminal=40,
+        auxiliary=(1, 60),
+        scale=2.0**40,
+        prime_logN=14,
     )
-    engine, other = Engine(config, rng_seed=327), Engine(target)
-    for weight in (0, 32, config.N):
+    engine, other = Engine(parameters, rng_seed=327), Engine(target)
+    for weight in (None, 0, 32, parameters.ring.N):
         key = engine.create_secret_key(hamming_weight=weight, device=device)
         from fhelium.backend.ntt import NttContext
 
@@ -281,16 +285,29 @@ def test_secret_key_weight_and_basis_conversion(device):
             coefficients, include_p=True
         )
         row = coefficients[0]
-        assert int((row != 0).sum()) == weight
+        if weight is not None:
+            assert int((row != 0).sum()) == weight
+        assert key.distribution == {
+            "name": "uniform_ternary" if weight is None else "sparse_ternary",
+            "hamming_weight": weight,
+        }
+        if weight == 32:
+            destination = engine.create_secret_key(device=device)
+            switched = engine.create_key_switch_key(key, destination)
+            assert switched.distribution == destination.distribution
         assert bool(
-            ((row == 0) | (row == 1) | (row == config.q_moduli[0] - 1)).all()
+            (
+                (row == 0)
+                | (row == 1)
+                | (row == parameters.moduli_of(parameters.chain[-1])[0] - 1)
+            ).all()
         )
         converted = engine.convert_secret_key(key, target, dtype=torch.int64)
         returned = other.convert_secret_key(
-            converted, config, dtype=torch.int32
+            converted, parameters, dtype=torch.int32
         )
         moduli = torch.tensor(
-            config.moduli, dtype=torch.int64, device=device
+            parameters.primes, dtype=torch.int64, device=device
         ).view(-1, 1)
         torch.testing.assert_close(
             returned.data.to(torch.int64) % moduli,

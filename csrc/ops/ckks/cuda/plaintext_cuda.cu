@@ -18,8 +18,8 @@ namespace {
 // [parameter, limb] in the same prime_ids order. The kernel computes
 // $c'_{0,i}=c_{0,i}+p_i\bmod q_i$ and returns standard residues in [0, q_i).
 // The output is the ciphertext component itself or storage-disjoint from it.
-// Plaintext/tables are read-only. Only a genuinely unbatched plaintext may
-// broadcast across public batch; limb/coefficient axes never broadcast.
+// Plaintext/tables are read-only. Operands share one batch shape in which
+// repeated batch axes have stride zero; limb/coefficient axes never broadcast.
 
 template <typename scalar_t>
 __device__ __forceinline__ scalar_t
@@ -46,71 +46,64 @@ add_prepared_plaintext_residue(scalar_t ciphertext_value,
 }
 
 // Add one operation-ready coefficient-domain plaintext to a ciphertext
-// component. The plaintext may either match the ciphertext's batch or be
-// the unique allowed broadcast case: one genuinely unbatched RNS plaintext.
-template <typename scalar_t>
+// component; the plaintext rows repeat along broadcast batch axes.
+template <typename scalar_t, typename offsets_t>
 __global__ void ckks_add_prepared_plaintext_component_kernel(
-    CudaTensorAccessor32<scalar_t, 3> out,
-    const CudaTensorAccessor32<scalar_t, 3> ciphertext,
-    const CudaTensorAccessor32<scalar_t, 3> plaintext,
+    RnsRowsAccessor32<scalar_t, offsets_t> out,
+    const RnsRowsAccessor32<scalar_t, offsets_t> ciphertext,
+    const RnsRowsAccessor32<scalar_t, offsets_t> plaintext,
     const CudaTensorAccessor32<scalar_t, 2> params) {
-  const int row = blockIdx.x;
+  const int row = blockIdx.z;
   const int coefficient = blockIdx.y * blockDim.x + threadIdx.x;
-  const int batch = blockIdx.z;
+  const int batch = blockIdx.x;
   if (coefficient >= ciphertext.size(2)) return;
-  const int plaintext_batch =
-      plaintext.size(0) == ciphertext.size(0) ? batch : 0;
 
-  out[batch][row][coefficient] = add_prepared_plaintext_residue(
-      ciphertext[batch][row][coefficient],
-      plaintext[plaintext_batch][row][coefficient],
-      params,
-      row);
+  out[batch][row][coefficient] =
+      add_prepared_plaintext_residue(ciphertext[batch][row][coefficient],
+                                     plaintext[batch][row][coefficient],
+                                     params,
+                                     row);
 }
 
-template <typename scalar_t, RepetitionLayout layout>
+template <typename scalar_t, RepetitionLayout layout, typename offsets_t>
 __global__ void ckks_add_compressed_plaintext_component_kernel(
-    CudaTensorAccessor32<scalar_t, 3> out,
-    const CudaTensorAccessor32<scalar_t, 3> ciphertext,
-    const CudaTensorAccessor32<scalar_t, 3> compressed_plaintext,
+    RnsRowsAccessor32<scalar_t, offsets_t> out,
+    const RnsRowsAccessor32<scalar_t, offsets_t> ciphertext,
+    const RnsRowsAccessor32<scalar_t, offsets_t> compressed_plaintext,
     const CudaTensorAccessor32<scalar_t, 2> params,
     int unique_mask,
     int repeat_shift) {
-  const int row = blockIdx.x;
+  const int row = blockIdx.z;
   const int coefficient = blockIdx.y * blockDim.x + threadIdx.x;
-  const int batch = blockIdx.z;
+  const int batch = blockIdx.x;
   if (coefficient >= ciphertext.size(2)) return;
-  const int plaintext_batch =
-      compressed_plaintext.size(0) == ciphertext.size(0) ? batch : 0;
   const int plaintext_index =
       repeated_rhs_index<layout>(coefficient, unique_mask, repeat_shift);
 
   out[batch][row][coefficient] = add_prepared_plaintext_residue(
       ciphertext[batch][row][coefficient],
-      compressed_plaintext[plaintext_batch][row][plaintext_index],
+      compressed_plaintext[batch][row][plaintext_index],
       params,
       row);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename offsets_t>
 __global__ void ckks_add_strided_plaintext_component_kernel(
-    CudaTensorAccessor32<scalar_t, 3> out,
-    const CudaTensorAccessor32<scalar_t, 3> ciphertext,
-    const CudaTensorAccessor32<scalar_t, 3> strided_plaintext,
-    const CudaTensorAccessor32<scalar_t, 2> implicit_plaintext,
+    RnsRowsAccessor32<scalar_t, offsets_t> out,
+    const RnsRowsAccessor32<scalar_t, offsets_t> ciphertext,
+    const RnsRowsAccessor32<scalar_t, offsets_t> strided_plaintext,
+    const RnsRowsAccessor32<scalar_t, offsets_t> implicit_plaintext,
     const CudaTensorAccessor32<scalar_t, 2> params,
     int support_mask,
     int support_shift) {
-  const int row = blockIdx.x;
+  const int row = blockIdx.z;
   const int coefficient = blockIdx.y * blockDim.x + threadIdx.x;
-  const int batch = blockIdx.z;
+  const int batch = blockIdx.x;
   if (coefficient >= ciphertext.size(2)) return;
-  const int plaintext_batch =
-      strided_plaintext.size(0) == ciphertext.size(0) ? batch : 0;
-  scalar_t plaintext_value = implicit_plaintext[plaintext_batch][row];
+  scalar_t plaintext_value = implicit_plaintext[batch][row][0];
   if ((coefficient & support_mask) == 0) {
     plaintext_value =
-        strided_plaintext[plaintext_batch][row][coefficient >> support_shift];
+        strided_plaintext[batch][row][coefficient >> support_shift];
   }
   out[batch][row][coefficient] = add_prepared_plaintext_residue(
       ciphertext[batch][row][coefficient], plaintext_value, params, row);
@@ -118,31 +111,48 @@ __global__ void ckks_add_strided_plaintext_component_kernel(
 
 template <typename scalar_t>
 void launch_ckks_add_prepared_plaintext_component_cuda(
-    torch::Tensor out,
-    const torch::Tensor ciphertext,
-    const torch::Tensor plaintext,
+    const RnsRows& out,
+    const RnsRows& ciphertext,
+    const RnsRows& plaintext,
     const torch::Tensor params) {
   const int device = ciphertext.device().index();
-  cudaSetDevice(device);
+  fhelium::gpu::set_device(device);
   auto stream = at::cuda::getCurrentCUDAStream(device);
-  dim3 grid(ciphertext.size(1),
-            (ciphertext.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-            ciphertext.size(0));
-  ckks_add_prepared_plaintext_component_kernel<scalar_t>
-      <<<grid, kCudaBlockSize, 0, stream>>>(
-          FHELIUM_CUDA_ACCESSOR32(out, scalar_t, 3),
-          FHELIUM_CUDA_ACCESSOR32(ciphertext, scalar_t, 3),
-          FHELIUM_CUDA_ACCESSOR32(plaintext, scalar_t, 3),
-          FHELIUM_CUDA_ACCESSOR32(params, scalar_t, 2));
+  const fhelium::work::Planes planes{
+      ciphertext.size(0), ciphertext.size(1), ciphertext.size(2)};
+  dispatch_rns_rows32<scalar_t>(
+      [&](auto out_view, auto ciphertext_view, auto plaintext_view) {
+        fhelium_launch(
+            ckks_add_prepared_plaintext_component_kernel<
+                scalar_t,
+                decltype(out_view.offsets)>,
+            fhelium::work::tiled(planes),
+            stream,
+            [&](fhelium::describe::Work& work) {
+              const fhelium::describe::Operands operands{
+                  ciphertext.tensor, out.tensor, plaintext.tensor};
+              work.add(
+                  fhelium::work::add_plaintext(1, planes, operands.bytes()),
+                  operands);
+            },
+            out_view,
+            ciphertext_view,
+            plaintext_view,
+            FHELIUM_CUDA_ACCESSOR32(params, scalar_t, 2));
+      },
+      out,
+      ciphertext,
+      plaintext);
 }
 
-void validate_add_prepared_plaintext(const torch::Tensor& ciphertext,
-                                     const torch::Tensor& plaintext,
+void validate_add_prepared_plaintext(const RnsRows& ciphertext,
+                                     const RnsRows& plaintext,
+                                     const RnsRows& out,
                                      const torch::Tensor& params) {
-  check_rns_binary_3d(
-      ciphertext, plaintext, "ckks_add_prepared_plaintext_component", true);
-  check_rns_parameter_rows(
-      ciphertext, params, "ckks_add_prepared_plaintext_component");
+  constexpr const char* operation = "ckks_add_prepared_plaintext_component";
+  check_rns_rows_binary(ciphertext, plaintext, operation);
+  check_rns_rows_binary(ciphertext, out, operation);
+  check_rns_rows_parameters(ciphertext, params, operation);
 }
 
 void ckks_add_prepared_plaintext_component_out_cuda(
@@ -151,11 +161,12 @@ void ckks_add_prepared_plaintext_component_out_cuda(
     const torch::Tensor rns_params,
     torch::Tensor out) {
   const auto ciphertext_rows =
-      view_rns_batch_3d(ciphertext_component, "ciphertext_component");
+      view_rns_rows(ciphertext_component, "ciphertext_component");
   const auto plaintext_rows =
-      view_rns_batch_3d(prepared_plaintext, "prepared_plaintext");
-  auto out_rows = view_rns_batch_3d(out, "out");
-  validate_add_prepared_plaintext(ciphertext_rows, plaintext_rows, rns_params);
+      view_rns_rows(prepared_plaintext, "prepared_plaintext");
+  const auto out_rows = view_rns_rows(out, "out");
+  validate_add_prepared_plaintext(
+      ciphertext_rows, plaintext_rows, out_rows, rns_params);
   AT_DISPATCH_INTEGRAL_TYPES(
       ciphertext_component.scalar_type(),
       "ckks_add_prepared_plaintext_component",
@@ -165,39 +176,56 @@ void ckks_add_prepared_plaintext_component_out_cuda(
       });
 }
 
-void validate_add_compressed_plaintext(
-    const torch::Tensor& ciphertext,
-    const torch::Tensor& compressed_plaintext,
-    const torch::Tensor& params,
-    const char* operation_name) {
-  check_compressed_rns_binary_3d(
-      ciphertext, compressed_plaintext, operation_name);
-  check_rns_parameter_rows(ciphertext, params, operation_name);
+void validate_add_compressed_plaintext(const RnsRows& ciphertext,
+                                       const RnsRows& compressed_plaintext,
+                                       const RnsRows& out,
+                                       const torch::Tensor& params,
+                                       const char* operation_name) {
+  check_rns_rows_binary(ciphertext, compressed_plaintext, operation_name, true);
+  check_rns_rows_binary(ciphertext, out, operation_name);
+  check_rns_rows_parameters(ciphertext, params, operation_name);
 }
 
 template <typename scalar_t, RepetitionLayout layout>
 void launch_ckks_add_compressed_plaintext_component_cuda(
-    torch::Tensor out,
-    const torch::Tensor ciphertext,
-    const torch::Tensor compressed_plaintext,
+    const RnsRows& out,
+    const RnsRows& ciphertext,
+    const RnsRows& compressed_plaintext,
     const torch::Tensor params) {
   const int device = ciphertext.device().index();
-  cudaSetDevice(device);
+  fhelium::gpu::set_device(device);
   auto stream = at::cuda::getCurrentCUDAStream(device);
-  dim3 grid(ciphertext.size(1),
-            (ciphertext.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-            ciphertext.size(0));
+  const fhelium::work::Planes planes{
+      ciphertext.size(0), ciphertext.size(1), ciphertext.size(2)};
   const int unique_mask = compressed_plaintext.size(2) - 1;
   const int repeat_shift =
       compressed_repeat_shift(ciphertext.size(2), compressed_plaintext.size(2));
-  ckks_add_compressed_plaintext_component_kernel<scalar_t, layout>
-      <<<grid, kCudaBlockSize, 0, stream>>>(
-          FHELIUM_CUDA_ACCESSOR32(out, scalar_t, 3),
-          FHELIUM_CUDA_ACCESSOR32(ciphertext, scalar_t, 3),
-          FHELIUM_CUDA_ACCESSOR32(compressed_plaintext, scalar_t, 3),
-          FHELIUM_CUDA_ACCESSOR32(params, scalar_t, 2),
-          unique_mask,
-          repeat_shift);
+  dispatch_rns_rows32<scalar_t>(
+      [&](auto out_view, auto ciphertext_view, auto compressed_plaintext_view) {
+        fhelium_launch(
+            ckks_add_compressed_plaintext_component_kernel<
+                scalar_t,
+                layout,
+                decltype(out_view.offsets)>,
+            fhelium::work::tiled(planes),
+            stream,
+            [&](fhelium::describe::Work& work) {
+              const fhelium::describe::Operands operands{
+                  ciphertext.tensor, out.tensor, compressed_plaintext.tensor};
+              work.add(
+                  fhelium::work::add_plaintext(1, planes, operands.bytes()),
+                  operands);
+            },
+            out_view,
+            ciphertext_view,
+            compressed_plaintext_view,
+            FHELIUM_CUDA_ACCESSOR32(params, scalar_t, 2),
+            unique_mask,
+            repeat_shift);
+      },
+      out,
+      ciphertext,
+      compressed_plaintext);
 }
 
 template <RepetitionLayout layout>
@@ -208,12 +236,12 @@ void add_compressed_plaintext_component_out(
     torch::Tensor out,
     const char* operation_name) {
   const auto ciphertext_rows =
-      view_rns_batch_3d(ciphertext_component, "ciphertext_component");
+      view_rns_rows(ciphertext_component, "ciphertext_component");
   const auto plaintext_rows =
-      view_rns_batch_3d(compressed_plaintext, "compressed_plaintext");
-  auto out_rows = view_rns_batch_3d(out, "out");
+      view_rns_rows(compressed_plaintext, "compressed_plaintext");
+  const auto out_rows = view_rns_rows(out, "out");
   validate_add_compressed_plaintext(
-      ciphertext_rows, plaintext_rows, rns_params, operation_name);
+      ciphertext_rows, plaintext_rows, out_rows, rns_params, operation_name);
   AT_DISPATCH_INTEGRAL_TYPES(
       ciphertext_component.scalar_type(),
       "ckks_add_compressed_plaintext_component",
@@ -249,59 +277,67 @@ void ckks_add_contiguous_compressed_plaintext_component_out_cuda(
       "ckks_add_contiguous_compressed_plaintext_component");
 }
 
-void validate_add_strided_plaintext(const torch::Tensor& ciphertext,
-                                    const torch::Tensor& strided_plaintext,
-                                    const torch::Tensor& implicit_plaintext,
+void validate_add_strided_plaintext(const RnsRows& ciphertext,
+                                    const RnsRows& strided_plaintext,
+                                    const RnsRows& implicit_plaintext,
+                                    const RnsRows& out,
                                     const torch::Tensor& params) {
-  check_compressed_rns_binary_3d(
-      ciphertext, strided_plaintext, "ckks_add_strided_plaintext_component");
-  TORCH_CHECK(implicit_plaintext.dim() == 2,
-              "ckks_add_strided_plaintext_component requires rank-three "
-              "implicit_plaintext [batch, limb] storage");
-  TORCH_CHECK(implicit_plaintext.size(0) == strided_plaintext.size(0) &&
-                  implicit_plaintext.size(1) == strided_plaintext.size(1),
-              "ckks_add_strided_plaintext_component implicit plaintext "
-              "shape must match compact batch and limb dimensions: ",
-              implicit_plaintext.sizes(),
-              " vs ",
-              strided_plaintext.sizes());
-  TORCH_CHECK(
-      implicit_plaintext.scalar_type() == strided_plaintext.scalar_type(),
-      "ckks_add_strided_plaintext_component compact and implicit "
-      "plaintext dtypes differ");
-  TORCH_CHECK(implicit_plaintext.device() == strided_plaintext.device(),
-              "ckks_add_strided_plaintext_component compact and implicit "
-              "plaintext devices differ");
-  check_rns_parameter_rows(
-      ciphertext, params, "ckks_add_strided_plaintext_component");
+  constexpr const char* operation = "ckks_add_strided_plaintext_component";
+  check_rns_rows_binary(ciphertext, strided_plaintext, operation, true);
+  check_rns_rows_binary(ciphertext, implicit_plaintext, operation, true);
+  check_rns_rows_binary(ciphertext, out, operation);
+  check_rns_rows_parameters(ciphertext, params, operation);
 }
 
 template <typename scalar_t>
 void launch_ckks_add_strided_plaintext_component_cuda(
-    torch::Tensor out,
-    const torch::Tensor ciphertext,
-    const torch::Tensor strided_plaintext,
-    const torch::Tensor implicit_plaintext,
+    const RnsRows& out,
+    const RnsRows& ciphertext,
+    const RnsRows& strided_plaintext,
+    const RnsRows& implicit_plaintext,
     const torch::Tensor params) {
   const int device = ciphertext.device().index();
-  cudaSetDevice(device);
+  fhelium::gpu::set_device(device);
   auto stream = at::cuda::getCurrentCUDAStream(device);
-  dim3 grid(ciphertext.size(1),
-            (ciphertext.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-            ciphertext.size(0));
+  const fhelium::work::Planes planes{
+      ciphertext.size(0), ciphertext.size(1), ciphertext.size(2)};
   const int support_stride = ciphertext.size(2) / strided_plaintext.size(2);
   const int support_mask = support_stride - 1;
   const int support_shift =
       compressed_repeat_shift(ciphertext.size(2), strided_plaintext.size(2));
-  ckks_add_strided_plaintext_component_kernel<scalar_t>
-      <<<grid, kCudaBlockSize, 0, stream>>>(
-          FHELIUM_CUDA_ACCESSOR32(out, scalar_t, 3),
-          FHELIUM_CUDA_ACCESSOR32(ciphertext, scalar_t, 3),
-          FHELIUM_CUDA_ACCESSOR32(strided_plaintext, scalar_t, 3),
-          FHELIUM_CUDA_ACCESSOR32(implicit_plaintext, scalar_t, 2),
-          FHELIUM_CUDA_ACCESSOR32(params, scalar_t, 2),
-          support_mask,
-          support_shift);
+  dispatch_rns_rows32<scalar_t>(
+      [&](auto out_view,
+          auto ciphertext_view,
+          auto strided_plaintext_view,
+          auto implicit_plaintext_view) {
+        fhelium_launch(
+            ckks_add_strided_plaintext_component_kernel<
+                scalar_t,
+                decltype(out_view.offsets)>,
+            fhelium::work::tiled(planes),
+            stream,
+            [&](fhelium::describe::Work& work) {
+              const fhelium::describe::Operands operands{
+                  ciphertext.tensor,
+                  out.tensor,
+                  strided_plaintext.tensor,
+                  implicit_plaintext.tensor};
+              work.add(
+                  fhelium::work::add_plaintext(2, planes, operands.bytes()),
+                  operands);
+            },
+            out_view,
+            ciphertext_view,
+            strided_plaintext_view,
+            implicit_plaintext_view,
+            FHELIUM_CUDA_ACCESSOR32(params, scalar_t, 2),
+            support_mask,
+            support_shift);
+      },
+      out,
+      ciphertext,
+      strided_plaintext,
+      implicit_plaintext);
 }
 
 void ckks_add_strided_plaintext_component_out_cuda(
@@ -311,14 +347,14 @@ void ckks_add_strided_plaintext_component_out_cuda(
     const torch::Tensor rns_params,
     torch::Tensor out) {
   const auto ciphertext_rows =
-      view_rns_batch_3d(ciphertext_component, "ciphertext_component");
+      view_rns_rows(ciphertext_component, "ciphertext_component");
   const auto plaintext_rows =
-      view_rns_batch_3d(strided_plaintext, "strided_plaintext");
+      view_rns_rows(strided_plaintext, "strided_plaintext");
   const auto implicit_rows =
-      view_coefficient_batch_2d(implicit_plaintext, "implicit_plaintext");
-  auto out_rows = view_rns_batch_3d(out, "out");
+      view_rns_rows(implicit_plaintext, "implicit_plaintext");
+  const auto out_rows = view_rns_rows(out, "out");
   validate_add_strided_plaintext(
-      ciphertext_rows, plaintext_rows, implicit_rows, rns_params);
+      ciphertext_rows, plaintext_rows, implicit_rows, out_rows, rns_params);
   AT_DISPATCH_INTEGRAL_TYPES(
       ciphertext_component.scalar_type(),
       "ckks_add_strided_plaintext_component",

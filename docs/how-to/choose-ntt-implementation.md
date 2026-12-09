@@ -32,7 +32,7 @@ The first test removes clearly slower transform implementations; the second sele
 ```bash
 fhelium benchmark recommend ntt \
   --suite kernel \
-  --preset slots32768-scale40-depth34 \
+  --preset slots32768-scale40-levels34 \
   --device cuda:0 \
   --output results/ntt-kernel.json
 ```
@@ -42,7 +42,7 @@ fhelium benchmark recommend ntt \
 ```bash
 fhelium benchmark recommend ntt \
   --suite ckks-primitive \
-  --preset slots32768-scale40-depth34 \
+  --preset slots32768-scale40-levels34 \
   --device cuda:0 \
   --output results/ntt-ckks-primitives.json
 ```
@@ -51,7 +51,7 @@ This command creates keys before timing, validates decrypted results, and measur
 
 ### 3. Confirm the application
 
-The complete-CKKS test gives every measured operation equal weight; a production workload does not. Confirm the remaining candidates with representative depths, batch sizes, relinearization and rotation counts, and the execution path being deployed, Eager or compiled. Keep the two reports with the application measurement so the scope of each decision remains visible.
+The complete-CKKS test gives every measured operation equal weight; a production workload does not. Confirm the remaining candidates with representative levels, batch sizes, relinearization and rotation counts, and the execution path being deployed, Eager or compiled. Keep the two reports with the application measurement so the scope of each decision remains visible.
 
 ## Read the recommendation
 
@@ -77,7 +77,7 @@ The geometric mean keeps a millisecond-scale operation from outweighing a micros
 
 ## Worked example
 
-This example screens the compatible GPU policies for `slots32768-scale40-depth34`, whose ring dimension is $2^{16}$, on an NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition with a 300 W power limit (compute capability 12.0, `sm_120`). It uses 3 warmups, 10 timed runs per operation, 3 repetitions, and seed `20260823`; each repetition starts with a different backend to reduce measurement-order bias.
+This example screens the compatible GPU policies for `slots32768-scale40-levels34`, whose ring dimension is $2^{16}$, on an NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition with a 300 W power limit (compute capability 12.0, `sm_120`). It uses 3 warmups, 10 timed runs per operation, 3 repetitions, and seed `20260823`; each repetition starts with a different backend to reduce measurement-order bias.
 
 <NttBackendSelectionChart />
 
@@ -108,7 +108,7 @@ import fhelium as fh
 from fhelium.eager import Engine
 
 engine = Engine(
-    fh.Preset.slots32768_scale40_depth34,
+    fh.Preset.slots32768_scale40_levels34,
     ntt_backend="radix2_compact",
 )
 ```
@@ -120,7 +120,7 @@ To compare a focused candidate set, repeat `--backend`:
 ```bash
 fhelium benchmark recommend ntt \
   --suite ckks-primitive \
-  --preset slots32768-scale40-depth34 \
+  --preset slots32768-scale40-levels34 \
   --backend radix2_compact \
   --backend radix16_compact
 ```
@@ -161,7 +161,7 @@ flowchart LR
 
 - **Global-memory traffic.** High radix reduces digit count, but a terminal low-stride butterfly can scatter neighboring threads across distant addresses; if sectors per requested byte increase, fewer launches may still lose to radix-2. Inspect L1/L2 sectors and DRAM bytes per transform, sectors per request, achieved bandwidth, and forward and inverse traffic separately.
 - **Registers, shared memory, and CTA supply.** A larger butterfly exposes more temporaries, and higher registers per thread or a larger shared tile can reduce resident CTAs. Compare registers per thread, shared memory per block, active and eligible warps, and blocks resident per SM. Lower occupancy matters when it prevents the kernel from hiding instruction or memory latency.
-- **RNS row count.** One CKKS transform applies the backend across every active Q/P row. More rows increase parallel work and enlarge the working set, so a backend's position can change when key switching adds P rows or when a later depth has fewer active Q rows. Reproduce the active rows of the dominant depth.
+- **RNS row count.** One CKKS transform applies the backend across every active Q/P row. More rows increase parallel work and enlarge the working set, so a backend's position can change when key switching adds P rows or when a later level has fewer active Q rows. Reproduce the active rows of the dominant level.
 - **GPU architecture.** Register-file and shared-memory capacity, residency limits, cache sizes, memory bandwidth, and instruction scheduling differ between devices, so a fused shared-memory path can win on one GPU and lose to an all-global path on another.
 
 ## Explain disagreement between the two tests
@@ -185,7 +185,7 @@ Profile once the ranking poses a specific contrast, such as “radix16 has fewer
 2. Reject clearly slower candidates with the NTT-only test.
 3. Select among the remaining candidates with the complete-CKKS test.
 4. Keep the current default for a near tie or inconsistent repetitions.
-5. Measure the production evaluator with representative depths, batch sizes, and rotation and key-switch schedule.
+5. Measure the production evaluator with representative levels, batch sizes, and rotation and key-switch schedule.
 6. Record the Engine policy or Compile implementation requirement with the command, JSON evidence, GPU and software provenance, and application measurement.
 
 For a production choice, also follow [Benchmark methodology](/benchmarks/methodology).

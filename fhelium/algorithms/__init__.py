@@ -1,12 +1,12 @@
 r"""Homomorphic polynomial evaluation and slot-wise linear transforms.
 
 The package provides mathematical objects (:class:`Polynomial`,
-:class:`LinearTransform`), frozen evaluation plans that report consumed depth,
+:class:`LinearTransform`), frozen evaluation plans that report consumed level,
 products and rotation steps, and functions that evaluate these objects on a
 ciphertext with an explicit :class:`~fhelium.eager.Engine`. Every function is
 composed of ordinary Eager operations, so ``fhelium.compile`` captures it.
 Plan objects implement ``evaluate(arithmetic, ...)``, which receives an
-:class:`Arithmetic` carrying the per-depth target scales; a custom plan
+:class:`Arithmetic` carrying the per-level target scales; a custom plan
 following the same protocol can replace a built-in one.
 """
 

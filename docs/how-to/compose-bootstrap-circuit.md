@@ -2,7 +2,7 @@
 
 `fhelium.bootstrap.plan` assembles modulus raising, CoeffsToSlots, periodic reduction (EvalMod) and SlotsToCoeffs into a `BootstrapPlan`. A named profile supplies a common circuit; keyword arguments and `dataclasses.replace` replace individual components. Every plan uses the same key provisioning, refresh and preparation functions.
 
-For a complete executable example and measured configurations, start with [Bootstrap a full-slot CKKS ciphertext](../tutorial/composable-ckks-bootstrap). This guide assumes an `Engine` with Galois generator 5, a selected modulus chain, and an input range and precision requirement.
+For a complete executable example and measured configurations, start with [Bootstrap a full-slot CKKS ciphertext](../tutorial/composable-ckks-bootstrap). This guide assumes an `Engine` with a selected modulus chain, and an input range and precision requirement.
 
 ## Choose a profile or replace components
 
@@ -10,12 +10,13 @@ For a complete executable example and measured configurations, start with [Boots
 from fhelium import bootstrap
 
 plan = bootstrap.plan(engine, "3/38", intermediate_weight=48)
+chain = engine.parameters.chain
 for stage in plan.stages():
-    print(stage.name, stage.input_depth, stage.output_depth, stage.output_scale)
-print(plan.output_depth, plan.refresh_window)
+    print(stage.name, chain.level(stage.input_basis), chain.level(stage.output_basis), stage.output_scale)
+print(chain.level(plan.output_basis), plan.refresh_window)
 ```
 
-The plan's source depth is `engine.max_depth`, the raise targets depth 0, and the output depth equals the number of consumed depths. `"3/38"` uses $B=33$, four CoeffsToSlots stages with the slot-count normalization folded into the last, a degree-38 cosine expansion, three double-angle iterations evaluated by `RecursiveChebyshevPlan` and three SlotsToCoeffs stages. `"7/44"` uses $B=1024$, two stages in each transform, a degree-44 interpolated seed, seven double-angle iterations and Blocked evaluation. The degree-28 profiles use Binary evaluation and independent giant-step quotients. `"3/30"` uses $B=32$ with an even degree-30 seed.
+The plan's source basis `plan.source_basis` is the level-0 chain basis, the raise targets `plan.raise_basis`, the highest-level chain basis, and the output basis `plan.output_basis` lies `plan.consumed_levels` rescales after it. `"3/38"` uses $B=33$, four CoeffsToSlots stages with the slot-count normalization folded into the last, a degree-38 cosine expansion, three double-angle iterations evaluated by `RecursiveChebyshevPlan` and three SlotsToCoeffs stages. `"7/44"` uses $B=1024$, two stages in each transform, a degree-44 interpolated seed, seven double-angle iterations and Blocked evaluation. The degree-28 profiles use Binary evaluation and independent giant-step quotients. `"3/30"` uses $B=32$ with an even degree-30 seed.
 
 To choose the periodic reduction and the linear schedules directly:
 
@@ -49,31 +50,31 @@ The profile name still selects the Fourier stage counts and the input scale; `ev
 
 ### Centered raising
 
-`bootstrap.Centered()` extends each component's centered CRT representative from the source Q basis $q_b$ to the target Q basis. It preserves the actual scale and returns a two-component coefficient-domain standard-RNS ciphertext that decrypts to $m+q_bI$ with $|I|\le(\lVert s\rVert_1+1)/2$. The Fourier and periodic-reduction stages remove the multiple $q_bI$. The public operation is also available on its own:
+`bootstrap.Centered()` extends each component's centered CRT representative from the source Q basis, of modulus $q_b$, to the target Q basis. It preserves the actual scale and returns a two-component coefficient-domain standard-RNS ciphertext that decrypts to $m+q_bI$ with $|I|\le(\lVert s\rVert_1+1)/2$. The Fourier and periodic-reduction stages remove the multiple $q_bI$. The public operation is also available on its own:
 
 ```python
-raised = engine.modulus_raise(source_ciphertext, target_depth=0)
+raised = engine.modulus_raise(source_ciphertext, basis=engine.parameters.chain[-1])
 ```
 
 ### Sparse-secret encapsulation
 
-`bootstrap.Encapsulated(intermediate_weight=h)`, or `intermediate_weight=h` in `plan`, key-switches the source ciphertext from the main secret $s$ to an intermediate secret $t$ of Hamming weight $h$ over a small auxiliary basis, raises the centered components, and switches back to $s$ with a guard-scaled return key. The overflow then satisfies $|I|\le(h+1)/2$ independently of the weight of $s$. The auxiliary primes are the largest primes of the configured P catalog: one low prime, one guard prime and further return primes until their product reaches $q_b$.
+`bootstrap.Encapsulated(intermediate_weight=h)`, or `intermediate_weight=h` in `plan`, key-switches the source ciphertext from the main secret $s$ to an intermediate secret $t$ of Hamming weight $h$ over a small auxiliary basis, raises the centered components, and switches back to $s$ with a guard-scaled return key. The overflow then satisfies $|I|\le(h+1)/2$ independently of the weight of $s$. The auxiliary primes are the largest spare primes of the prime pool: one low prime, one guard prime and further return primes until their product reaches $q_b$.
 
-`create_evaluation_keys` samples $t$, adds the low and return `EncapsulationKey` values to the inventory, and discards $t$. To provision them separately, call `engine.create_encapsulation_keys(secret_key, intermediate, source_depth=..., low_p_moduli=..., return_prime=..., return_p_moduli=...)` with a secret from `engine.create_secret_key(hamming_weight=h)`. `create_secret_key(hamming_weight=h)` selects a uniform size-$h$ support with independent signs; omitting the weight selects independent ternary coefficients.
+`create_evaluation_keys` samples $t$, adds the low and return `EncapsulationKey` values to the inventory, and discards $t$. To provision them separately, call `engine.create_encapsulation_keys(secret_key, intermediate, low_p_moduli=..., return_prime=..., return_p_moduli=..., source_basis=...)` with a secret from `engine.create_secret_key(hamming_weight=h)`. `create_secret_key(hamming_weight=h)` selects a uniform size-$h$ support with independent signs; omitting the weight selects independent ternary coefficients.
 
 Hamming weight, auxiliary moduli, the reducer bound and approximation schedule are separate mathematical choices. Assess their joint key relations under the intended security assumptions, as described in [Sparse-secret encapsulation](../developer/security#sparse-secret-encapsulation).
 
 ## Set entry coordinates and actual scales
 
-`input_scale` sets the coordinate scale $\Delta_0$ of the core. An input at actual scale $\Delta_b<\Delta_0$ is multiplied by the integer $k=\max(1,\operatorname{round}(\Delta_0/\Delta_b))$, which keeps depth; the output then records scale $s_{out}k\Delta_b/\Delta_0$ so that it represents the input message. `target_scales` supplies one arithmetic target per depth; `"3/38"` derives targets that keep EvalMod near its product fixed point. A target does not overwrite a ciphertext's actual scale after an operation.
+`input_scale` sets the coordinate scale $\Delta_0$ of the core. An input at actual scale $\Delta_b<\Delta_0$ is multiplied by the integer $k=\max(1,\operatorname{round}(\Delta_0/\Delta_b))$, which keeps the basis; the output then records scale $s_{out}k\Delta_b/\Delta_0$ so that it represents the input message. `target_scales` supplies one arithmetic target per level; `"3/38"` derives targets that keep EvalMod near its product fixed point. A target does not overwrite a ciphertext's actual scale after an operation.
 
-For one diagonal stage with input scale $\Delta_{in}$, prepared diagonal scale $\Delta_p$ and rescale ratio $\rho_d$ of the stage's depth, the output has
+For one diagonal stage with input scale $\Delta_{in}$, prepared diagonal scale $\Delta_p$ and rescale ratio $\rho_d$ from the stage's input basis $B_d$ to $B_{d-1}$, the output has
 
 $$
 \Delta_{out}=\frac{\Delta_{in}\Delta_p}{\rho_d}.
 $$
 
-On the `-boot` presets, $\rho_d$ is the ratio of the dropped and added Q products between the two depth bases, which may contain several primes. Choose depth bases, Fourier stage counts and polynomial depth together, then inspect `plan.stages()`, `output_depth` and `refresh_window`.
+On the `-boot` presets, $\rho_d$ is the ratio of the products of the dropped and restored primes between the two chain bases, each of which may contain several primes. Choose the chain bases, Fourier stage counts and polynomial level together, then inspect `plan.stages()`, `output_basis` and `refresh_window`.
 
 ### Select the basis conversion
 
@@ -109,11 +110,11 @@ The encrypted raw coordinate includes the modulus-raising integer phase. Determi
 from fhelium.algorithms.polynomial import BlockedChebyshevPlan
 
 blocked = BlockedChebyshevPlan(baby_step=8)
-print(blocked.required_depths(eval_mod.polynomial))
+print(blocked.consumed_levels(eval_mod.polynomial))
 print(blocked.operation_inventory(eval_mod.polynomial))
 ```
 
-Supply a plan through `polynomial_plan=` or within `CosineDoubleAngle`. Replacing the plan retains the polynomial coefficients and changes arithmetic ordering, rounding and depth.
+Supply a plan through `polynomial_plan=` or within `CosineDoubleAngle`. Replacing the plan retains the polynomial coefficients and changes arithmetic ordering, rounding and level.
 
 ## Choose the linear execution schedule
 
@@ -139,7 +140,7 @@ linear = BsgsPlan(
 
 `group_major` retains reusable babies and finishes bounded blocks of groups; `baby_major` consumes babies one at a time into retained group sums; `auto` chooses from the stage's group and baby extents. `baby_steps_by_transform` supplies stage-specific partitions by stage name, and `group_batch_size` bounds simultaneous group outputs.
 
-`giant_step_reduction="aggregate"` streams unrounded giant key products and performs one shared quotient by the auxiliary modulus product together with the rescale of the depth transition, which divides by the product of the dropped Q primes and multiplies by the product of the primes that the next depth adds. `"independent"` completes each giant's rescale and key switch before adding the Q outputs.
+`giant_step_reduction="aggregate"` streams unrounded giant key products and performs one shared quotient by the auxiliary modulus product together with the rescale of the level transition, which divides by the product of the dropped Q primes and multiplies by the product of the primes that the next level adds. `"independent"` completes each giant's rescale and key switch before adding the Q outputs.
 
 For ordinary Eager composition, `engine.sum_rotations(terms, rescale=True)` consumes `(ciphertext, rotation_key)` pairs; `None` denotes an unrotated contribution. Under `fc.compile`, the call is captured as one `fhelium_ckks.rotation_sum` operation, which keeps the aggregated quotient and rescale.
 
@@ -155,9 +156,9 @@ bootstrap.create_evaluation_keys(
 refreshed = bootstrap.bootstrap(engine, ciphertext, plan, keys=keys)
 ```
 
-`create_evaluation_keys` reuses compatible keys already in the inventory and generates the missing rotation, relinearization, conjugation and encapsulation keys. Each consumed depth receives the layout of `CkksConfig.key_layout(depth)`. `signed_power_of_two` composes rotations from a smaller key basis, and `signed_power_of_two_with_baby_steps` additionally supplies direct baby steps; inspect `plan.key_steps(strategy)` and `plan.key_requirements(strategy)` before generation. Selection uses the active Q supports, P basis, physical rows, ring dimension, dtype and device.
+`create_evaluation_keys` reuses compatible keys already in the inventory and generates the missing rotation, relinearization, conjugation and encapsulation keys. Each chain basis on which the plan switches keys receives the layout of `CkksParameters.key_layout(basis)`. `signed_power_of_two` composes rotations from a smaller key basis, and `signed_power_of_two_with_baby_steps` additionally supplies direct baby steps; inspect `plan.key_steps(strategy)` and `plan.key_requirements(strategy)` before generation. Selection uses the Q supports, auxiliary primes, physical rows, ring dimension, dtype and device.
 
-For `message_domain="real"`, supply real slot messages. Complex execution batches its two reduction branches when `batch_branches=True`. `product_implementation="auto"` with `product_chunk_size=16` selects the weighted-product implementation from represented data and device; `None` requests native weighted products. `compress_diagonals=True` losslessly compresses eligible encoded integers.
+For `message_domain="real"`, supply real slot messages. Complex execution batches its two reduction branches when `batch_branches=True`. `product_implementation=None` selects the native weighted-product kernel, which reads dense and compressed diagonals in their stored layouts; naming `"triton-montgomery-weighted-sum"` selects the generated implementation, for which `product_chunk_size=16` sets the terms per launch. `compress_diagonals=True` losslessly compresses eligible encoded integers.
 
 ## Prepare repeated Eager or compiled execution
 
@@ -177,6 +178,6 @@ finally:
 
 ## Validate the selected composition
 
-Check the output depth and actual scale, and compare decrypted values against the input and the selected polynomial reference. Separating approximation error from execution error makes the result interpretable when changing the raising relation, polynomial, scale plan or quotient schedule. Apply the application's precision requirement to the complete refreshed value.
+Check the output basis and actual scale, and compare decrypted values against the input and the selected polynomial reference. Separating approximation error from execution error makes the result interpretable when changing the raising relation, polynomial, scale plan or quotient schedule. Apply the application's precision requirement to the complete refreshed value.
 
 The [tutorial performance table](../tutorial/composable-ckks-bootstrap#_6-performance-and-material-footprint) reports measured configurations. The [developer guide](../developer/composable-ckks-bootstrap) describes the component interfaces and numerical ownership.

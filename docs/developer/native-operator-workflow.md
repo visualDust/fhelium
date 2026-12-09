@@ -10,7 +10,7 @@ Write down:
 mathematical operation
 input/output tensor shapes and axes
 dtypes and devices
-depth and active prime-row mapping
+Q basis and active prime-row mapping
 Q or QP basis
 coefficient/NTT domain
 standard/Montgomery representation
@@ -29,7 +29,7 @@ Before editing CUDA, create a minimal test/harness that:
 - reaches the target operation through public state transitions;
 - compares against a cleartext or trusted reference;
 - checks output state as well as tensor values;
-- identifies the first failing operation/depth;
+- identifies the first failing operation/level;
 - synchronizes narrowly enough to locate asynchronous errors.
 
 For a chained bug, add checkpoints after every legal materialization step.
@@ -70,7 +70,7 @@ For CUDA support, define the `fhelium::<family>::gpu` entry point and register t
 Audit:
 
 - configured prime row for every compact input row;
-- depth-specific table/parameter offsets;
+- level-specific table/parameter offsets;
 - Q/QP row order;
 - key-digit index versus active local digit index;
 - tensor strides and contiguous assumptions;
@@ -148,7 +148,7 @@ At minimum run the focused tests and then the broader relevant suite. Include:
 - output shape/dtype/device;
 - mutation/alias behavior;
 - fake/meta behavior where registered;
-- depth zero, middle, and final legal depth;
+- first, middle, and last chain basis;
 - Q and QP;
 - singleton row/digit;
 - functional and in-place variants;

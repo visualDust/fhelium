@@ -24,6 +24,7 @@ CKKS operations carry value state in their types and infer result types natively
 | `fhelium_ckks.encode` |  | `native-ckks-encode` (`backend/ckks/codec/_implementation.py`) |
 | `fhelium_ckks.encrypt` |  | `native-ckks-encrypt` (`backend/ckks/crypto/_encryption.py`) |
 | `fhelium_ckks.from_ntt` | yes |  |
+| `fhelium_ckks.from_tensors` | outlined into the preparation function |  |
 | `fhelium_ckks.grouped_rotation_weighted_sum` |  | `native-grouped-rotation-weighted-sum` (`backend/ckks/rotation/operations.py`) |
 | `fhelium_ckks.integer_coefficients_to_rns` |  | `native-ckks-integer-coefficients-to-rns` (`backend/ckks/codec/_implementation.py`) |
 | `fhelium_ckks.mod_switch` | yes |  |
@@ -58,7 +59,7 @@ RNS and NTT operations act on residue Tensors; their numerical tables are `fheli
 
 | Operation | Effect | Fusable structure | Implementations |
 | --- | --- | --- | --- |
-| `fhelium_ntt.automorphism` | pure |  | `native-ntt-automorphism` (`backend/ntt/automorphism.py`) |
+| `fhelium_ntt.automorphism` | pure | yes | `native-ntt-automorphism` (`backend/ntt/automorphism.py`) |
 | `fhelium_ntt.coefficient_montgomery_to_ntt_montgomery` | pure | yes | `native-ntt` (`backend/ntt/operations.py`) |
 | `fhelium_ntt.coefficient_standard_to_ntt_montgomery` | pure | yes | `native-ntt` (`backend/ntt/operations.py`) |
 | `fhelium_ntt.ntt_montgomery_to_coefficient_montgomery` | pure | yes | `native-ntt` (`backend/ntt/operations.py`) |
@@ -72,7 +73,7 @@ RNS and NTT operations act on residue Tensors; their numerical tables are `fheli
 | `fhelium_rns.crt_basis_extend` | pure |  | `native-crt-basis-extension` (`backend/rns/crt.py`) |
 | `fhelium_rns.crt_modup_digit` | pure |  | `native-crt-basis-extension` (`backend/rns/crt.py`) |
 | `fhelium_rns.extract_component` | pure | yes | `native-rns-structure` (`backend/rns/operations.py`) |
-| `fhelium_rns.fused` | pure |  | `triton-rns-fused` (`backend/triton/_pointwise.py`); `triton-ntt-fused` (`backend/triton/_pointwise.py`) |
+| `fhelium_rns.fused` | pure |  | `triton-fused` (`backend/triton/_pointwise.py`) |
 | `fhelium_rns.hybrid_modup_digit` | pure |  | `native-hybrid-modup` (`backend/rns/modup.py`) |
 | `fhelium_rns.key_switch_digit_product` | pure | yes | `native-key-switch-digit-product` (`backend/rns/key_product.py`) |
 | `fhelium_rns.moddown_add_rescale` | pure | yes | `native-key-switch-moddown` (`backend/rns/moddown.py`) |
@@ -80,7 +81,7 @@ RNS and NTT operations act on residue Tensors; their numerical tables are `fheli
 | `fhelium_rns.moddown_qp_to_q` | pure | yes | `native-key-switch-moddown` (`backend/rns/moddown.py`) |
 | `fhelium_rns.montgomery_multiply` | pure | yes | `native-montgomery-multiply` (`backend/rns/operations.py`) |
 | `fhelium_rns.montgomery_to_standard` | pure | yes | `native-rns-transition` (`backend/rns/operations.py`) |
-| `fhelium_rns.montgomery_weighted_sum` | pure | yes | `native-montgomery-weighted-sum` (`backend/rns/operations.py`); `triton-montgomery-weighted-sum` (`backend/triton/_weighted_sum.py`) |
+| `fhelium_rns.montgomery_weighted_sum` | pure |  | `native-montgomery-weighted-sum` (`backend/rns/operations.py`); `triton-montgomery-weighted-sum` (`backend/triton/_weighted_sum.py`) |
 | `fhelium_rns.montgomery_weighted_sums` | pure |  | `native-montgomery-weighted-sum` (`backend/rns/operations.py`); `triton-montgomery-weighted-sum` (`backend/triton/_weighted_sum.py`) |
 | `fhelium_rns.multiply_compressed_plaintext` | pure | yes | `native-compressed-plaintext` (`backend/ckks/arithmetic.py`) |
 | `fhelium_rns.multiply_integer_scalar` | pure |  | `native-ckks-scalar-arithmetic` (`backend/ckks/scalar.py`) |
@@ -90,7 +91,7 @@ RNS and NTT operations act on residue Tensors; their numerical tables are `fheli
 | `fhelium_rns.pack_two_components` | pure | yes | `native-rns-structure` (`backend/rns/operations.py`) |
 | `fhelium_rns.reinterpret_scale` | pure |  | `native-rns-transition` (`backend/rns/operations.py`) |
 | `fhelium_rns.rescale` | pure | yes | `native-rescale` (`backend/rns/rescale.py`) |
-| `fhelium_rns.restrict_depth` | pure |  | `native-rns-transition` (`backend/rns/operations.py`) |
+| `fhelium_rns.restrict_basis` | pure |  | `native-rns-transition` (`backend/rns/operations.py`) |
 | `fhelium_rns.rounded_trailing_quotient` | pure |  | `native-key-switch-moddown` (`backend/rns/moddown.py`) |
 | `fhelium_rns.scale_and_pad_rows` | pure |  | `native-rns-structure` (`backend/rns/operations.py`) |
 | `fhelium_rns.slice_rows` | pure |  | `native-rns-structure` (`backend/rns/operations.py`) |

@@ -947,26 +947,23 @@ def decrypt_phase(
 
 
 def embedding_table_set(
-    log_n: int, generator: int, device: torch.device
+    log_n: int, device: torch.device
 ) -> tuple[list[str], list[torch.Tensor]]:
     """
     Typed wrapper for ``fhelium_ckks_ops::embedding_table_set``.
 
     Torch schema::
 
-        fhelium_ckks_ops::embedding_table_set(int log_n, int generator, Device device) -> (str[], Tensor[])
+        fhelium_ckks_ops::embedding_table_set(int log_n, Device device) -> (str[], Tensor[])
 
     Args:
         log_n: int.
-        generator: int.
         device: torch.device.
 
     Returns: tuple[list[str], list[torch.Tensor]].
     """
     _require_native()
-    return torch.ops.fhelium_ckks_ops.embedding_table_set(
-        log_n, generator, device
-    )
+    return torch.ops.fhelium_ckks_ops.embedding_table_set(log_n, device)
 
 
 def encapsulated_modulus_raise(
@@ -1104,13 +1101,14 @@ def encode(
     twister: torch.Tensor,
     seed: torch.Tensor,
     scale: float,
+    coefficient_bound: float,
 ) -> torch.Tensor:
     """
     Typed wrapper for ``fhelium_ckks_ops::encode``.
 
     Torch schema::
 
-        fhelium_ckks_ops::encode(Tensor message, Tensor pre, Tensor twister, Tensor(a!) seed, float scale) -> Tensor
+        fhelium_ckks_ops::encode(Tensor message, Tensor pre, Tensor twister, Tensor(a!) seed, float scale, float coefficient_bound) -> Tensor
 
     Args:
         message: torch.Tensor.
@@ -1118,11 +1116,14 @@ def encode(
         twister: torch.Tensor.
         seed: torch.Tensor (modified in-place).
         scale: float.
+        coefficient_bound: float.
 
     Returns: torch.Tensor.
     """
     _require_native()
-    return torch.ops.fhelium_ckks_ops.encode(message, pre, twister, seed, scale)
+    return torch.ops.fhelium_ckks_ops.encode(
+        message, pre, twister, seed, scale, coefficient_bound
+    )
 
 
 def encrypt(
@@ -1720,13 +1721,14 @@ def keyswitch_moddown_qp_to_q_out(
     rounding: str,
     out: torch.Tensor,
     p_scratch: torch.Tensor | None = None,
+    addend: torch.Tensor | None = None,
 ) -> None:
     """
     Typed wrapper for ``fhelium_ckks_ops::keyswitch_moddown_qp_to_q_out``.
 
     Torch schema::
 
-        fhelium_ckks_ops::keyswitch_moddown_qp_to_q_out(Tensor q_residues, Tensor p_residues, Tensor moddown_p_drop_inverses_montgomery, Tensor rns_params, Tensor? moddown_half, str rounding, Tensor(a!) out, Tensor(b!)? p_scratch=None) -> ()
+        fhelium_ckks_ops::keyswitch_moddown_qp_to_q_out(Tensor q_residues, Tensor p_residues, Tensor moddown_p_drop_inverses_montgomery, Tensor rns_params, Tensor? moddown_half, str rounding, Tensor(a!) out, Tensor(b!)? p_scratch=None, Tensor? addend=None) -> ()
 
     Args:
         q_residues: torch.Tensor.
@@ -1737,6 +1739,7 @@ def keyswitch_moddown_qp_to_q_out(
         rounding: str.
         out: torch.Tensor (modified in-place).
         p_scratch: torch.Tensor | None (modified in-place).
+        addend: torch.Tensor | None.
 
     Returns: None.
     """
@@ -1750,6 +1753,7 @@ def keyswitch_moddown_qp_to_q_out(
         rounding,
         out,
         p_scratch,
+        addend,
     )
 
 
@@ -1938,90 +1942,142 @@ def multiply_two_component_ntt_montgomery_out(
     )
 
 
-def periodic_extent(period: int, log_n: int, generator: int) -> int:
+def ntt_primes(
+    bits: float,
+    ring_dimension: int,
+    count: int,
+    direction: str,
+    exclude: list[int],
+) -> list[int]:
+    """
+    Typed wrapper for ``fhelium_ckks_ops::ntt_primes``.
+
+    Torch schema::
+
+        fhelium_ckks_ops::ntt_primes(float bits, int ring_dimension, int count, str direction, int[] exclude) -> int[]
+
+    Args:
+        bits: float.
+        ring_dimension: int.
+        count: int.
+        direction: str.
+        exclude: list[int].
+
+    Returns: list[int].
+    """
+    _require_native()
+    return torch.ops.fhelium_ckks_ops.ntt_primes(
+        bits, ring_dimension, count, direction, exclude
+    )
+
+
+def periodic_extent(period: int, log_n: int) -> int:
     """
     Typed wrapper for ``fhelium_ckks_ops::periodic_extent``.
 
     Torch schema::
 
-        fhelium_ckks_ops::periodic_extent(int period, int log_n, int generator) -> int
+        fhelium_ckks_ops::periodic_extent(int period, int log_n) -> int
 
     Args:
         period: int.
         log_n: int.
-        generator: int.
 
     Returns: int.
     """
     _require_native()
-    return torch.ops.fhelium_ckks_ops.periodic_extent(period, log_n, generator)
+    return torch.ops.fhelium_ckks_ops.periodic_extent(period, log_n)
 
 
-def periodic_slot_positions(extent: int, generator: int) -> torch.Tensor:
+def periodic_slot_positions(extent: int) -> torch.Tensor:
     """
     Typed wrapper for ``fhelium_ckks_ops::periodic_slot_positions``.
 
     Torch schema::
 
-        fhelium_ckks_ops::periodic_slot_positions(int extent, int generator) -> Tensor
+        fhelium_ckks_ops::periodic_slot_positions(int extent) -> Tensor
 
     Args:
         extent: int.
-        generator: int.
 
     Returns: torch.Tensor.
     """
     _require_native()
-    return torch.ops.fhelium_ckks_ops.periodic_slot_positions(extent, generator)
+    return torch.ops.fhelium_ckks_ops.periodic_slot_positions(extent)
 
 
 def periodic_table_set(
-    parameters: torch.Tensor,
-    moduli: list[int],
-    log_n: int,
-    period: int,
-    generator: int,
+    parameters: torch.Tensor, moduli: list[int], log_n: int, period: int
 ) -> tuple[list[str], list[torch.Tensor]]:
     """
     Typed wrapper for ``fhelium_ckks_ops::periodic_table_set``.
 
     Torch schema::
 
-        fhelium_ckks_ops::periodic_table_set(Tensor parameters, int[] moduli, int log_n, int period, int generator) -> (str[], Tensor[])
+        fhelium_ckks_ops::periodic_table_set(Tensor parameters, int[] moduli, int log_n, int period) -> (str[], Tensor[])
 
     Args:
         parameters: torch.Tensor.
         moduli: list[int].
         log_n: int.
         period: int.
-        generator: int.
 
     Returns: tuple[list[str], list[torch.Tensor]].
     """
     _require_native()
     return torch.ops.fhelium_ckks_ops.periodic_table_set(
-        parameters, moduli, log_n, period, generator
+        parameters, moduli, log_n, period
+    )
+
+
+def plan_key_digits(
+    moduli: list[int],
+    source_prime_ids: list[int],
+    auxiliary_prime_ids: list[int],
+) -> list[int]:
+    """
+    Typed wrapper for ``fhelium_ckks_ops::plan_key_digits``.
+
+    Torch schema::
+
+        fhelium_ckks_ops::plan_key_digits(int[] moduli, int[] source_prime_ids, int[] auxiliary_prime_ids) -> int[]
+
+    Args:
+        moduli: list[int].
+        source_prime_ids: list[int].
+        auxiliary_prime_ids: list[int].
+
+    Returns: list[int].
+    """
+    _require_native()
+    return torch.ops.fhelium_ckks_ops.plan_key_digits(
+        moduli, source_prime_ids, auxiliary_prime_ids
     )
 
 
 def plan_key_layout(
-    moduli: list[int], q_prime_ids: list[int]
+    moduli: list[int],
+    source_prime_ids: list[int],
+    excluded_prime_ids: list[int],
 ) -> tuple[list[int], list[int]]:
     """
     Typed wrapper for ``fhelium_ckks_ops::plan_key_layout``.
 
     Torch schema::
 
-        fhelium_ckks_ops::plan_key_layout(int[] moduli, int[] q_prime_ids) -> (int[], int[])
+        fhelium_ckks_ops::plan_key_layout(int[] moduli, int[] source_prime_ids, int[] excluded_prime_ids) -> (int[], int[])
 
     Args:
         moduli: list[int].
-        q_prime_ids: list[int].
+        source_prime_ids: list[int].
+        excluded_prime_ids: list[int].
 
     Returns: tuple[list[int], list[int]].
     """
     _require_native()
-    return torch.ops.fhelium_ckks_ops.plan_key_layout(moduli, q_prime_ids)
+    return torch.ops.fhelium_ckks_ops.plan_key_layout(
+        moduli, source_prime_ids, excluded_prime_ids
+    )
 
 
 def prepare_periodic_plaintext(
@@ -2119,18 +2175,18 @@ def preset_names() -> list[str]:
 
 def preset_parameters(
     name: str,
-) -> tuple[int, list[int], list[int], list[int], Any, list[int]]:
+) -> tuple[int, list[int], list[int], list[int], Any]:
     """
     Typed wrapper for ``fhelium_ckks_ops::preset_parameters``.
 
     Torch schema::
 
-        fhelium_ckks_ops::preset_parameters(str name) -> (int, int[], int[], int[], float[], int[])
+        fhelium_ckks_ops::preset_parameters(str name) -> (int, int[], int[], int[], float[])
 
     Args:
         name: str.
 
-    Returns: tuple[int, list[int], list[int], list[int], Any, list[int]].
+    Returns: tuple[int, list[int], list[int], list[int], Any].
     """
     _require_native()
     return torch.ops.fhelium_ckks_ops.preset_parameters(name)
@@ -3098,25 +3154,22 @@ def rotation_digits_out(
     )
 
 
-def rotation_galois_element(log_n: int, step: int, generator: int) -> int:
+def rotation_galois_element(log_n: int, step: int) -> int:
     """
     Typed wrapper for ``fhelium_ckks_ops::rotation_galois_element``.
 
     Torch schema::
 
-        fhelium_ckks_ops::rotation_galois_element(int log_n, int step, int generator) -> int
+        fhelium_ckks_ops::rotation_galois_element(int log_n, int step) -> int
 
     Args:
         log_n: int.
         step: int.
-        generator: int.
 
     Returns: int.
     """
     _require_native()
-    return torch.ops.fhelium_ckks_ops.rotation_galois_element(
-        log_n, step, generator
-    )
+    return torch.ops.fhelium_ckks_ops.rotation_galois_element(log_n, step)
 
 
 def rotation_sum(
@@ -3742,42 +3795,21 @@ def scalar_arithmetic_out(
     )
 
 
-def scaling_primes(prime_bits: int, ring_dimension: int) -> list[int]:
-    """
-    Typed wrapper for ``fhelium_ckks_ops::scaling_primes``.
-
-    Torch schema::
-
-        fhelium_ckks_ops::scaling_primes(int prime_bits, int ring_dimension) -> int[]
-
-    Args:
-        prime_bits: int.
-        ring_dimension: int.
-
-    Returns: list[int].
-    """
-    _require_native()
-    return torch.ops.fhelium_ckks_ops.scaling_primes(prime_bits, ring_dimension)
-
-
-def slot_permutations(
-    log_n: int, generator: int
-) -> tuple[torch.Tensor, torch.Tensor]:
+def slot_permutations(log_n: int) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Typed wrapper for ``fhelium_ckks_ops::slot_permutations``.
 
     Torch schema::
 
-        fhelium_ckks_ops::slot_permutations(int log_n, int generator) -> (Tensor, Tensor)
+        fhelium_ckks_ops::slot_permutations(int log_n) -> (Tensor, Tensor)
 
     Args:
         log_n: int.
-        generator: int.
 
     Returns: tuple[torch.Tensor, torch.Tensor].
     """
     _require_native()
-    return torch.ops.fhelium_ckks_ops.slot_permutations(log_n, generator)
+    return torch.ops.fhelium_ckks_ops.slot_permutations(log_n)
 
 
 def slot_twist(
@@ -3799,24 +3831,6 @@ def slot_twist(
     """
     _require_native()
     return torch.ops.fhelium_ckks_ops.slot_twist(length, inverse, device)
-
-
-def special_primes(prime_bits: int, ring_dimension: int) -> list[int]:
-    """
-    Typed wrapper for ``fhelium_ckks_ops::special_primes``.
-
-    Torch schema::
-
-        fhelium_ckks_ops::special_primes(int prime_bits, int ring_dimension) -> int[]
-
-    Args:
-        prime_bits: int.
-        ring_dimension: int.
-
-    Returns: list[int].
-    """
-    _require_native()
-    return torch.ops.fhelium_ckks_ops.special_primes(prime_bits, ring_dimension)
 
 
 def table_slot_names(family: str, digit_count: int) -> list[str]:

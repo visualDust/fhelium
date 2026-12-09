@@ -69,7 +69,7 @@ Move to a lower layer when measurements show that it controls the target workloa
 | --- | --- | --- |
 | Late relinearization | Repeated key switches across compatible triplets | Larger three-component live state |
 | Operation-ready plaintexts | Repeated encode/lift/NTT preparation | Larger persistent weight footprint |
-| Reused NTT operands | Repeated transforms of fixed operands | Depth/state coupling |
+| Reused NTT operands | Repeated transforms of fixed operands | Level/state coupling |
 | NTT-domain product accumulation | Per-term inverse transforms in additive PT×CT regions | Quotient-rounding and output-representation constraints |
 | NTT grouping/compact tables | Launches and table/global-memory traffic | Registers, occupancy, index arithmetic |
 | Rotation hoisting | Repeated decomposition/ModUp/NTT prefix | Hoist temporaries and output memory |
@@ -79,7 +79,7 @@ Move to a lower layer when measurements show that it controls the target workloa
 | Multi-GPU partition | Rank-local dominant work | Communication, imbalance, key placement |
 | Minimal keyset | Key memory and movement | Possible extra operations with decomposition |
 
-Each mechanism has a shape-, depth-, platform-, and workload-dependent crossover.
+Each mechanism has a shape-, level-, platform-, and workload-dependent crossover.
 
 ## Hoisting has a memory curve
 
@@ -99,7 +99,7 @@ Chunk size is a workload policy. Measure latency and peak memory together.
 
 ## Homogeneous batching has a working-set crossover
 
-A homogeneous batch adds independent-message dimensions while keeping one depth, scale, polynomial domain, modulus basis, device, dtype, and component count. The public ciphertext layout keeps its structural component axis first, followed by `*batch`, limb, and polynomial-index axes. Message batch axes are distinct from RNS limbs, ciphertext components, hybrid-decomposition digits, and distributed ranks.
+A homogeneous batch adds independent-message dimensions while keeping one level, scale, polynomial domain, modulus basis, device, dtype, and component count. The public ciphertext layout keeps its structural component axis first, followed by `*batch`, limb, and polynomial-index axes. Message batch axes are distinct from RNS limbs, ciphertext components, hybrid-decomposition digits, and distributed ranks.
 
 Batching can reduce launches and expose parallel work, but it also multiplies the tensors active inside NTT, automorphism, ModUp, key accumulation, ModDown, and result assembly. For one extended key-switch digit with flattened batch size $B$, $L_{QP}$ active prime rows, ring dimension $N$, and $w$ bytes per residue, its payload size is:
 
@@ -108,7 +108,7 @@ W_{digit}=B\,L_{QP}\,N\,w.
 \qquad w=4\text{ for int32},\quad w=8\text{ for int64}.
 $$
 
-The full active set is larger because transforms read and write data while keys, accumulators, temporaries, and outputs are live. Once that set exceeds effective cache capacity, a larger batch can replace cache reuse with DRAM traffic and become slower than a per-message loop. Later CKKS depths use fewer Q rows, so the crossover may reverse without changing `N` or `B`.
+The full active set is larger because transforms read and write data while keys, accumulators, temporaries, and outputs are live. Once that set exceeds effective cache capacity, a larger batch can replace cache reuse with DRAM traffic and become slower than a per-message loop. Later CKKS levels use fewer Q rows, so the crossover may reverse without changing `N` or `B`.
 
 Two cache regimes are useful when interpreting the crossover:
 
@@ -160,13 +160,33 @@ Executing several radix-2 stages per launch reduces launches and global-memory r
 The best backend depends on:
 
 - ring dimension;
-- active depth/row count;
+- active level/row count;
 - transform batch shape;
 - GPU architecture;
 - table footprint and traffic;
 - surrounding workload and graph capture.
 
 A policy name such as `radix2_compact_shoup32` identifies one execution strategy. Controlled measurements determine its ranking, and direct-radix algorithms retain separate implementation identities.
+
+## Gather requests and sector traffic
+
+A gather reads source elements through an index table. Its description counts each distinct 128-byte source line and each distinct 32-byte source sector once per thread block. For gather stream $g$, let $q_g$ be the line-request count and $c_g$ the sector bytes. The platform capabilities `compute.capabilities.l2_request_rate` and `compute.capabilities.l2_sector_rate` give the request throughput $R_q$ in requests/s and the sector throughput $R_s$ in bytes/s. Target exposes them as `devices.gpu.l2_request_rate` and `devices.gpu.l2_sector_rate`.
+
+The gather's L2 service time combines request processing and sector movement:
+
+$$
+t_{g}=\frac{q_g}{R_q}+\frac{c_g}{R_s}.
+$$
+
+Ordinary read streams, including the index table itself, use the sequential L2 read bandwidth $B_{2,r}$. The kernel's bandwidth term combines their sector traffic with the gather service times:
+
+$$
+t_m=\max\left(t_{\mathrm{DRAM}}+t_{\mathrm{L2}},\;\sum_{s\in\mathrm{ordinary}}\frac{c_s}{B_{2,r}}+\sum_{g\in\mathrm{gather}}t_g\right).
+$$
+
+Here $t_{\mathrm{DRAM}}$ and $t_{\mathrm{L2}}$ account for read and written bytes at the respective bandwidths, using the cache-reuse estimate. Kernel time takes the maximum of the scaled compute term, the scaled bandwidth term, block dispatch plus load latency, and the kernel-family latency floor, then adds launch or Graph-node overhead. Thus a gather rate changes the prediction when its service time controls the bandwidth term and that term controls kernel time.
+
+Both rate fields are optional. An unknown request rate contributes zero request time; an unknown sector rate uses the sequential L2 read bandwidth. Calibration fits the two rates against the complete hardware prediction across multiple ring dimensions and Galois permutations, with another ring dimension and an additional permutation held out to measure prediction error.
 
 ## Multi-GPU time model
 
@@ -184,6 +204,16 @@ $$
 Data parallelism tends to scale most simply because requests are independent. Additive-term parallelism can move communication to the beginning and end phases. Limb parallelism pays repeated complete-row reconstruction whenever the next operation cannot be row-local.
 
 Topology, per-rank key footprint, and the synchronization rule determine the scope of a distributed timing result.
+
+## Platform routes and transfer cost
+
+A platform is a graph of compute instances, memories, fabric nodes and physical link segments. A component describes one device model and power limit; instance overrides represent differences among otherwise equal devices. A Target is the single-device compilation view of that graph. The view supplies the compute and memory properties read by device-local planning passes, while transfer costing reads the routes between memory nodes.
+
+A route specifies its ordered physical segments, a fixed time $t_0$ and an endpoint rate limit for each transfer mode. Each physical segment constrains forward traffic, reverse traffic and their combined total while both directions carry active transfers; an unknown capacity imposes no constraint. An isolated route's effective rate $B$ is the minimum of its endpoint rate and every traversed directional capacity, and its transfer cost for $n$ bytes is $t_0+n/B$. Host routes distinguish pinned and pageable modes; GPU-pair routes distinguish direct peer transfer and host staging. CPU-to-memory routes distinguish read, write and copy access. Changing a segment capacity changes every affected route's effective rate.
+
+Concurrent payload transfers share these capacities according to max-min fairness: rates increase equally until an endpoint or segment constraint binds, then unconstrained flows continue increasing. Rates and the active total constraints are recomputed when a transfer starts or ends. A total constraint below a directional capacity represents bidirectional interference while preserving the isolated single-direction rate. A route's fixed interval precedes its payload phase. Calibration assigns a concurrent observation only to an isolated physical resource or an observationally equivalent class of serial segments. Field provenance distinguishes discovered, nominal, calibrated, class-inherited and supplied values.
+
+Descriptions record copy direction, source and destination device identities, host NUMA location and host allocation kind. CPU timing combines measured arithmetic throughput with access costs through the selected NUMA memory route. Kernel memory traffic and copy-engine traffic currently have separate DRAM cost models.
 
 ## Numerical limits are performance constraints
 
@@ -231,7 +261,7 @@ A reproducible report records:
 
 - GPU model/count/topology, driver, PyTorch, and CUDA;
 - FHElium version/commit and source or installed wheel;
-- preset, `logN`, depth, scale, Q/P row counts;
+- preset, `logN`, level, scale, Q/P row counts;
 - NTT backend and grouping policy;
 - warmup, measured runs, and statistic;
 - synchronization and event-completion rule;

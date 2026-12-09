@@ -156,11 +156,8 @@ class FusionImplementation(OperationImplementation, Protocol):
     @property
     def device_types(self) -> tuple[str, ...]: ...
 
-    def match_fusion(self, region: FusedRegion) -> int | None:
-        """Return the region's computational-operation count, or None when the region is unsupported.
-
-        Zero denotes a region of data movement only.
-        """
+    def match_fusion(self, region: FusedRegion) -> bool:
+        """Whether the implementation generates code for the region; otherwise its operations run one by one."""
         ...
 
     def prepare_region(

@@ -1,0 +1,273 @@
+{
+  "format": "fhelium-platform-1",
+  "components": {
+    "sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w": {
+      "identity": {
+        "backend": "cuda",
+        "architecture": "sm_120",
+        "name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+        "power_limit_watts": 600.0
+      },
+      "compute": {
+        "class": "gpu",
+        "capabilities": {
+          "modmul": {
+            "int32": 9294720000000.0,
+            "int64": 2323680000000.0
+          },
+          "launch_seconds": 2e-06
+        },
+        "gpu": {
+          "multiprocessors": 188,
+          "clock_hz": 3090000000.0,
+          "sustained_clock_hz": 3090000000.0,
+          "max_clock_hz": 3090000000.0,
+          "warp_size": 32,
+          "max_warps_per_multiprocessor": 48,
+          "max_blocks_per_multiprocessor": 32,
+          "registers_per_multiprocessor": 65536,
+          "max_registers_per_thread": 255,
+          "shared_memory_per_multiprocessor": 102400,
+          "max_shared_memory_per_block": 101376,
+          "graph_node_seconds": 1e-06,
+          "block_seconds": 4.4068030021345454e-10
+        },
+        "memory": "dram",
+        "caches": [
+          "l2"
+        ],
+        "copy_engines": 2
+      },
+      "memories": {
+        "l2": {
+          "kind": "cache",
+          "capacity_bytes": 134217728,
+          "read_bandwidth": 7168512000000.0,
+          "write_bandwidth": 7168512000000.0,
+          "copy_bandwidth": 7168512000000.0,
+          "reuse_capacity_bytes": 67108864,
+          "latency_seconds": 9.70873786407767e-08
+        }
+      },
+      "ports": {
+        "pcie": {
+          "kind": "pcie"
+        }
+      }
+    }
+  },
+  "nodes": {
+    "gpu0": {
+      "component": "sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w",
+      "overrides": {}
+    },
+    "cpu0": {
+      "kind": "compute",
+      "compute": {
+        "class": "cpu",
+        "memory": "host0"
+      }
+    },
+    "host0": {
+      "kind": "memory",
+      "capacity_bytes": 540002918400,
+      "read_bandwidth": null,
+      "write_bandwidth": null,
+      "copy_bandwidth": null,
+      "reuse_capacity_bytes": null,
+      "latency_seconds": null,
+      "memory_kind": "host"
+    },
+    "rc0": {
+      "kind": "fabric",
+      "fabric": "pcie"
+    },
+    "gpu0.dram": {
+      "kind": "memory",
+      "capacity_bytes": 101973491712,
+      "read_bandwidth": 1792128000000.0,
+      "write_bandwidth": 1792128000000.0,
+      "copy_bandwidth": 1792128000000.0,
+      "reuse_capacity_bytes": null,
+      "latency_seconds": 6e-07,
+      "memory_kind": "device"
+    }
+  },
+  "links": {
+    "gpu0.pcie--rc0": {
+      "source": "gpu0.dram",
+      "target": "rc0",
+      "kind": "pcie",
+      "latency_seconds": 0.0,
+      "capacity": {
+        "forward": null,
+        "reverse": null,
+        "total": null
+      }
+    },
+    "rc0--host0": {
+      "source": "rc0",
+      "target": "host0",
+      "kind": "pcie",
+      "latency_seconds": 0.0,
+      "capacity": {
+        "forward": null,
+        "reverse": null,
+        "total": null
+      }
+    },
+    "gpu0.ce-out": {
+      "source": "gpu0.dram",
+      "target": "gpu0.dram",
+      "kind": "copy-engine",
+      "owner": "gpu0",
+      "direction": "out",
+      "capacity": {
+        "forward": null,
+        "reverse": null,
+        "total": null
+      },
+      "latency_seconds": 0.0,
+      "serial": null
+    },
+    "gpu0.ce-in": {
+      "source": "gpu0.dram",
+      "target": "gpu0.dram",
+      "kind": "copy-engine",
+      "owner": "gpu0",
+      "direction": "in",
+      "capacity": {
+        "forward": null,
+        "reverse": null,
+        "total": null
+      },
+      "latency_seconds": 0.0,
+      "serial": null
+    },
+    "gpu0.p2p-write": {
+      "source": "gpu0.dram",
+      "target": "gpu0.dram",
+      "kind": "p2p-write",
+      "owner": "gpu0",
+      "direction": "in",
+      "capacity": {
+        "forward": null,
+        "reverse": null,
+        "total": null
+      },
+      "latency_seconds": 0.0
+    }
+  },
+  "routes": {
+    "gpu0.dram->host0": {
+      "path": [
+        "gpu0.ce-out",
+        "gpu0.pcie--rc0",
+        "rc0--host0"
+      ],
+      "modes": {
+        "pinned": {
+          "rate": 25000000000.0
+        },
+        "pageable": {
+          "rate": 12500000000.0
+        }
+      },
+      "fixed_seconds": 1e-05
+    },
+    "host0->gpu0.dram": {
+      "path": [
+        "rc0--host0",
+        "gpu0.pcie--rc0",
+        "gpu0.ce-in"
+      ],
+      "modes": {
+        "pinned": {
+          "rate": 25000000000.0
+        },
+        "pageable": {
+          "rate": 12500000000.0
+        }
+      },
+      "fixed_seconds": 1e-05
+    }
+  },
+  "sources": {
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.identity.backend": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.identity.architecture": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.identity.name": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.identity.power_limit_watts": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.compute.class": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.compute.capabilities.modmul.int32": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.compute.capabilities.modmul.int64": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.compute.capabilities.launch_seconds": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.compute.gpu.multiprocessors": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.compute.gpu.clock_hz": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.compute.gpu.sustained_clock_hz": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.compute.gpu.max_clock_hz": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.compute.gpu.warp_size": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.compute.gpu.max_warps_per_multiprocessor": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.compute.gpu.max_blocks_per_multiprocessor": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.compute.gpu.registers_per_multiprocessor": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.compute.gpu.max_registers_per_thread": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.compute.gpu.shared_memory_per_multiprocessor": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.compute.gpu.max_shared_memory_per_block": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.compute.gpu.graph_node_seconds": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.compute.gpu.block_seconds": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.compute.memory": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.compute.caches": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.compute.copy_engines": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.memories.l2.kind": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.memories.l2.capacity_bytes": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.memories.l2.read_bandwidth": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.memories.l2.write_bandwidth": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.memories.l2.copy_bandwidth": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.memories.l2.reuse_capacity_bytes": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.memories.l2.latency_seconds": "nominal",
+    "components.sm_120-nvidia-rtx-pro-6000-blackwell-workstation-edition-600w.ports.pcie.kind": "nominal",
+    "nodes.gpu0.component": "nominal",
+    "nodes.cpu0.kind": "nominal",
+    "nodes.cpu0.compute.class": "nominal",
+    "nodes.cpu0.compute.memory": "nominal",
+    "nodes.host0.kind": "nominal",
+    "nodes.host0.capacity_bytes": "nominal",
+    "nodes.host0.read_bandwidth": "nominal",
+    "nodes.host0.write_bandwidth": "nominal",
+    "nodes.host0.copy_bandwidth": "nominal",
+    "nodes.host0.reuse_capacity_bytes": "nominal",
+    "nodes.host0.latency_seconds": "nominal",
+    "nodes.host0.memory_kind": "nominal",
+    "nodes.rc0.kind": "nominal",
+    "nodes.rc0.fabric": "nominal",
+    "nodes.gpu0.dram.kind": "nominal",
+    "nodes.gpu0.dram.capacity_bytes": "nominal",
+    "nodes.gpu0.dram.read_bandwidth": "nominal",
+    "nodes.gpu0.dram.write_bandwidth": "nominal",
+    "nodes.gpu0.dram.copy_bandwidth": "nominal",
+    "nodes.gpu0.dram.reuse_capacity_bytes": "nominal",
+    "nodes.gpu0.dram.latency_seconds": "nominal",
+    "nodes.gpu0.dram.memory_kind": "nominal",
+    "links.gpu0.pcie--rc0.source": "nominal",
+    "links.gpu0.pcie--rc0.target": "nominal",
+    "links.gpu0.pcie--rc0.kind": "nominal",
+    "links.gpu0.pcie--rc0.latency_seconds": "nominal",
+    "links.gpu0.pcie--rc0.capacity.forward": "nominal",
+    "links.gpu0.pcie--rc0.capacity.reverse": "nominal",
+    "links.gpu0.pcie--rc0.capacity.total": "nominal",
+    "links.rc0--host0.source": "nominal",
+    "links.rc0--host0.target": "nominal",
+    "links.rc0--host0.kind": "nominal",
+    "links.rc0--host0.latency_seconds": "nominal",
+    "links.rc0--host0.capacity.forward": "nominal",
+    "links.rc0--host0.capacity.reverse": "nominal",
+    "links.rc0--host0.capacity.total": "nominal",
+    "routes.gpu0.dram->host0.path": "nominal",
+    "routes.gpu0.dram->host0.modes.pinned.rate": "nominal",
+    "routes.gpu0.dram->host0.modes.pageable.rate": "nominal",
+    "routes.gpu0.dram->host0.fixed_seconds": "nominal",
+    "routes.host0->gpu0.dram.path": "nominal",
+    "routes.host0->gpu0.dram.modes.pinned.rate": "nominal",
+    "routes.host0->gpu0.dram.modes.pageable.rate": "nominal",
+    "routes.host0->gpu0.dram.fixed_seconds": "nominal"
+  }
+}

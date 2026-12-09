@@ -131,7 +131,9 @@ __global__ void keyswitch_moddown_qp_to_q_kernel(
     const HipTensorAccessor32<scalar_t, 2> inverse,
     const HipTensorAccessor32<scalar_t, 2> params,
     const scalar_t* half,
-    const int rows_per_block) {
+    const int rows_per_block,
+    const HipTensorAccessor32<scalar_t, 3> addend,
+    const bool accumulate) {
   const int first_row = blockIdx.x * rows_per_block;
   const int row_count = min(rows_per_block, q_residues.size(1) - first_row);
   const int coefficient = blockIdx.y * blockDim.x + threadIdx.x;
@@ -214,8 +216,15 @@ __global__ void keyswitch_moddown_qp_to_q_kernel(
 #pragma unroll
   for (int k = 0; k < Rows; ++k) {
     if (k < row_count) {
-      out[batch][first_row + k][coefficient] =
-          reduce_lazy_residue(value[k], twice_modulus[k]);
+      scalar_t result = reduce_lazy_residue(value[k], twice_modulus[k]);
+      if (accumulate) {
+        result = reduce_lazy_residue(
+            add_lazy_residues(addend[batch][first_row + k][coefficient],
+                              result,
+                              twice_modulus[k]),
+            twice_modulus[k]);
+      }
+      out[batch][first_row + k][coefficient] = result;
     }
   }
 }
@@ -228,7 +237,8 @@ void keyswitch_moddown_qp_to_q_hip_impl(
     const torch::Tensor rns_params,
     const std::optional<torch::Tensor> half,
     torch::Tensor& out,
-    const std::optional<torch::Tensor>& p_scratch) {
+    const std::optional<torch::Tensor>& p_scratch,
+    const std::optional<torch::Tensor>& addend) {
   constexpr const char* operation = "keyswitch_moddown_qp_to_q";
   check_keyswitch_hip_peer(q_residues, p_residues, operation, "p_residues");
   check_keyswitch_hip_peer(q_residues,
@@ -250,6 +260,7 @@ void keyswitch_moddown_qp_to_q_hip_impl(
   const auto p_source = view_rns_batch_3d(p_residues, "p_residues");
   auto p = view_rns_batch_3d(p_scratch_public, "p_residues");
   auto output = view_rns_batch_3d(out, "out");
+  const auto addend_rows = view_rns_batch_3d(addend ? *addend : out, "addend");
   TORCH_CHECK(q.size(0) == p.size(0) && q.size(2) == p.size(2),
               "keyswitch_moddown Q/P batch and coefficient shapes differ");
   TORCH_CHECK(
@@ -298,7 +309,9 @@ void keyswitch_moddown_qp_to_q_hip_impl(
                                moddown_p_drop_inverses_montgomery, scalar_t, 2),
                            FHELIUM_HIP_ACCESSOR32(rns_params, scalar_t, 2),
                            half_values,
-                           rows_per_block);
+                           rows_per_block,
+                           FHELIUM_HIP_ACCESSOR32(addend_rows, scalar_t, 3),
+                           addend.has_value());
         };
         if (rows_per_block == 1) {
           moddown(std::integral_constant<int, 1>{});
@@ -316,16 +329,17 @@ void keyswitch_moddown_qp_to_q_hip(
     const std::optional<torch::Tensor> half,
     const std::string& rounding,
     torch::Tensor& out,
-    const std::optional<torch::Tensor>& p_scratch) {
+    const std::optional<torch::Tensor>& p_scratch,
+    const std::optional<torch::Tensor>& addend) {
   TORCH_CHECK(rounding == "nearest" || rounding == "floor",
               "ModDown rounding must be 'nearest' or 'floor'");
   if (rounding == "nearest") {
     keyswitch_moddown_qp_to_q_hip_impl<true>(
-        q, p, inverse, parameters, half, out, p_scratch);
+        q, p, inverse, parameters, half, out, p_scratch, addend);
     return;
   }
   keyswitch_moddown_qp_to_q_hip_impl<false>(
-      q, p, inverse, parameters, half, out, p_scratch);
+      q, p, inverse, parameters, half, out, p_scratch, addend);
 }
 
 // Multiply one ModUp digit by one unbatched key-switch-key pair and accumulate
@@ -1091,7 +1105,8 @@ void keyswitch_moddown_qp_to_q_out(
     const std::optional<at::Tensor>& moddown_half,
     c10::string_view rounding,
     at::Tensor& out,
-    const std::optional<at::Tensor>& p_scratch) {
+    const std::optional<at::Tensor>& p_scratch,
+    const std::optional<at::Tensor>& addend) {
   ::keyswitch_moddown_qp_to_q_hip(q_residues,
                                   p_residues,
                                   moddown_p_drop_inverses_montgomery,
@@ -1099,7 +1114,8 @@ void keyswitch_moddown_qp_to_q_out(
                                   moddown_half,
                                   std::string(rounding),
                                   out,
-                                  p_scratch);
+                                  p_scratch,
+                                  addend);
 }
 
 void keyswitch_accumulate_digit_products_(

@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
-import linecache
 from dataclasses import dataclass, field, replace
-from functools import lru_cache
 from math import prod
 from typing import Any
 
@@ -25,56 +22,13 @@ from ._expressions import (
     ValueExpr,
     component_axis,
 )
-from ._budget import (
-    DEFAULT_KERNEL_BUDGET,
-    DEFAULT_POINTWISE_BUDGET,
-    KernelBudget,
-    indivisible_kernel,
-    within_budget,
-)
 from ._launch import PreparedKernel
 from ._layout import polynomial_shape
-from ._ntt_codegen import _parameter_policy
+from ._resources import MONTGOMERY_SITES, pointwise_sites
 
 
-@lru_cache(maxsize=1024)
-def compile_source(source: str) -> Any:
-    """Compile generated Python to a Triton function, retaining inspectable source."""
-    import triton
-    import triton.language as tl
-
-    from . import _arithmetic
-
-    filename = f"<fhelium-triton-{hashlib.sha256(source.encode()).hexdigest()}>"
-    linecache.cache[filename] = (
-        len(source),
-        None,
-        source.splitlines(True),
-        filename,
-    )
-    namespace: dict[str, Any] = {
-        "tl": tl,
-        "__name__": __name__,
-        **{
-            name: getattr(_arithmetic, name)
-            for name in (
-                "montgomery_mul",
-                "montgomery_reduce",
-                "add_lazy",
-                "subtract_lazy",
-                "canonicalize",
-                "seeded_key_residue",
-                "seeded_key_residue8",
-            )
-        },
-    }
-    exec(compile(source, filename, "exec", dont_inherit=True), namespace)
-    function = namespace.pop("fused")
-    alignment_independent, scalars = _parameter_policy(function)
-    return triton.jit(
-        do_not_specialize=scalars,
-        do_not_specialize_on_alignment=alignment_independent,
-    )(function)
+class KernelLimitError(ValueError):
+    """One output of a generated kernel exceeds a kernel limit."""
 
 
 @dataclass(frozen=True)
@@ -121,8 +75,17 @@ class PointwisePlan:
         graph: BoundGraph,
         *,
         dtype: torch.dtype = torch.int64,
-        kernel_budget: KernelBudget = DEFAULT_POINTWISE_BUDGET,
+        interleave: int = 1,
+        max_pointers: int | None = None,
+        parameters: bool = True,
+        montgomery_sites: int = MONTGOMERY_SITES,
     ) -> PointwisePlan:
+        r"""Generate the kernels of ``graph``.
+
+        Without ``parameters`` the region reads no RNS parameters, and the kernels load none. A kernel has at most :data:`~fhelium.backend.triton._resources.MONTGOMERY_SITES` Montgomery call sites and, when given, ``max_pointers`` pointer arguments; outputs beyond them are evaluated by further kernels in output order. A single output above a limit raises :class:`KernelLimitError`.
+
+        With ``interleave`` $k>1$ and a launch length divisible by $256k$, program $p$ evaluates block $\lfloor p/k\rfloor$ of output part $p \bmod k$, where the parts are the $k$ equal consecutive ranges of the output; consecutive programs then read the operands that the parts share at the same positions.
+        """
         if graph.anchors:
             raise ValueError(
                 "NTT anchors require the transform execution implementation"
@@ -137,22 +100,49 @@ class PointwisePlan:
         length = max(
             (prod(v.batch_shape) * rows * n for v in materialized), default=0
         )
-        names = KernelArguments(graph.layouts)
+        # Outputs of one batch shape share a batch index variable. Each
+        # enumerates its own shape, from which operands read their
+        # broadcast elements.
+        shapes = dict.fromkeys(
+            tuple(v.batch_shape) for v in (*materialized, graph.outputs[0])
+        )
+        batch_names = {
+            shape: f"batch{k}" if k else "batch"
+            for k, shape in enumerate(shapes)
+        }
+        names = KernelArguments(
+            graph.layouts, {name: shape for shape, name in batch_names.items()}
+        )
         length_name = names.scalar("length", length)
         rows_name = names.scalar("rows", rows)
         plane = names.scalar("plane", rows * n)
+        program = "tl.program_id(0).to(tl.int64)"
+        if interleave > 1 and length % (256 * interleave) == 0:
+            parts = names.scalar("interleave", interleave)
+            part_blocks = names.scalar(
+                "part_blocks", length // interleave // 256
+            )
+            program = f"(({program} % {parts}) * {part_blocks} + {program} // {parts})"
         lines = [
-            "offset = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)",
+            f"offset = {program} * BLOCK + tl.arange(0, BLOCK)",
             f"mask = offset < {length_name}",
             f"index = offset % {n}",
             f"row = (offset // {n}) % {rows_name}",
             f"batch = offset // {plane}",
-            "q = tl.load(rns_parameters + row * PROW_STRIDE, mask=mask, other=2).to(tl.int64) // 2",
-            "klo = tl.load(rns_parameters + 3 * PSTRIDE + row * PROW_STRIDE, mask=mask, other=0).to(tl.uint64)",
-            "khi = tl.load(rns_parameters + 4 * PSTRIDE + row * PROW_STRIDE, mask=mask, other=0).to(tl.uint64)",
-            "k = klo | (khi << (RADIX // 2))",
-            "r2 = tl.load(rns_parameters + 5 * PSTRIDE + row * PROW_STRIDE, mask=mask, other=0).to(tl.int64)",
+            *(
+                f"{name} = batch"
+                for name in batch_names.values()
+                if name != "batch"
+            ),
         ]
+        if parameters:
+            lines += [
+                "q = tl.load(rns_parameters + row * PROW_STRIDE, mask=mask, other=2).to(tl.int64) // 2",
+                "klo = tl.load(rns_parameters + 3 * PSTRIDE + row * PROW_STRIDE, mask=mask, other=0).to(tl.uint64)",
+                "khi = tl.load(rns_parameters + 4 * PSTRIDE + row * PROW_STRIDE, mask=mask, other=0).to(tl.uint64)",
+                "k = klo | (khi << (RADIX // 2))",
+                "r2 = tl.load(rns_parameters + 5 * PSTRIDE + row * PROW_STRIDE, mask=mask, other=0).to(tl.int64)",
+            ]
         emitter = Emitter(graph.layouts, names, segment_index=True)
         stores: list[str] = []
         for number, value in enumerate(materialized):
@@ -166,7 +156,11 @@ class PointwisePlan:
             )
             for component, expr in enumerate(value.components):
                 result = emitter.emit(
-                    expr, "index", "row", "batch", mask=output_mask
+                    expr,
+                    "index",
+                    "row",
+                    batch_names[tuple(value.batch_shape)],
+                    mask=output_mask,
                 )
                 component_offset = (
                     f" + {component} * {stride_name}" if component else ""
@@ -174,7 +168,7 @@ class PointwisePlan:
                 stores.append(
                     f"tl.store(out{number} + offset{component_offset}, {result}, mask={output_mask})"
                 )
-        parameters = [
+        arguments = [
             *names.pointer_parameters,
             *(f"out{i}" for i in range(len(materialized))),
             "rns_parameters",
@@ -186,22 +180,33 @@ class PointwisePlan:
         ]
         source = (
             "def fused("
-            + ", ".join(parameters)
+            + ", ".join(arguments)
             + "):\n"
             + "".join(
                 "    " + line + "\n"
                 for line in (*lines, *emitter.lines, *stores)
             )
         )
-        if not within_budget(source, kernel_budget):
+        sites = pointwise_sites(e for v in materialized for e in v.components)
+        pointers = len(names.pointer_parameters) + len(materialized)
+        if sites > montgomery_sites or (
+            max_pointers is not None and pointers > max_pointers
+        ):
             if len(materialized) < 2:
-                raise indivisible_kernel(source, kernel_budget)
+                raise KernelLimitError(
+                    f"One output needs {sites} Montgomery call sites and "
+                    f"{pointers} pointer arguments; the limits are "
+                    f"{montgomery_sites} and {max_pointers}"
+                )
             middle = len(materialized) // 2
             parts = tuple(
                 cls.build(
                     replace(graph, outputs=outputs),
                     dtype=dtype,
-                    kernel_budget=kernel_budget,
+                    interleave=interleave,
+                    max_pointers=max_pointers,
+                    parameters=parameters,
+                    montgomery_sites=montgomery_sites,
                 )
                 for outputs in (materialized[:middle], materialized[middle:])
             )
@@ -209,11 +214,7 @@ class PointwisePlan:
         return cls(
             graph,
             materialized,
-            PreparedKernel(
-                compile_source(source),
-                ((length + 255) // 256,),
-                source=(compile_source, source),
-            ),
+            PreparedKernel(("fused", source), ((length + 255) // 256,)),
             length,
             tuple(names.inputs),
             names.scalar_values,
@@ -252,7 +253,7 @@ class PointwisePlan:
     def execute(
         self,
         inputs: tuple[torch.Tensor, ...],
-        parameters: torch.Tensor,
+        parameters: torch.Tensor | None,
         radix: int,
         out: dict[int, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, ...]:
@@ -298,8 +299,8 @@ class PointwisePlan:
                     *(inputs[i] for i in self.inputs),
                     *storage.values(),
                     parameters,
-                    parameters.stride(0),
-                    parameters.stride(1),
+                    0 if parameters is None else parameters.stride(0),
+                    0 if parameters is None else parameters.stride(1),
                     radix,
                     256,
                     *scalars,
@@ -485,7 +486,9 @@ class _PointwiseRun:
 
     def __call__(self, values):
         return self.plan.execute(
-            self.payloads(values), values[self.parameter], self.radix
+            self.payloads(values),
+            values[self.parameter] if self.parameter >= 0 else None,
+            self.radix,
         )
 
 
@@ -497,10 +500,8 @@ class PreparedFusion:
     """
 
     graph: ExpressionGraph
-    name: str = "triton-rns-fused"
+    name: str = "triton-fused"
     max_ntt_endpoints: int | None = None
-    kernel_budget: KernelBudget = DEFAULT_KERNEL_BUDGET
-    pointwise_kernel_budget: KernelBudget = DEFAULT_POINTWISE_BUDGET
     operations: tuple[str, ...] = ("fhelium_rns.fused",)
     supports_in_place: bool = False
     _plans: dict[tuple[object, ...], Any] = field(
@@ -574,24 +575,33 @@ class PreparedFusion:
                 graph,
                 inputs,
                 tables,
+                self.graph.region,
+                all_inputs,
                 max_endpoints=limit,
-                kernel_budget=self.kernel_budget,
             )
             return _NttRun(payloads, plan)
-        parameters = tables[self.graph.parameter_index]
-        # Reuse the selected implementation's native Tensor ABI check.
-        parameters, radix = execution_parameters(
-            None, inputs, parameters, in_place=False
-        )
+        index = self.graph.parameter_index
+        radix = 32 if inputs[0].dtype == torch.int32 else 62
+        if index >= 0:
+            # Reuse the selected implementation's native Tensor ABI check on
+            # the residue inputs; automorphism index tables are
+            # one-dimensional.
+            _, radix = execution_parameters(
+                None,
+                tuple(value for value in inputs if value.ndim >= 2),
+                tables[index],
+                in_place=False,
+            )
         pointwise = PointwisePlan.build(
             graph,
             dtype=inputs[0].dtype,
-            kernel_budget=self.pointwise_kernel_budget,
+            parameters=index >= 0,
+            montgomery_sites=self.graph.region.montgomery_sites,
         )
         return _PointwiseRun(
             payloads,
             pointwise,
-            table_indices[self.graph.parameter_index],
+            table_indices[index] if index >= 0 else -1,
             radix,
         )
 
@@ -635,103 +645,49 @@ class TritonFusionImplementation:
 
     Component extraction and packing become expression selection and output
     indexing. Arithmetic chains retain intermediates in registers and preserve
-    every external result and identity-view alias. ``include_ntt`` admits transform
-    dependencies; their execution plans compose generated endpoints, native stage
-    ranges or complete transforms according to the selected algorithm.
-    Match checks consume known operation facts, while missing layout/resource facts
-    are checked when binding execution. Device compilation is lazy.
+    every external result and identity-view alias. NTT transforms execute as
+    generated endpoints, native stage ranges or complete transforms according to
+    the selected algorithm. ``fhelium-fuse-rns`` forms only regions that the
+    code generator plans (``fhelium/fusion_plan.h``); missing layout and resource
+    facts are checked when binding execution. Device compilation is lazy.
 
     ``max_ntt_endpoints`` bounds transform endpoints per generated kernel while
     preserving their stage order. ``None`` selects eight endpoints on HIP to
     limit compiler IR growth and leaves CUDA endpoint merging unbounded.
 
-    ``max_ntt_anchors`` bounds the NTT transforms of one fusion region. An
-    output that combines the results of many transforms, such as a weighted sum
-    over rotated ciphertexts, is computed in the epilogue of its last transform
-    and reads every earlier transform result there; above about eight results
-    that epilogue's time per result grows with their number. Larger
-    combinations continue in the next region from a stored partial result.
-    ``None`` leaves regions unbounded.
-
-    ``kernel_budget`` bounds static Montgomery calls, pointer arguments and
-    Python source lines for NTT endpoint kernels. ``pointwise_kernel_budget``
-    applies the same metrics to ordinary expression kernels. Complete output
-    reductions or NTT endpoints are partitioned without changing arithmetic
-    order. ``None`` disables the respective limit; a single oversized endpoint
-    requires a larger budget or an application-selected decomposition.
+    A generated kernel has at most
+    :data:`~fhelium.backend.triton._resources.MONTGOMERY_SITES` static
+    Montgomery call sites: consecutive NTT endpoints and complete outputs are
+    grouped into kernels within that limit without changing arithmetic order.
     """
 
-    name: str = "triton-rns-fused"
-    include_ntt: bool = False
+    name: str = "triton-fused"
     max_ntt_endpoints: int | None = None
-    max_ntt_anchors: int | None = 8
-    kernel_budget: KernelBudget = DEFAULT_KERNEL_BUDGET
-    pointwise_kernel_budget: KernelBudget = DEFAULT_POINTWISE_BUDGET
     operations: tuple[str, ...] = ("fhelium_rns.fused",)
     supports_in_place: bool = False
-    # Region matching admits CUDA Tensors only.
+    # Generated code reads CUDA Tensors only.
     device_types: tuple[str, ...] = ("cuda",)
 
     def __post_init__(self):
-        for name in ("max_ntt_endpoints", "max_ntt_anchors"):
-            value = getattr(self, name)
-            if value is not None and value <= 0:
-                raise ValueError(f"{name} must be positive")
-        for name in ("kernel_budget", "pointwise_kernel_budget"):
-            budget = getattr(self, name)
-            if budget is not None and (
-                len(budget) != 3 or any(v <= 0 for v in budget)
-            ):
-                raise ValueError(f"{name} requires three positive limits")
+        if self.max_ntt_endpoints is not None and self.max_ntt_endpoints <= 0:
+            raise ValueError("max_ntt_endpoints must be positive")
 
-    def select_ntt_schedule(self, **facts):
-        """Select an NTT schedule independently of endpoint decomposition."""
-        from fhelium.backend.ntt._selection import (
-            select_policy,
-            table_count,
-            table_layout,
-        )
-
-        if not self.include_ntt or facts.get("device_type") not in (
-            None,
-            "cuda",
-        ):
-            return None
-        if not any(
-            facts.get(name) is not None
-            for name in (
-                "selected",
-                "algorithm",
-                "tables",
-                "radix",
-                "device_type",
-            )
-        ):
-            return None
-        policy = select_policy(**facts)
-        if policy is None:
-            return None
-        return {
-            "ntt_backend": policy.name,
-            "ntt_table_layout": table_layout(policy),
-            "table_count": table_count(policy),
-        }
-
-    def match_fusion(self, region: FusedRegion) -> int | None:
-        """Match the region against this implementation's RNS/NTT support."""
-        from ._matching import match_region
-
-        count = match_region(
-            region,
-            include_ntt=self.include_ntt,
-            max_anchors=self.max_ntt_anchors,
-        )
-        if count and self.include_ntt:
-            from ._ntt import _fusion_qualified
-
-            if not _fusion_qualified(region, self.max_ntt_endpoints):
-                return None
-        return count
+    def match_fusion(self, region: FusedRegion) -> bool:
+        """Whether the region's known residues are int32 or int64 Tensors on CUDA."""
+        for operation in region.operations:
+            for value in (*operation.operands, *operation.results):
+                dtype = value.state.get("dtype")
+                if dtype not in (None, "unknown") and str(dtype).removeprefix(
+                    "torch."
+                ) not in ("int32", "int64"):
+                    return False
+                device = value.state.get("device")
+                if (
+                    device not in (None, "unknown")
+                    and torch.device(str(device)).type != "cuda"
+                ):
+                    return False
+        return True
 
     def resource_requirements(
         self, invocation: OperationInvocation
@@ -739,25 +695,10 @@ class TritonFusionImplementation:
         return ()
 
     def prepare_region(self, region: FusedRegion) -> PreparedFusion:
-        from ._matching import match_region
-
-        if (
-            match_region(
-                region,
-                include_ntt=self.include_ntt,
-                max_anchors=self.max_ntt_anchors,
-            )
-            is None
-        ):
-            raise ValueError(
-                "The selected fusion implementation does not support this region"
-            )
         prepared = PreparedFusion(
             ExpressionGraph(region),
             name=self.name,
             max_ntt_endpoints=self.max_ntt_endpoints,
-            kernel_budget=self.kernel_budget,
-            pointwise_kernel_budget=self.pointwise_kernel_budget,
         )
         prepared.prepare_layout(region)
         return prepared

@@ -27,8 +27,10 @@
 // with graphs enabled captures the instructions as one device graph: the
 // first run that reaches a segment executes it directly, the next one
 // captures and replays it, and later runs replay it. In mode `auto` a segment
-// decides once whether to keep its graph: the device time of its first direct
-// execution, measured with events on its stream and so including idle gaps
+// decides once whether to keep its graph. While measuring, it captures only
+// the first address combination and executes other combinations directly.
+// The device time of its first direct execution, measured with events on its
+// stream and so including idle gaps
 // from host launch latency, is compared with the median of the next three
 // replays after the capturing one; the events are read at the first run after
 // they have completed. A segment whose median replay is not faster releases
@@ -47,10 +49,8 @@
 // output ranges returned by Runners and inputs marked with `read_in_place` in
 // place, and other device Tensors through staging storage that each replay
 // refreshes, copying them back when the segment may write them. A segment
-// keeps up to four captured variants, one per combination of live-buffer
-// addresses read in place; a combination captures on its second run, and the
-// least recently replayed variant leaves first. In mode `auto`, a segment
-// that would have to evict a variant runs directly from then on. A changed
+// keeps one captured variant per combination of live-buffer addresses read in
+// place; a combination captures on its second run. A changed
 // live-in register value or layout drops every graph of the Runner; the
 // segments then run directly for the rest of that run and capture again on the
 // next one.
@@ -185,12 +185,22 @@ class FHELIUM_TORCH_API Runner : public torch::CustomClassHolder {
               std::vector<int64_t> int_registers,
               std::vector<int64_t> float_registers);
   void outputs(std::vector<int64_t> buffers);
+  // Supplies the Tensor inputs at `positions` with `values` on every run, so
+  // runs and schedule calls pass only the other Tensor inputs, in order. A
+  // later call replaces the fixed inputs.
+  void fix_inputs(std::vector<int64_t> positions,
+                  std::vector<at::Tensor> values);
   // Binds a material or state buffer. A bound buffer may be rebound between
   // runs; rebinding to a different pointer or layout drops the captured graphs.
   void bind(int64_t buffer, const at::Tensor& value);
   // Places arena buffer `buffer`, which has a static layout, at byte `offset`
   // of its device's arena; `offset` is a multiple of the element size.
   void place(int64_t buffer, int64_t offset);
+  // Records that arena buffer `buffer` holds its storage from instruction
+  // `first` to instruction `last`, as planned with its offset.
+  void plan_lifetime(int64_t buffer, int64_t first, int64_t last);
+  // Number of instructions added so far.
+  int64_t instructions() const;
   // Bytes of arena storage the schedule requires, set by finalize.
   int64_t arena_bytes() const;
   // Marks input buffers whose contents stay at their address across runs,
@@ -206,6 +216,10 @@ class FHELIUM_TORCH_API Runner : public torch::CustomClassHolder {
   // placed arena buffers are on the arena's device. Call before finalize, which
   // reserves arena_bytes() in it.
   void share_arena(c10::intrusive_ptr<Arena> arena);
+  // Moves the outputs of earlier runs that the caller still references out of
+  // Runner-owned storage and the shared Arena, as the next run does, on the
+  // current stream.
+  void detach_outputs();
 
   // Operations -----------------------------------------------------------
 
@@ -247,6 +261,9 @@ class FHELIUM_TORCH_API Runner : public torch::CustomClassHolder {
             std::vector<int64_t> int_registers,
             std::vector<int64_t> float_registers,
             std::vector<int64_t> results);
+  // Attributes the instructions added after this call to program step
+  // `step` (-1 for none), which launch descriptions report for their launches.
+  void step(int64_t step);
   // Suspends execution until the caller supplies the results of Python
   // callable `callee`.
   void python_call(int64_t callee,
@@ -284,8 +301,8 @@ class FHELIUM_TORCH_API Runner : public torch::CustomClassHolder {
   void end_segment();
   // [segments, captures, replays, staged live-in copies, detached outputs,
   //  captured graphs held, bytes held by the graph pools the Runner uses,
-  //  copies of live values out of pool memory]. Runners attached to one
-  //  Arena report the same shared pool bytes.
+  //  copies of live values out of pool memory, nodes in all held graphs].
+  // Runners attached to one Arena report the same shared pool bytes.
   std::vector<int64_t> graph_stats() const;
   // Records device time around direct executions and replays of segments;
   // call before finalize.
@@ -296,6 +313,27 @@ class FHELIUM_TORCH_API Runner : public torch::CustomClassHolder {
   // 2 direct), device seconds of the decision's direct execution and median
   // replay]. Times not recorded are NaN.
   std::vector<std::vector<double>> segment_stats() const;
+
+  // One row per buffer that holds storage: [buffer, storage class (input,
+  // output, arena, material, state, internal, pinned), device (-1 CPU),
+  // bytes (-1 unknown; the storage bytes of a bound buffer), byte offset in
+  // the arena or output region (-1 otherwise), call depth, input position
+  // (-1 otherwise), output position (-1 otherwise), first and last
+  // instruction that uses it (-1 for none), first and last instruction in
+  // which it holds storage (-1 when unknown: the planned range of an arena
+  // buffer, otherwise from its allocation or first definition to its release
+  // or the end), instruction of the top-level call that runs it (-1 at depth
+  // 0), storage address of a bound buffer (0 otherwise)]. A use covers the
+  // loops it lies in after its first instruction. Buffers of called
+  // schedules follow, one depth below. Computed from the instructions on
+  // request.
+  std::vector<std::vector<int64_t>> lifetimes() const;
+  // One row per top-level collective: [instruction, kind (0 all_gather,
+  // 1 broadcast, 2 reduce_scatter, 3 gather), input bytes, output bytes, root
+  // group rank (-1 for none), group size, this process's group rank (-1 while
+  // the group is unbound), group index (the group symbol bound by
+  // bind_group)].
+  std::vector<std::vector<int64_t>> collectives() const;
 
   // Process groups, streams and tasks -------------------------------------
 

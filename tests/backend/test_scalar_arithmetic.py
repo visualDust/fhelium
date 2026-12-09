@@ -24,7 +24,7 @@ class _ScalarFixture:
 @pytest.fixture(scope="module")
 def scalar_fixture() -> _ScalarFixture:
     engine = Engine(
-        Preset.slots8192_scale40_depth7,
+        Preset.slots8192_scale40_levels7,
         rng_seed=611,
         rng_nonce=29,
     )
@@ -58,7 +58,7 @@ def _decode(fixture: _ScalarFixture, value: Ciphertext) -> torch.Tensor:
 
 def test_scalar_arithmetic_supports_int32_residues() -> None:
     engine = Engine(
-        Preset.slots8192_scale30_depth9,
+        Preset.slots8192_scale30_levels9,
         rng_seed=431,
     )
     secret_key = engine.create_secret_key()
@@ -123,7 +123,7 @@ def test_add_scalar_uses_the_caller_selected_scale(
         rtol=0.0,
     )
     assert result.scale == source.scale
-    assert result.depth == source.depth
+    assert result.prime_ids == source.prime_ids
     assert result.polynomial_domain == source.polynomial_domain
     assert result.residue_representation == source.residue_representation
     assert result.data.data_ptr() != source.data.data_ptr()
@@ -151,7 +151,7 @@ def test_multiply_constant_without_rescale_records_product_scale(
     result = fixture.engine.multiply_constant(source, scalar, rescale=False)
 
     assert result.scale == source.scale * scalar_scale
-    assert result.depth == source.depth
+    assert result.prime_ids == source.prime_ids
     assert result.prime_ids == source.prime_ids
     torch.testing.assert_close(
         _decode(fixture, result),
@@ -160,10 +160,18 @@ def test_multiply_constant_without_rescale_records_product_scale(
         rtol=0.0,
     )
 
-    rescaled = fixture.engine.rescale_to_next_depth(result)
-    assert rescaled.depth == source.depth + 1
+    rescaled = fixture.engine.rescale(result)
+    assert (
+        len(fixture.engine.parameters.chain)
+        - 1
+        - fixture.engine.parameters.chain.level(rescaled.prime_ids)
+    ) == (
+        len(fixture.engine.parameters.chain)
+        - 1
+        - fixture.engine.parameters.chain.level(source.prime_ids)
+    ) + 1
     assert rescaled.scale == result.scale / float(
-        fixture.engine.rescale_divisor(depth=source.depth)
+        fixture.engine.rescale_divisor(source.prime_ids)
     )
     torch.testing.assert_close(
         _decode(fixture, rescaled),
@@ -184,19 +192,19 @@ def test_integer_scalar_multiplication_is_exact_and_preserves_scale(
 
     expected = torch.empty_like(source.data)
     for row, prime_id in enumerate(source.prime_ids):
-        modulus = fixture.engine.config.moduli[prime_id]
+        modulus = fixture.engine.parameters.primes[prime_id]
         expected[..., row, :] = torch.remainder(
             source.data[..., row, :].to(torch.int64) * scalar,
             modulus,
         ).to(source.data.dtype)
     assert torch.equal(result.data, expected)
     assert result.scale == source.scale
-    assert result.depth == source.depth
+    assert result.prime_ids == source.prime_ids
     assert result.prime_ids == source.prime_ids
     assert result.data.data_ptr() != source.data.data_ptr()
 
     active_modulus_product = prod(
-        fixture.engine.config.moduli[index] for index in source.prime_ids
+        fixture.engine.parameters.primes[index] for index in source.prime_ids
     )
     congruent = fixture.engine.multiply_integer_scalar(
         source,
@@ -204,17 +212,23 @@ def test_integer_scalar_multiplication_is_exact_and_preserves_scale(
     )
     assert torch.equal(congruent.data, result.data)
 
-    later = fixture.engine.mod_switch_to_depth(source, 2)
+    later = fixture.engine.mod_switch(
+        source, fixture.engine.parameters.chain[-3]
+    )
     later_result = fixture.engine.multiply_integer_scalar(later, scalar)
     later_expected = torch.empty_like(later.data)
     for row, prime_id in enumerate(later.prime_ids):
-        modulus = fixture.engine.config.moduli[prime_id]
+        modulus = fixture.engine.parameters.primes[prime_id]
         later_expected[..., row, :] = torch.remainder(
             later.data[..., row, :].to(torch.int64) * scalar,
             modulus,
         ).to(later.data.dtype)
     assert torch.equal(later_result.data, later_expected)
-    assert later_result.depth == 2
+    assert (
+        len(fixture.engine.parameters.chain)
+        - 1
+        - fixture.engine.parameters.chain.level(later_result.prime_ids)
+    ) == 2
     assert later_result.prime_ids == later.prime_ids
 
 
@@ -266,11 +280,35 @@ def test_multiply_constant_rescales_complex_constant_to_target_scale(
     engine, source = fixture.engine, fixture.ciphertext
     constant = complex(0.5, -0.25)
     result = engine.multiply_constant(source, constant)
-    assert result.depth == source.depth + 1
-    assert result.scale == engine.config.scale_at(source.depth + 1)
+    assert (
+        len(engine.parameters.chain)
+        - 1
+        - engine.parameters.chain.level(result.prime_ids)
+    ) == (
+        len(engine.parameters.chain)
+        - 1
+        - engine.parameters.chain.level(source.prime_ids)
+    ) + 1
+    assert (
+        result.scale
+        == engine.parameters.chain.scales[
+            -1
+            - (
+                (
+                    len(engine.parameters.chain)
+                    - 1
+                    - engine.parameters.chain.level(source.prime_ids)
+                )
+                + 1
+            )
+        ]
+    )
     assert result.polynomial_domain == source.polynomial_domain
-    rotated = engine.multiply_by_monomial(result, engine.config.N)
-    assert (rotated.depth, rotated.scale) == (result.depth, result.scale)
+    rotated = engine.multiply_by_monomial(result, engine.parameters.ring.N)
+    assert (rotated.prime_ids, rotated.scale) == (
+        result.prime_ids,
+        result.scale,
+    )
     decoded = engine.decode(engine.decrypt(rotated, fixture.secret_key))
     torch.testing.assert_close(
         decoded,

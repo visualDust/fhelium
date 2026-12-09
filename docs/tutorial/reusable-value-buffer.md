@@ -9,7 +9,7 @@ python examples/16_runtime_double_buffer.py --device cuda:0
 python examples/16_runtime_double_buffer.py --num-requests 6 --message-size 32
 ```
 
-The example uses a depth-20, logN-16 CKKS configuration and checks an absolute error threshold. The default serves six requests of four plaintexts each. Two device tiles occupy 42 MiB; evaluator resources and temporaries are additional allocations.
+The example uses a level-20, logN-16 CKKS configuration and checks an absolute error threshold. The default serves six requests of four plaintexts each. Two device tiles occupy 42 MiB; evaluator resources and temporaries are additional allocations.
 
 ## Prepare the data and the layer
 

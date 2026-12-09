@@ -106,8 +106,12 @@ class Translator {
     return int64_t(s.objects.size()) - 1;
   }
 
+  // The program step of the operation being translated.
+  int64_t step = -1;
+
   void emit(Op op, std::vector<schedule::Item> args = {}) {
     s.instructions.push_back({op, std::move(args)});
+    s.instructions.back().step = step;
   }
 
   static schedule::Item V(int64_t v) { return schedule::Item::integer(v); }
@@ -223,6 +227,10 @@ class Translator {
       Operation* op = ops[index];
       if (isTerminator(op)) return op;
       int64_t first = s.buffers.size();
+      auto location = dyn_cast<FileLineColLoc>(op->getLoc());
+      step = location && location.getFilename() == "step"
+                 ? int64_t(location.getLine())
+                 : -1;
       operation(op);
       if (!error.empty()) return nullptr;
       for (Value result : op->getResults()) {
@@ -771,6 +779,43 @@ Ref::Kind argumentKind(Type type) {
   return Ref::Input;
 }
 
+// The interface of a separately compiled function that the declaration
+// `function` names: input buffers for its arguments and output buffers for its
+// results, with the layouts of their types. `exec.capture_safe` marks a
+// function whose instructions may run in a captured segment.
+Schedule opaqueSchedule(func::FuncOp function) {
+  Schedule s;
+  s.opaque = true;
+  s.opaqueSafe = bool(function->getAttr("exec.capture_safe"));
+  auto spec = [](Type type, const char* storage) {
+    auto buffer = cast<ex::BufferType>(type);
+    BufferSpec result;
+    result.storage = storage;
+    if (auto sizes = buffer.getSizes()) {
+      result.hasSizes = true;
+      result.sizes.assign(sizes.asArrayRef().begin(), sizes.asArrayRef().end());
+    }
+    if (auto strides = buffer.getStrides()) {
+      result.hasStrides = true;
+      result.strides.assign(strides.asArrayRef().begin(),
+                            strides.asArrayRef().end());
+    }
+    result.dtype = buffer.getDtype().str();
+    result.device = buffer.getDevice().str();
+    return result;
+  };
+  for (Type type : function.getArgumentTypes()) {
+    s.inputs.push_back({Port::Buffer, int64_t(s.buffers.size())});
+    s.buffers.push_back(spec(type, "input"));
+  }
+  for (Type type : function.getResultTypes()) {
+    s.outputs.push_back({Result::Buffer, int64_t(s.outputBuffers.size())});
+    s.outputBuffers.push_back(int64_t(s.buffers.size()));
+    s.buffers.push_back(spec(type, "output"));
+  }
+  return s;
+}
+
 // Rewrite the plain calls of `function` to destination form.
 void placeDestinations(func::FuncOp function, ModuleSchedules& module) {
   SmallVector<ex::CallScheduleOp> calls;
@@ -841,6 +886,10 @@ std::shared_ptr<ModuleSchedules> translateModule(
   std::set<std::string> visited;
   std::function<void(func::FuncOp)> visit = [&](func::FuncOp function) {
     if (!visited.insert(function.getSymName().str()).second) return;
+    if (function.isExternal()) {
+      order.push_back(function);
+      return;
+    }
     function.walk([&](ex::CallScheduleOp call) {
       if (auto callee = symbols.lookup<func::FuncOp>(call.getCallee()))
         visit(callee);
@@ -860,6 +909,11 @@ std::shared_ptr<ModuleSchedules> translateModule(
   }
   if (!result->error.empty()) return result;
   for (func::FuncOp function : order) {
+    if (function.isExternal()) {
+      result->functions[function.getSymName().str()] =
+          std::make_shared<Schedule>(opaqueSchedule(function));
+      continue;
+    }
     placeDestinations(function, *result);
     auto schedule = std::make_shared<Schedule>();
     Translator translator(*schedule, *result);
@@ -939,8 +993,11 @@ std::string instantiate(MlirOperation moduleOp,
       argumentIds.push_back(index);
     }
   }
+  // Operations of program step k, the k-th call, carry the location
+  // `step:k:0`; translation attributes their instructions to the step.
   size_t position = 0;
-  while (position < count) {
+  for (unsigned step = 0; position < count; ++step) {
+    Location here = FileLineColLoc::get(context, "step", step, 0);
     int64_t fragment = calls[position++];
     int64_t operandCount = calls[position++];
     SmallVector<Value> operands;
@@ -955,12 +1012,70 @@ std::string instantiate(MlirOperation moduleOp,
       Block& block = body.getBody().front();
       mapping.map(block.getArguments(), operands);
       for (Operation& op : block.without_terminator())
-        builder.clone(op, mapping);
+        builder.clone(op, mapping)->walk([&](Operation* cloned) {
+          cloned->setLoc(here);
+        });
       for (Value value : block.getTerminator()->getOperands())
         yielded.push_back(mapping.lookupOrDefault(value));
       results = yielded;
+    } else if (func::FuncOp callee = called[-fragment - 1];
+               callee.isExternal()) {
+      // A separately compiled function: its Runner returns results in its own
+      // storage, which its next call overwrites, so they are copied to arena
+      // buffers. No destination form is derived for it. An operand whose
+      // layout differs from the argument layout it was compiled for, such as
+      // a batch item view, is copied to an arena buffer of that layout.
+      for (auto [operand, type] :
+           llvm::zip(operands, callee.getArgumentTypes())) {
+        auto expected = cast<ex::BufferType>(type);
+        auto actual = dyn_cast<ex::BufferType>(operand.getType());
+        if (actual && actual.getSizes() == expected.getSizes() &&
+            actual.getStrides() == expected.getStrides() && actual.getSizes() &&
+            actual.getStrides())
+          continue;
+        Value storage = builder.create<ex::AllocOp>(
+            here,
+            ex::BufferType::get(context,
+                                "arena",
+                                expected.getSizes(),
+                                expected.getStrides(),
+                                expected.getDtype(),
+                                expected.getDevice()));
+        builder.create<ex::CopyOp>(here, storage, operand);
+        operand = storage;
+      }
+      SmallVector<Type> types;
+      for (Type type : callee.getResultTypes()) {
+        auto buffer = cast<ex::BufferType>(type);
+        types.push_back(ex::BufferType::get(context,
+                                            "internal",
+                                            buffer.getSizes(),
+                                            buffer.getStrides(),
+                                            buffer.getDtype(),
+                                            buffer.getDevice()));
+      }
+      auto call = builder.create<ex::CallScheduleOp>(
+          here,
+          types,
+          FlatSymbolRefAttr::get(callee.getSymNameAttr()),
+          builder.getDenseI64ArrayAttr({}),
+          operands);
+      for (auto [type, returned] :
+           llvm::zip(callee.getResultTypes(), call.getOutputs())) {
+        auto buffer = cast<ex::BufferType>(type);
+        Value storage = builder.create<ex::AllocOp>(
+            here,
+            ex::BufferType::get(context,
+                                "arena",
+                                buffer.getSizes(),
+                                buffer.getStrides(),
+                                buffer.getDtype(),
+                                buffer.getDevice()));
+        builder.create<ex::CopyOp>(here, storage, returned);
+        yielded.push_back(storage);
+      }
+      results = yielded;
     } else {
-      func::FuncOp callee = called[-fragment - 1];
       // Call results are storage that the callee returns.
       SmallVector<Type> types;
       for (Type type : callee.getResultTypes()) {
@@ -975,7 +1090,7 @@ std::string instantiate(MlirOperation moduleOp,
       }
       results = builder
                     .create<ex::CallScheduleOp>(
-                        location,
+                        here,
                         types,
                         FlatSymbolRefAttr::get(callee.getSymNameAttr()),
                         DenseI64ArrayAttr(),
@@ -991,10 +1106,19 @@ std::string instantiate(MlirOperation moduleOp,
   builder.create<func::ReturnOp>(location, returned);
   function.setFunctionType(
       builder.getFunctionType(types, ValueRange(returned).getTypes()));
-  for (auto [argument, id] : llvm::enumerate(argumentIds))
-    if (id < readInPlace.size() && readInPlace[id])
-      function.setArgAttr(
-          argument, "exec.read_in_place", builder.getUnitAttr());
+  // One attribute array for all arguments: setting them one at a time
+  // rebuilds and uniques the whole array per argument.
+  DictionaryAttr empty = builder.getDictionaryAttr({});
+  DictionaryAttr inPlace = builder.getDictionaryAttr(
+      builder.getNamedAttr("exec.read_in_place", builder.getUnitAttr()));
+  SmallVector<DictionaryAttr> attributes;
+  bool any = false;
+  for (unsigned id : argumentIds) {
+    bool flagged = id < readInPlace.size() && readInPlace[id];
+    attributes.push_back(flagged ? inPlace : empty);
+    any |= flagged;
+  }
+  if (any) function.setAllArgAttrs(attributes);
   return {};
 }
 

@@ -2,7 +2,7 @@
 
 """Define a Python rewrite pass and run it inside a compile pipeline.
 
-A pipeline entry may be a Python callable, called with the module operation and the pass handle, that rewrites the MLIR module in place through the ``fhelium._mlir`` bindings. The pass below rewrites ``negate(negate(z))`` to ``z`` and ``add(z, z)`` to ``multiply_integer_scalar(z, 2)``, which keeps depth and scale and needs no plaintext. Result types follow from native type inference, so a rewrite creates operations only from operands and attributes. ``fc.compile`` runs the caller's pipeline before CKKS→RNS/NTT lowering and fusion. The example reports the rewrites, the operation counts before and after the pass, and bitwise equality of the compiled result with Eager.
+A pipeline entry may be a Python callable, called with the module operation and the pass handle, that rewrites the MLIR module in place through the ``fhelium._mlir`` bindings. The pass below rewrites ``negate(negate(z))`` to ``z`` and ``add(z, z)`` to ``multiply_integer_scalar(z, 2)``, which keeps level and scale and needs no plaintext. Result types follow from native type inference, so a rewrite creates operations only from operands and attributes. ``fc.compile`` runs the caller's pipeline before CKKS→RNS/NTT lowering and fusion. The example reports the rewrites, the operation counts before and after the pass, and bitwise equality of the compiled result with Eager.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from collections import Counter
 import torch
 from common import print_table
 
-from fhelium import CkksConfig, Preset, compile as fc
+from fhelium import CkksParameters, Preset, compile as fc
 from fhelium._mlir import ir
 from fhelium._mlir.dialects import fhelium_ckks as ck
 from fhelium.eager import Engine
@@ -67,8 +67,8 @@ def main() -> None:
     args = parser.parse_args()
     device = torch.device(args.device)
 
-    config = CkksConfig.parse(Preset.slots8192_scale40_depth7)
-    engine = Engine(config, rng_seed=14)
+    parameters = CkksParameters.parse(Preset.slots8192_scale40_levels7)
+    engine = Engine(parameters, rng_seed=14)
     secret_key = engine.create_secret_key(device=device)
     public_key = engine.create_public_key(secret_key, device=device)
 
@@ -78,7 +78,9 @@ def main() -> None:
         y = engine.negate(engine.negate(x))
         return engine.add(engine.add(y, y), x)
 
-    clear_x = torch.linspace(-0.25, 0.25, config.num_slots, dtype=torch.float64)
+    clear_x = torch.linspace(
+        -0.25, 0.25, parameters.ring.num_slots, dtype=torch.float64
+    )
     x = engine.encrypt_message(clear_x, public_key, device=device)
 
     # Canonicalization after the rewrite erases the unused negations.

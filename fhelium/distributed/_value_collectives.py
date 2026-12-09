@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import cast
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, cast
 
 import torch
 
-from fhelium.values import Ciphertext, CompressedPlaintext, Plaintext
+from fhelium.values import (
+    Ciphertext,
+    CompressedPlaintext,
+    KeySwitchKey,
+    Plaintext,
+)
 from fhelium.distributed._collective_common import (
     _all_gather_descriptors,
     _all_gather_tensor,
@@ -34,6 +41,21 @@ from fhelium.distributed._transfer import (
 )
 
 
+_capture_handler: ContextVar[Callable[..., Any] | None] = ContextVar(
+    "fhelium_distributed_capture", default=None
+)
+
+
+@contextmanager
+def _capture_values(handler: Callable[..., Any]) -> Iterator[None]:
+    """Route typed collectives on this thread to the active program capture."""
+    token = _capture_handler.set(handler)
+    try:
+        yield
+    finally:
+        _capture_handler.reset(token)
+
+
 def _broadcast_typed_value(
     value_or_none: _WorkloadT | None,
     *,
@@ -42,6 +64,11 @@ def _broadcast_typed_value(
     group: torch.distributed.ProcessGroup | None,
     operation: str,
 ) -> _WorkloadT:
+    handler = _capture_handler.get()
+    if handler is not None:
+        return handler(
+            operation, (value_or_none,), {"src": src, "group": group}
+        )
     info = _group_info(group)
     _check_global_rank(src, info, f"{operation} src")
     local_error = None
@@ -86,7 +113,7 @@ def broadcast_ciphertext(
 ) -> Ciphertext:
     """Broadcast one complete ciphertext and allocate non-source receivers.
 
-    A small internal object descriptor carries shape and CKKS metadata; the dense payload then uses the ordinary tensor broadcast. The operation is synchronous: it accepts no ``async_op`` argument and returns no :class:`torch.distributed.Work`.
+    A small internal object descriptor carries shape and CKKS metadata; the dense payload then uses the ordinary tensor broadcast. During program capture, the source broadcasts its result type and every rank records a runtime broadcast. The operation is synchronous: it accepts no ``async_op`` argument and returns no :class:`torch.distributed.Work`.
 
     Args:
         value_or_none: Ciphertext supplied only by ``src``.  Every non-source
@@ -191,7 +218,7 @@ def broadcast_key(
 ) -> _KeyT:
     """Broadcast selected key material with typed allocation.
 
-    The call synchronously distributes the source rank's selected key and returns the received value.
+    The call synchronously distributes the source rank's selected key and returns the received value. A key-switching key with a seed travels as $k_{d,0}$ and its seed; a receiver generates $k_{d,1}$ when the source key is expanded, so every rank holds the key in the source's storage state.
 
     Args:
         key_or_none: Supported dense FHElium key supplied only by ``src``.
@@ -233,8 +260,19 @@ def broadcast_key(
     if info.world_size == 1:
         return source_key
 
-    descriptor = describe_key(source_key) if info.global_rank == src else None
+    # Seeded key-switching keys travel compact; a receiver expands the key
+    # when the source key is expanded, so every rank runs the same kernels.
+    descriptor = (
+        {
+            **describe_key(source_key),
+            "expanded": isinstance(source_key, KeySwitchKey)
+            and source_key.is_expanded,
+        }
+        if info.global_rank == src
+        else None
+    )
     descriptor = _broadcast_descriptor(descriptor, src=src, info=info)
+    expanded = descriptor.pop("expanded")
     result = (
         source_key
         if info.global_rank == src
@@ -245,6 +283,8 @@ def broadcast_key(
     )
     for tensor in _workload_tensors(result):
         _broadcast_transfer_tensor(tensor, src=src, info=info)
+    if expanded and info.global_rank != src:
+        result = cast(_KeyT, cast(KeySwitchKey, result).expand())
     return result
 
 
@@ -495,7 +535,8 @@ def gather_ciphertexts(
 ) -> list[Ciphertext] | None:
     """Gather independent ciphertexts in process-group rank order.
 
-    This is representation-preserving transport, not an algebraic reduction.
+    Program capture requires identical ciphertext layouts on all group members and records one runtime gather; only the destination receives results.
+
     Use ``reduce_ciphertext`` when the inputs are additive partials of one
     logical encrypted value.  The operation is synchronous, accepts no
     ``async_op`` argument, and returns no :class:`torch.distributed.Work`.
@@ -521,6 +562,11 @@ def gather_ciphertexts(
             caller is not a member of ``group``.
     """
 
+    handler = _capture_handler.get()
+    if handler is not None:
+        return handler(
+            "gather_ciphertexts", (value,), {"dst": dst, "group": group}
+        )
     return cast(
         list[Ciphertext] | None,
         _gather_values(
@@ -540,7 +586,7 @@ def all_gather_ciphertexts(
 ) -> list[Ciphertext]:
     """All-gather independent ciphertexts with one identical layout.
 
-    Equality covers context, depth, scale, components, prime IDs, domain, basis, Montgomery state, degree, shape, and dtype. Rank-local CUDA device indices may differ because descriptors preserve device type rather than one global device index. This is transport of independent values, not algebraic reduction. The operation is synchronous, accepts no ``async_op`` argument, and returns no :class:`torch.distributed.Work`.
+    Program capture records one all-gather whose results follow process-group rank order. Equality covers context, scale, components, prime IDs, domain, basis, Montgomery state, degree, shape, and dtype. Rank-local CUDA device indices may differ because descriptors preserve device type rather than one global device index. This is transport of independent values, not algebraic reduction. The operation is synchronous, accepts no ``async_op`` argument, and returns no :class:`torch.distributed.Work`.
 
     Args:
         value: One independent rank-local ciphertext.  All group ranks must
@@ -564,6 +610,9 @@ def all_gather_ciphertexts(
             caller is not a member of ``group``.
     """
 
+    handler = _capture_handler.get()
+    if handler is not None:
+        return handler("all_gather_ciphertexts", (value,), {"group": group})
     if not isinstance(value, Ciphertext):
         raise TypeError("all_gather_ciphertexts expects a Ciphertext")
     info = _group_info(group)
@@ -582,7 +631,7 @@ def all_gather_plaintexts(
     """All-gather independent plaintexts with one arithmetic state.
 
     Every rank must provide the same message/encoded representation kind,
-    shape, dtype, context, depth, scale, layout, domain, basis, Montgomery
+    shape, dtype, context, scale, layout, domain, basis, Montgomery
     state, and prime IDs.  This is representation-preserving transport, not an
     arithmetic operation.  It is synchronous, accepts no ``async_op``
     argument, and returns no :class:`torch.distributed.Work`.
@@ -625,7 +674,6 @@ def all_gather_plaintexts(
     return [
         Plaintext(
             message=None if message_parts is None else message_parts[rank],
-            depth=value.depth,
             scale=value.scale,
             data=None if data_parts is None else data_parts[rank],
             representation=value.representation,

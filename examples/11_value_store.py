@@ -29,7 +29,7 @@ from fhelium.errors import StaleValueReferenceError
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    add_engine_args(parser, default_preset="slots8192-scale40-depth7")
+    add_engine_args(parser, default_preset="slots8192-scale40-levels7")
     parser.add_argument(
         "--store",
         type=Path,

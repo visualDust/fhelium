@@ -160,6 +160,23 @@ declare_mlir_python_extension(
   FHEliumSchedule)
 list(APPEND FHELIUM_PYTHON_STUB_MODULES _fhelium_schedule)
 
+# Cost model of work graphs.
+declare_mlir_python_extension(
+  FHEliumPythonSources.CostExtension
+  MODULE_NAME
+  _fhelium_cost
+  ADD_TO_PARENT
+  FHEliumPythonSources
+  SOURCES
+  CostExtension.cpp
+  PRIVATE_LINK_LIBS
+  LLVMSupport
+  EMBED_CAPI_LINK_LIBS
+  MLIRCAPIIR
+  FHEliumCost
+  FHEliumCostGraph)
+list(APPEND FHELIUM_PYTHON_STUB_MODULES _fhelium_cost)
+
 add_mlir_python_common_capi_library(
   FHEliumPythonCAPI
   INSTALL_COMPONENT

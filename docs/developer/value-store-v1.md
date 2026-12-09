@@ -91,7 +91,7 @@ In SQLite `DELETE` mode, a writer may prepare a replacement concurrently but can
 
 A string name with no current row is an ordinary repository miss and returns `None`. A generation-specific reference that is missing, replaced, deleted, or belongs to another store raises `StaleValueReferenceError`. Missing payloads, checksum failures, malformed metadata, and type mismatches remain errors rather than cache misses.
 
-The store does not record which `CkksConfig` produced a value. Applications must associate each logical name with compatible parameters and keys.
+The store does not record which `CkksParameters` produced a value. Applications must associate each logical name with compatible parameters and keys.
 
 ## Recovery
 

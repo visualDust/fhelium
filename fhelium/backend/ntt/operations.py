@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import cast
 
 import torch
 
@@ -96,11 +97,24 @@ class NativeNttImplementation(_TensorOperandImplementation):
                 "Supplied NTT schedule differs from the selected implementation"
             )
         transition = _TRANSITIONS[invocation.operation]
-        return (
-            prepare_transition(
-                transition, str(policy_name), in_place=invocation.in_place
-            )(values),
+        start = invocation.attributes.get("reuse_start")
+        if start is None:
+            return (
+                prepare_transition(
+                    transition, str(policy_name), in_place=invocation.in_place
+                )(values),
+            )
+        # Rows [start, start + count) of the result are those of the reused
+        # NTT value; the transform covers the operand's other rows.
+        source, reused, *tables = values
+        count = cast(int, invocation.attributes["reuse_count"])
+        result = prepare_transition(
+            transition, str(policy_name), in_place=invocation.in_place
+        )((source, *tables))
+        result.narrow(-2, cast(int, start), count).copy_(
+            reused.narrow(-2, cast(int, start), count)
         )
+        return (result,)
 
 
 _TRANSITIONS = {

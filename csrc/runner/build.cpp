@@ -3,6 +3,7 @@
 #include <c10/util/Exception.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <map>
 
@@ -240,9 +241,14 @@ c10::intrusive_ptr<Runner> build_runner(const ScheduleCode& code,
   };
   std::map<int64_t, int64_t> kernel_ids;
   size_t group_count = 0;
+  // First instruction of each schedule instruction, and the planned
+  // instruction ranges of placed buffers in schedule positions.
+  std::vector<int64_t> starts;
+  std::vector<std::array<int64_t, 3>> planned;
   for (const auto& call : code.calls) {
     const auto& a = call.arguments;
     const auto& m = call.method;
+    if (m != "step") starts.push_back(runner->instructions());
     if (m == "call_op") {
       runner->call_op(a.at(0).toStringRef(),
                       integers(a.at(1)),
@@ -279,10 +285,14 @@ c10::intrusive_ptr<Runner> build_runner(const ScheduleCode& code,
                    a.at(4).toInt());
     } else if (m == "place") {
       runner->place(a.at(0).toInt(), a.at(1).toInt());
+      if (a.size() == 4)
+        planned.push_back({a.at(0).toInt(), a.at(2).toInt(), a.at(3).toInt()});
     } else if (m == "place_output") {
       runner->place_output(a.at(0).toInt(), a.at(1).toInt());
     } else if (m == "alloc") {
       runner->alloc(a.at(0).toInt());
+    } else if (m == "step") {
+      runner->step(a.at(0).toInt());
     } else if (m == "copy") {
       runner->copy(
           a.at(0).toInt(), a.at(1).toInt(), a.size() > 2 && a.at(2).toBool());
@@ -368,6 +378,11 @@ c10::intrusive_ptr<Runner> build_runner(const ScheduleCode& code,
           false, "Schedule ", code.name, " calls unknown builder method ", m);
     }
   }
+  starts.push_back(runner->instructions());
+  for (const auto& [buffer, first, last] : planned)
+    runner->plan_lifetime(buffer,
+                          starts.at(first),
+                          std::max(starts.at(first), starts.at(last + 1) - 1));
   runner->inputs(code.input_buffers, code.input_ints, code.input_floats);
   if (!code.read_in_place.empty()) runner->read_in_place(code.read_in_place);
   runner->outputs(code.output_buffers);

@@ -1,9 +1,14 @@
 #include <fhelium/ckks_parameters.h>
+#include <fhelium/key_layouts.h>
 
 #include <c10/util/Exception.h>
 
+#include "../tables/host_modular.h"
+
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <numeric>
 #include <set>
 #include <string>
 #include <tuple>
@@ -12,14 +17,57 @@
 namespace fhelium::ckks {
 namespace {
 
-struct PrimeSequence {
-  int64_t prime_bits;
-  int64_t ring_dimension;
-  int64_t first;
-  int64_t count;
-};
+// Deterministic Miller-Rabin test for 64-bit integers.
+bool is_prime(uint64_t n) {
+  if (n < 2) return false;
+  for (const uint64_t p : {2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37}) {
+    if (n == p) return true;
+    if (n % p == 0) return false;
+  }
+  uint64_t odd = n - 1;
+  int twos = 0;
+  while (odd % 2 == 0) {
+    odd /= 2;
+    ++twos;
+  }
+  const auto mul = [n](uint64_t a, uint64_t b) {
+    return detail_host::mul_mod(a, b, n);
+  };
+  for (const uint64_t base : {2ull,
+                              325ull,
+                              9375ull,
+                              28178ull,
+                              450775ull,
+                              9780504ull,
+                              1795265022ull}) {
+    if (base % n == 0) continue;
+    uint64_t x = 1, b = base % n;
+    for (uint64_t e = odd; e != 0; e >>= 1) {
+      if (e & 1) x = mul(x, b);
+      b = mul(b, b);
+    }
+    if (x == 1 || x == n - 1) continue;
+    bool composite = true;
+    for (int i = 1; i < twos && composite; ++i) {
+      x = mul(x, x);
+      composite = x != n - 1;
+    }
+    if (composite) return false;
+  }
+  return true;
+}
 
-#include "prime_catalog_data.inc"
+// The nearest NTT prime from `start` in the residue class 1 mod `order`.
+int64_t next_prime(int64_t start, int64_t order, bool upward) {
+  const int64_t remainder = ((start - 1) % order + order) % order;
+  int64_t candidate =
+      upward && remainder ? start + order - remainder : start - remainder;
+  for (; candidate > 2; candidate += upward ? order : -order) {
+    if (is_prime(static_cast<uint64_t>(candidate))) return candidate;
+  }
+  TORCH_CHECK_VALUE(false, "no NTT prime remains below ", start);
+  return 0;
+}
 
 // Little-endian base-2^32 digits of the product of `moduli`.
 std::vector<uint64_t> product_limbs(c10::ArrayRef<int64_t> moduli) {
@@ -53,16 +101,6 @@ std::vector<uint64_t> product_limbs(c10::ArrayRef<int64_t> moduli) {
     limbs = std::move(next);
   }
   return limbs;
-}
-
-// Compares two little-endian base-2^32 numbers without leading zero digits.
-bool less_than(const std::vector<uint64_t>& lhs,
-               const std::vector<uint64_t>& rhs) {
-  if (lhs.size() != rhs.size()) {
-    return lhs.size() < rhs.size();
-  }
-  return std::lexicographical_compare(
-      lhs.rbegin(), lhs.rend(), rhs.rbegin(), rhs.rend());
 }
 
 #include "ckks_preset_data.inc"
@@ -101,38 +139,89 @@ constexpr SecurityRow kSecurityRows[] = {
 
 constexpr double kTableErrorStddev = 3.19;
 
-template <size_t Size>
-std::vector<int64_t> lookup(const PrimeSequence (&table)[Size],
-                            int64_t prime_bits,
-                            int64_t ring_dimension,
-                            const char* kind) {
-  for (const auto& entry : table) {
-    if (entry.prime_bits == prime_bits &&
-        entry.ring_dimension == ring_dimension) {
-      return {kPrimeValues + entry.first,
-              kPrimeValues + entry.first + entry.count};
-    }
-  }
-  TORCH_CHECK_VALUE(false,
-                    "The prime catalog has no ",
-                    kind,
-                    " primes of ",
-                    prime_bits,
-                    " bits for ring dimension ",
-                    ring_dimension);
-  return {};
-}
-
 }  // namespace
 
-std::vector<int64_t> scaling_primes(int64_t prime_bits,
-                                    int64_t ring_dimension) {
-  return lookup(kScalingPrimes, prime_bits, ring_dimension, "scaling");
-}
-
-std::vector<int64_t> special_primes(int64_t prime_bits,
-                                    int64_t ring_dimension) {
-  return lookup(kSpecialPrimes, prime_bits, ring_dimension, "special");
+std::vector<int64_t> ntt_primes(double bits,
+                                int64_t ring_dimension,
+                                int64_t count,
+                                std::string_view direction,
+                                c10::ArrayRef<int64_t> exclude) {
+  TORCH_CHECK_VALUE(
+      bits >= 2.0 && bits <= 62.0, "bits must lie in [2, 62], got ", bits);
+  const int64_t order = 2 * ring_dimension;
+  const std::set<int64_t> excluded(exclude.begin(), exclude.end());
+  std::vector<int64_t> result;
+  const auto take = [&](int64_t candidate) {
+    if (static_cast<int64_t>(result.size()) < count &&
+        !excluded.count(candidate) &&
+        std::find(result.begin(), result.end(), candidate) == result.end() &&
+        is_prime(static_cast<uint64_t>(candidate))) {
+      result.push_back(candidate);
+    }
+  };
+  const auto target = static_cast<int64_t>(std::floor(std::exp2(bits)));
+  if (direction == "down") {
+    for (int64_t c = (target - 1) / order * order + 1;
+         static_cast<int64_t>(result.size()) < count;
+         c -= order) {
+      TORCH_CHECK_VALUE(c > order, "too few NTT primes below 2^", bits);
+      take(c);
+    }
+  } else if (direction == "up") {
+    for (int64_t c = target / order * order + 1;
+         static_cast<int64_t>(result.size()) < count;
+         c += order) {
+      if (c > target) take(c);
+    }
+  } else if (direction == "nearest") {
+    int64_t up = target / order * order + 1;
+    int64_t down = up - order;
+    while (static_cast<int64_t>(result.size()) < count) {
+      TORCH_CHECK_VALUE(down > order || up < (int64_t{1} << 62),
+                        "too few NTT primes near 2^",
+                        bits);
+      if (down > order) take(down);
+      take(up);
+      up += order;
+      down -= order;
+    }
+  } else if (direction == "balanced") {
+    TORCH_CHECK_VALUE(bits == std::floor(bits),
+                      "balanced NTT primes require integer bits");
+    // Start opposite the nearer prime, then alternate; each search bound
+    // keeps the running product of 2^bits / q near one.
+    const double scale = static_cast<double>(target);
+    int64_t up_start = target + 1, down_start = target - 1;
+    const int64_t nearest_up = next_prime(up_start, order, true);
+    const int64_t nearest_down = next_prime(down_start, order, false);
+    bool upward = !(nearest_up - target < target - nearest_down);
+    double cumulative = 1.0;
+    // The sequence squares its running product, so it must round exactly as
+    // libm pow does; a volatile exponent keeps the compiler from replacing
+    // pow(x, 2) by x * x.
+    volatile double two = 2.0;
+    while (static_cast<int64_t>(result.size()) < count) {
+      int64_t prime = next_prime(upward ? up_start : down_start, order, upward);
+      const double deviation = scale / static_cast<double>(prime);
+      cumulative = std::pow(cumulative, two) * std::pow(deviation, two);
+      const double searched = std::floor(cumulative * scale / 2.0) * 2.0;
+      if (upward) {
+        up_start = prime + 2;
+        down_start = std::min(down_start, static_cast<int64_t>(searched - 1.0));
+      } else {
+        down_start = prime - 2;
+        up_start = std::max(up_start, static_cast<int64_t>(searched + 1.0));
+      }
+      upward = !upward;
+      if (!excluded.count(prime)) result.push_back(prime);
+    }
+  } else {
+    TORCH_CHECK_VALUE(false,
+                      "direction must be 'down', 'up', 'nearest' or "
+                      "'balanced', got ",
+                      std::string(direction));
+  }
+  return result;
 }
 
 std::vector<std::string> preset_names() {
@@ -154,18 +243,17 @@ CkksParameters preset_parameters(std::string_view name) {
       preset != nullptr, "Unknown CKKS preset ", std::string(name));
   CkksParameters parameters;
   parameters.log_n = preset->log_n;
-  parameters.q_moduli.assign(kPresetPrimes + preset->q_first,
-                             kPresetPrimes + preset->q_first + preset->q_count);
+  parameters.primes.assign(
+      kPresetPrimes + preset->prime_first,
+      kPresetPrimes + preset->prime_first + preset->prime_count);
   int64_t row = preset->row_first;
   for (int64_t i = 0; i < preset->base_count; ++i) {
     const int64_t size = kPresetBasisSizes[preset->base_first + i];
-    parameters.q_bases.emplace_back(kPresetBasisRows + row,
-                                    kPresetBasisRows + row + size);
+    parameters.bases.emplace_back(kPresetBasisRows + row,
+                                  kPresetBasisRows + row + size);
     parameters.scales.push_back(kPresetScales[preset->base_first + i]);
     row += size;
   }
-  parameters.p_moduli.assign(kPresetPrimes + preset->p_first,
-                             kPresetPrimes + preset->p_first + preset->p_count);
   return parameters;
 }
 
@@ -174,16 +262,16 @@ void validate_moduli(int64_t log_n, c10::ArrayRef<int64_t> moduli) {
                     "logN must be a positive integer of at most 30");
   const std::set<int64_t> distinct(moduli.begin(), moduli.end());
   TORCH_CHECK_VALUE(distinct.size() == moduli.size(),
-                    "Q and P must contain distinct primes");
+                    "the prime pool must contain distinct primes");
   const int64_t order = int64_t{2} << log_n;
   for (const int64_t q : moduli) {
     TORCH_CHECK_VALUE(q > 2 && q % 2 != 0,
-                      "Every Q/P modulus must be an odd integer above two");
+                      "every pool prime must be an odd integer above two");
   }
   for (const int64_t q : moduli) {
     TORCH_CHECK_VALUE(
         (q - 1) % order == 0,
-        "Every Q/P modulus must support the configured negacyclic NTT");
+        "every pool prime must support the configured negacyclic NTT");
   }
 }
 
@@ -213,146 +301,43 @@ std::vector<int64_t> key_digit_sizes(c10::ArrayRef<int64_t> q_moduli,
                                      c10::ArrayRef<int64_t> p_moduli) {
   TORCH_CHECK_VALUE(!p_moduli.empty(),
                     "p_moduli must contain at least one modulus");
-  const auto p_product = product_limbs(p_moduli);
-  std::vector<int64_t> sizes;
-  size_t start = 0;
-  while (start < q_moduli.size()) {
-    size_t stop = start + 1;
-    while (stop < q_moduli.size() &&
-           less_than(product_limbs(q_moduli.slice(start, stop - start + 1)),
-                     p_product)) {
-      ++stop;
-    }
-    sizes.push_back(static_cast<int64_t>(stop - start));
-    start = stop;
-  }
-  return sizes;
+  std::vector<int64_t> moduli = q_moduli.vec();
+  moduli.insert(moduli.end(), p_moduli.begin(), p_moduli.end());
+  std::vector<int64_t> q_ids(q_moduli.size()), p_ids(p_moduli.size());
+  std::iota(q_ids.begin(), q_ids.end(), 0);
+  std::iota(p_ids.begin(), p_ids.end(), static_cast<int64_t>(q_ids.size()));
+  return key_layouts::digit_sizes(moduli, q_ids, p_ids);
 }
-
-namespace {
-
-std::vector<int64_t> gather(c10::ArrayRef<int64_t> moduli,
-                            c10::ArrayRef<int64_t> ids) {
-  std::vector<int64_t> result;
-  result.reserve(ids.size());
-  for (const auto id : ids) {
-    result.push_back(moduli[id]);
-  }
-  return result;
-}
-
-// Number of greedy runs of `ids` whose products are below `limit`, or zero
-// when one modulus reaches the limit.
-size_t greedy_digit_count(c10::ArrayRef<int64_t> moduli,
-                          c10::ArrayRef<int64_t> ids,
-                          const std::vector<uint64_t>& limit) {
-  size_t count = 0;
-  size_t start = 0;
-  for (size_t i = 0; i < ids.size(); ++i) {
-    const std::vector<int64_t> single{moduli[ids[i]]};
-    if (!less_than(product_limbs(single), limit)) {
-      return 0;
-    }
-    if (i > start && !less_than(product_limbs(gather(
-                                    moduli, ids.slice(start, i - start + 1))),
-                                limit)) {
-      ++count;
-      start = i;
-    }
-  }
-  return ids.empty() ? 0 : count + 1;
-}
-
-// Splits `ids` into `count` runs that minimize the largest run product.
-std::vector<std::vector<int64_t>> minimax_digits(c10::ArrayRef<int64_t> moduli,
-                                                 c10::ArrayRef<int64_t> ids,
-                                                 size_t count) {
-  const size_t n = ids.size();
-  const auto run = [&](size_t start, size_t stop) {
-    return product_limbs(gather(moduli, ids.slice(start, stop - start)));
-  };
-  struct Entry {
-    bool set = false;
-    std::vector<uint64_t> largest;
-    size_t start = 0;
-  };
-  // best[k][stop]: the smallest largest product of k runs covering ids[:stop]
-  // and the start of the last run; ties keep the smaller start.
-  std::vector<std::vector<Entry>> best(count + 1, std::vector<Entry>(n + 1));
-  best[0][0] = {true, {1}, 0};
-  for (size_t k = 1; k <= count; ++k) {
-    for (size_t stop = k; stop <= n - count + k; ++stop) {
-      auto& entry = best[k][stop];
-      for (size_t start = k - 1; start < stop; ++start) {
-        const auto& previous = best[k - 1][start];
-        if (!previous.set) {
-          continue;
-        }
-        auto product = run(start, stop);
-        auto largest =
-            less_than(previous.largest, product) ? product : previous.largest;
-        if (!entry.set || less_than(largest, entry.largest)) {
-          entry = {true, std::move(largest), start};
-        }
-      }
-    }
-  }
-  std::vector<std::vector<int64_t>> digits(count);
-  size_t stop = n;
-  for (size_t k = count; k > 0; --k) {
-    const auto start = best[k][stop].start;
-    digits[k - 1].assign(ids.begin() + start, ids.begin() + stop);
-    stop = start;
-  }
-  return digits;
-}
-
-}  // namespace
 
 KeyLayout plan_key_layout(c10::ArrayRef<int64_t> moduli,
-                          c10::ArrayRef<int64_t> q_prime_ids) {
-  std::vector<int64_t> eligible;
-  for (int64_t id = 0; id < static_cast<int64_t>(moduli.size()); ++id) {
-    if (std::find(q_prime_ids.begin(), q_prime_ids.end(), id) ==
-        q_prime_ids.end()) {
-      eligible.push_back(id);
-    }
+                          c10::ArrayRef<int64_t> source_prime_ids,
+                          c10::ArrayRef<int64_t> excluded_prime_ids) {
+  auto planned = key_layouts::plan(
+      moduli.vec(), source_prime_ids.vec(), excluded_prime_ids.vec());
+  TORCH_CHECK_VALUE(planned.has_value(),
+                    "the pool primes outside the source basis cannot bound "
+                    "a key digit");
+  return {std::move(planned->q_prime_ids),
+          std::move(planned->p_prime_ids),
+          std::move(planned->digit_prime_ids)};
+}
+
+std::vector<int64_t> plan_key_digits(
+    c10::ArrayRef<int64_t> moduli,
+    c10::ArrayRef<int64_t> source_prime_ids,
+    c10::ArrayRef<int64_t> auxiliary_prime_ids) {
+  const std::vector<int64_t> all = moduli.vec();
+  const std::vector<int64_t> source = source_prime_ids.vec();
+  const auto count = key_layouts::detail::greedy_digit_count(
+      all, source, key_layouts::product(all, auxiliary_prime_ids.vec()));
+  TORCH_CHECK_VALUE(count != 0,
+                    "the auxiliary primes cannot bound a key digit");
+  std::vector<int64_t> sizes;
+  for (const auto& digit :
+       key_layouts::detail::minimax_digits(all, source, count)) {
+    sizes.push_back(static_cast<int64_t>(digit.size()));
   }
-  std::stable_sort(eligible.begin(), eligible.end(), [&](int64_t a, int64_t b) {
-    return moduli[a] > moduli[b];
-  });
-  const auto q = static_cast<int64_t>(q_prime_ids.size());
-  bool found = false;
-  std::tuple<int64_t, int64_t, int64_t> best_cost;
-  size_t best_count = 0;
-  size_t best_width = 0;
-  for (size_t width = 1; width <= eligible.size(); ++width) {
-    const auto limit = product_limbs(
-        gather(moduli, c10::ArrayRef<int64_t>(eligible.data(), width)));
-    const auto k =
-        static_cast<int64_t>(greedy_digit_count(moduli, q_prime_ids, limit));
-    if (k == 0) {
-      continue;
-    }
-    const auto w = static_cast<int64_t>(width);
-    const std::tuple<int64_t, int64_t, int64_t> cost{
-        (k + 1) * (q + w), k * (q + w), w};
-    if (!found || cost < best_cost) {
-      found = true;
-      best_cost = cost;
-      best_count = static_cast<size_t>(k);
-      best_width = width;
-    }
-  }
-  TORCH_CHECK_VALUE(found,
-                    "the configured primes outside the active rows cannot "
-                    "bound a key digit");
-  KeyLayout layout;
-  layout.q_prime_ids = q_prime_ids.vec();
-  layout.p_prime_ids.assign(eligible.begin(), eligible.begin() + best_width);
-  std::sort(layout.p_prime_ids.begin(), layout.p_prime_ids.end());
-  layout.digit_prime_ids = minimax_digits(moduli, q_prime_ids, best_count);
-  return layout;
+  return sizes;
 }
 
 std::optional<int64_t> maximum_modulus_bits(

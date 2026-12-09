@@ -21,6 +21,7 @@ RUN dnf --assumeyes install dnf-plugins-core \
     && dnf --assumeyes install \
         cuda-compiler-13-0-13.0.3-1 \
         cuda-cudart-devel-13-0-13.0.88-1 \
+        cuda-nvml-devel-13-0-13.0.87-1 \
     && dnf clean all \
     && rm -rf /var/cache/dnf
 

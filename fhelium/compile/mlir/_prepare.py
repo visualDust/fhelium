@@ -11,14 +11,17 @@ public input reruns only the preparation function.
 call arguments, the source function's closure, defaults, globals and bound
 objects, and the Engine's key inventory. A later call reuses the compiled
 function when every located material still has its bound layout; materials
-whose objects were replaced are rebound.
+whose objects were replaced are rebound. The guard refers to bound materials
+weakly, so it does not extend their lifetime; a material whose object was
+released reads as replaced by the object the next call reaches.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import types
-from typing import Any
+from typing import Any, cast
+import weakref
 
 import torch
 
@@ -26,6 +29,7 @@ from fhelium.eager import Engine
 from fhelium.values import Ciphertext, CompressedPlaintext, Plaintext
 from fhelium.values.keys import (
     ConjugationKey,
+    EvaluationKeyLayout,
     KeySwitchKey,
     RelinearizationKey,
     RotationKey,
@@ -117,14 +121,57 @@ def _tensor_layout(
     )
 
 
+def _plaintext_state(value: Any) -> tuple:
+    return (
+        value.scale,
+        value.polynomial_domain,
+        value.residue_representation,
+        value.modulus_basis,
+        value.representation,
+        value.prime_ids,
+    )
+
+
+def _ciphertext_state(value: Any) -> tuple:
+    return (
+        value.scale,
+        value.polynomial_domain,
+        value.residue_representation,
+        value.modulus_basis,
+        None,
+        value.prime_ids,
+    )
+
+
+# The state fields of _layout read directly for the value types themselves.
+_STATES: dict[type, Callable[[Any], tuple]] = {
+    Plaintext: _plaintext_state,
+    CompressedPlaintext: _plaintext_state,
+    Ciphertext: _ciphertext_state,
+}
+
+
 def _layout(value: object, device: torch.device | None = None) -> object:
     """The properties of a material that a compiled function depends on.
 
     With ``device``, the data of a declared key, on the ``meta`` device, has the layout of key data on ``device``.
     """
 
-    if type(value) is torch.Tensor:
-        return _tensor_layout(value)
+    kind = type(value)
+    if kind is torch.Tensor:
+        return _tensor_layout(cast(torch.Tensor, value))
+    state = _STATES.get(kind)
+    if state is not None:
+        data = getattr(value, "data", None)
+        implicit = getattr(value, "implicit_data", None)
+        return (
+            kind,
+            state(value),
+            (
+                None if data is None else _tensor_layout(data),
+                None if implicit is None else _tensor_layout(implicit),
+            ),
+        )
     if isinstance(value, KeySwitchKey):
         return (
             type(value),
@@ -135,7 +182,6 @@ def _layout(value: object, device: torch.device | None = None) -> object:
         )
     if isinstance(value, (Ciphertext, Plaintext, CompressedPlaintext)):
         fields = (
-            "depth",
             "scale",
             "polynomial_domain",
             "residue_representation",
@@ -163,13 +209,18 @@ _ROLES = {
 
 
 def _engine_key(engine: Engine, key: object) -> tuple | None:
-    """The role, rotation step and depth under which ``engine`` selected ``key`` from ``engine.keys``, or None."""
+    """The role, rotation step and Q basis under which ``engine`` selected ``key`` from ``engine.keys``, or None."""
 
     names = {role: name for name, role in _ROLES.items()}
-    bases = engine.config.q_bases
-    for (role, step, rows, _), selected in engine._selected.items():
-        if selected is key and rows in bases:
-            return (names[role], step, bases.index(rows))
+    for (
+        role,
+        step,
+        rows,
+        _,
+        rescale,
+    ), selected in engine._selected.items():
+        if selected is key:
+            return (names[role], step, rows, rescale)
     return None
 
 
@@ -191,12 +242,30 @@ def _step(value: Any, step: tuple) -> Any:
         return value.__self__
     if kind == "function":
         return value.__func__
+    if kind == "engine_key_layout":
+        engine, device = value
+        role, source, prime_ids, digits, rotation_step = argument
+        layout = EvaluationKeyLayout(
+            role,
+            tuple(source),
+            tuple(prime_ids),
+            tuple(tuple(rows) for rows in digits),
+            rotation_step,
+        )
+        key = engine.select_key_layout(layout, device=device)
+        if key is None:
+            raise KeyError(f"no key matching declared layout {layout}")
+        return key
     if kind == "engine_key":
         # The engine root pairs the Engine with the execution device.
         engine, device = value
-        role, rotation_step, depth = argument
+        role, rotation_step, rows, rescale = argument
         return engine._evaluation_key(
-            _ROLES[role], rotation_step, engine.config.q_bases[depth], device
+            _ROLES[role],
+            rotation_step,
+            tuple(rows),
+            device,
+            rescale=rescale,
         )
     raise KeyError(kind)
 
@@ -320,9 +389,14 @@ class MaterialGuard:
     Materials in ``captured.sources`` are read from the call arguments;
     other materials are located from ``function`` or, for evaluation keys
     that ``engine`` selected from ``engine.keys``, as the key it selects for
-    the same role, rotation step and depth on ``device``. Materials that are not located stay bound as captured. A
+    the same role, rotation step and Q basis on ``device``. Materials that are not located stay bound as captured. A
     declared key matches keys of its layout on ``device``, the execution
     device.
+
+    The guard holds weak references to the bound objects and compares them by
+    identity: a call that reaches the bound object skips rebinding, and a call
+    that reaches another object, including after the bound object was
+    released, rebinds it when its layout matches.
     """
 
     def __init__(
@@ -333,10 +407,42 @@ class MaterialGuard:
         device: torch.device | None = None,
     ) -> None:
         self._entries: list[tuple[str, str, list[tuple], object]] = []
-        self._bound: dict[str, object] = {}
+        self._bound: dict[str, weakref.ref] = {}
         self._device = device
         unlocated = {}
+        selected = {}
+
+        from fhelium._mlir import ir
+
+        from ._key_policy import _IMPLICIT, _materials
+
+        for op in _materials(captured.module):
+            if _IMPLICIT not in op.attributes:
+                continue
+            symbol = ir.StringAttr(op.attributes["symbol"]).value
+            key = cast(KeySwitchKey, captured.materials[symbol])
+            role = next(
+                (name for name, cls in _ROLES.items() if type(key) is cls),
+                None,
+            )
+            if role is not None:
+                q = tuple(i for rows in key.digit_prime_ids for i in rows)
+                selected[symbol] = (
+                    role,
+                    q,
+                    key.prime_ids,
+                    key.digit_prime_ids,
+                    getattr(key, "rotation_step", None),
+                )
         for symbol, value in captured.materials.items():
+            if symbol in selected:
+                self._add(
+                    symbol,
+                    "engine",
+                    [("engine_key_layout", selected[symbol])],
+                    value,
+                )
+                continue
             path = captured.sources.get(symbol)
             if path is not None:
                 self._add(symbol, "arguments", list(path), value)
@@ -395,7 +501,7 @@ class MaterialGuard:
 
     def _add(self, symbol: str, root: str, path: list[tuple], value: object):
         self._entries.append((symbol, root, path, _layout(value, self._device)))
-        self._bound[symbol] = value
+        self._bound[symbol] = weakref.ref(value)
 
     @property
     def located(self) -> int:
@@ -420,12 +526,13 @@ class MaterialGuard:
                 ValueError,
             ):
                 return None
-            if value is self._bound[symbol]:
+            if value is self._bound[symbol]():
                 continue
             if _layout(value, self._device) != layout:
                 return None
             changed[symbol] = value
-        self._bound.update(changed)
+        for symbol, value in changed.items():
+            self._bound[symbol] = weakref.ref(value)
         return changed
 
 

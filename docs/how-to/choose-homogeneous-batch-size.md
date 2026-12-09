@@ -1,6 +1,6 @@
 # Choose a homogeneous batch size
 
-Homogeneous batching is a workload execution choice. It can reduce launch overhead and execute several independent messages together, but it also multiplies the active RNS/NTT working set. There is no batch size that is optimal for every preset, depth, GPU, and evaluator.
+Homogeneous batching is a workload execution choice. It can reduce launch overhead and execute several independent messages together, but it also multiplies the active RNS/NTT working set. There is no batch size that is optimal for every preset, level, GPU, and evaluator.
 
 Use the runnable [homogeneous batching tutorial](../tutorial/homogeneous-batching.md) before following this guide.
 
@@ -20,7 +20,7 @@ looped:   [evaluator(member) for member in ciphertext.unbind_batch()]
 Keep fixed:
 
 - cleartext inputs and expected outputs;
-- preset, depth, scale, and active prime ids;
+- preset, chain basis, scale, and prime ids;
 - NTT backend and direct keyset;
 - evaluator schedule, graph mode, and hoisting policy;
 - warmup, timed region, and synchronization rule.
@@ -49,7 +49,7 @@ $$
 W_{digit}=B\cdot |QP_{active}|\cdot N\cdot 8\ \text{bytes}.
 $$
 
-The full peak additionally includes NTT read/write traffic, key rows, two key-switch accumulators, automorphism temporaries, ciphertext outputs, and allocator behavior. The proxy still explains why the same B can be favorable at a later depth and unfavorable at depth zero.
+The full peak additionally includes NTT read/write traffic, key rows, two key-switch accumulators, automorphism temporaries, ciphertext outputs, and allocator behavior. The proxy still explains why the same B can be favorable at a later level and unfavorable at level zero.
 
 ```mermaid
 flowchart LR
@@ -67,11 +67,11 @@ flowchart LR
 
 Compare the complete active set with effective cache capacity. Multiple live tensors can cross the effective capacity threshold even when one digit alone is smaller than L2.
 
-## 4. Sweep the depths used by the evaluator
+## 4. Sweep the chain bases used by the evaluator
 
-Depth reduces the active Q rows. For `Preset.slots32768_scale40_depth34` in the reference configuration:
+Level reduces the active Q rows. For `Preset.slots32768_scale40_levels34` in the reference configuration:
 
-| Depth | Active QP rows | One-message extended QP digit |
+| Level | Active QP rows | One-message extended QP digit |
 | ---: | ---: | ---: |
 | 0 | 39 | 19.5 MiB |
 | 5 | 34 | 17.0 MiB |
@@ -81,7 +81,7 @@ Depth reduces the active Q rows. For `Preset.slots32768_scale40_depth34` in the 
 | 25 | 14 | 7.0 MiB |
 | 30 | 9 | 4.5 MiB |
 
-Do not benchmark only depth zero if production work mostly occurs near the end of the chain.
+Do not benchmark only the highest-level chain basis if production work mostly occurs near the end of the chain.
 
 ## 5. Measure latency and peak memory together
 
@@ -89,13 +89,13 @@ Run:
 
 ```bash
 python examples/06_eager_batching.py \
-  --preset slots32768-scale40-depth34 --depth 0 --batch-sizes 1,4,8
+  --preset slots32768-scale40-levels34 --level 0 --batch-sizes 1,4,8
 
 python examples/06_eager_batching.py \
-  --preset slots32768-scale40-depth34 --depth 20 --batch-sizes 1,4,8
+  --preset slots32768-scale40-levels34 --level 20 --batch-sizes 1,4,8
 
 python examples/06_eager_batching.py \
-  --preset slots32768-scale40-depth34 --depth 30 --batch-sizes 1,4,8
+  --preset slots32768-scale40-levels34 --level 30 --batch-sizes 1,4,8
 ```
 
 Repeat enough times for stable medians. If the production evaluator uses CUDA Graph, compare batch graph with a loop captured under the same policy; graph capture can remove much of the host-launch disadvantage of the loop.
@@ -122,7 +122,7 @@ Setup, key generation, and constant preparation were outside operator and worklo
 For `[1, slots]` versus `[slots]`:
 
 - NTT, plaintext multiply, relinearize, rotation, and decryption were generally within 0–4%;
-- later-depth rescale reached about 6% overhead;
+- later-level rescale reached about 6% overhead;
 - encode reached 12–13%, but the absolute difference was about 0.018 ms;
 - complete matrix-vector (MxV) and rotate-many workloads were approximately at parity.
 
@@ -141,11 +141,11 @@ Values below are `loop latency / batch latency`; values below one favor the loop
 | `logN = 16`, L30 | 4 | 1.93x | 3.47x | 3.47x | 1.52x | 1.57x | 2.58x | 2.38x |
 |  | 8 | 2.27x | 5.11x | 2.29x | 1.55x | 1.56x | 3.66x | 3.37x |
 
-The mechanism is operation-specific. Encode and decrypt can benefit while a key-switch-heavy evaluator at the same depth loses.
+The mechanism is operation-specific. Encode and decrypt can benefit while a key-switch-heavy evaluator at the same level loses.
 
 ### `logN = 16` crossover
 
-| Depth | B4 NTT | B8 NTT | B4 relin | B8 relin | B4 MxV-8 | B8 MxV-8 |
+| Level | B4 NTT | B8 NTT | B4 relin | B8 relin | B4 MxV-8 | B8 MxV-8 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 0 | 0.85x | 0.63x | 0.92x | 0.72x | 0.84x | 0.70x |
 | 5 | 0.90x | 0.82x | 0.89x | 0.76x | 0.84x | 0.73x |
@@ -172,11 +172,11 @@ On this GPU, B4 became useful earlier than B8. Key-switch and complete-workload 
 
 ## Hardware contrast: RTX A6000
 
-A second historical measurement on 2026-07-25 used commit `9f4a1756bc20dd17f172b70ae88b9cf1ffd855c4` and one NVIDIA RTX A6000 (SM86, 6 MiB L2, 47.4 GiB device memory). The same-build batch and loop paths matched exactly at the ciphertext-data depth. Singleton batches remained at parity: the median loop/batch ratio was 1.001x for `logN = 14` and 1.000x for both `logN = 15` and `logN = 16`.
+A second historical measurement on 2026-07-25 used commit `9f4a1756bc20dd17f172b70ae88b9cf1ffd855c4` and one NVIDIA RTX A6000 (SM86, 6 MiB L2, 47.4 GiB device memory). The same-build batch and loop paths matched exactly at the ciphertext-data level. Singleton batches remained at parity: the median loop/batch ratio was 1.001x for `logN = 14` and 1.000x for both `logN = 15` and `logN = 16`.
 
 The one-message QP digit size identifies whether increasing B creates a new fit-to-spill transition:
 
-| `logN` / depth | Active QP rows | QP digit per message | Measured behavior |
+| `logN` / level | Active QP rows | QP digit per message | Measured behavior |
 | --- | ---: | ---: | --- |
 | 14 / L0 | 9 | 1.125 MiB | B4/B8 eager evaluators benefited from launch amortization. |
 | 14 / L3 | 6 | 0.750 MiB | B8 MxV-8 reached 2.55x. |
@@ -198,7 +198,7 @@ CUDA Graph also changed the policy because it removed most of the loop's host-su
 | `logN = 16`, L0 B8 MxV-8, radix16 | 1.05x | 1.04x |
 | `logN = 16`, L25 B8 MxV-8, radix16 | 1.07x | 1.03x |
 
-On this A6000, `logN = 15` exposed the clearest fit-to-spill loss: one depth-zero message was close to the 6 MiB L2 capacity, while even B2 was not. At `logN = 16`, L0 B1 was already larger than L2, so increasing B did not introduce the same new cache transition. The genuine radix-16 backend reduced enough transform work to retain small batch gains. A dispatch rule therefore needs measured backend structure and graph policy in addition to L2 size.
+On this A6000, `logN = 15` exposed the clearest fit-to-spill loss: one level-zero message was close to the 6 MiB L2 capacity, while even B2 was not. At `logN = 16`, L0 B1 was already larger than L2, so increasing B did not introduce the same new cache transition. The genuine radix-16 backend reduced enough transform work to retain small batch gains. A dispatch rule therefore needs measured backend structure and graph policy in addition to L2 size.
 
 ## 6. Put the choice in application code
 
@@ -219,13 +219,13 @@ A reasonable starting policy for the reference GPU was:
 logN = 14:
     benchmark and normally batch B4/B8
 
-logN = 16 depth <= 15, key-switch-heavy workload:
+logN = 16 level <= 15, key-switch-heavy workload:
     normally loop
 
-logN = 16 depth 20:
+logN = 16 level 20:
     test B4; normally loop B8
 
-logN = 16 depth >= 25:
+logN = 16 level >= 25:
     benchmark and normally batch B4/B8
 ```
 
@@ -245,11 +245,11 @@ logN = 16:
     begin with radix16_compact and treat measured batch gains as modest
 ```
 
-Re-run the example when the GPU, backend, preset, depth distribution, graph policy, workload, or memory budget changes.
+Re-run the example when the GPU, backend, preset, distribution of chain bases, graph policy, workload, or memory budget changes.
 
 ## Verify the outcome
 
-Choose the smallest batch that meets the application’s throughput target without violating latency or memory limits. Retain unbatched, B1, and larger-batch results with active depth and operation schedule; do not merge measurements across incompatible signatures.
+Choose the smallest batch that meets the application’s throughput target without violating latency or memory limits. Retain unbatched, B1, and larger-batch results with active level and operation schedule; do not merge measurements across incompatible signatures.
 
 ## Related documentation
 

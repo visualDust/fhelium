@@ -18,8 +18,8 @@ __global__ void inverse_ntt_power_of_two_radix_digit_kernel(
     const int start_stage,
     const int outer_twiddle_offset) {
   constexpr int RADIX = 1 << RADIX_BITS;
-  const int prime_row = blockIdx.x;
-  const int batch = blockIdx.z;
+  const int prime_row = blockIdx.z;
+  const int batch = blockIdx.x;
   const int tuple = blockIdx.y * kCudaBlockSize + threadIdx.x;
   const int N = static_cast<int>(a_acc.size(2));
   const int coefficient_stride = 1 << start_stage;
@@ -391,8 +391,8 @@ __global__ void inverse_ntt_radix16_smem_two_digit_prefix_kernel(
     const int first_outer_twiddle_offset,
     const int second_outer_twiddle_offset) {
   constexpr int TILE_SIZE = fhelium::ntt::kNttSharedMemoryTileSize;
-  const int prime_row = blockIdx.x;
-  const int batch = blockIdx.z;
+  const int prime_row = blockIdx.z;
+  const int batch = blockIdx.x;
   const int tile_base = blockIdx.y * TILE_SIZE;
   extern __shared__ char shared_bytes[];
   auto* data = reinterpret_cast<scalar_t*>(shared_bytes);
@@ -458,16 +458,23 @@ void launch_inverse_ntt_radix16_smem_two_digit_prefix_cuda(
   constexpr int THREAD_COUNT = 64;
   const int rows = static_cast<int>(a_acc.size(1));
   const int N = static_cast<int>(a_acc.size(2));
-  const dim3 grid(rows, N / TILE_SIZE, a_acc.size(0));
+  const dim3 grid(a_acc.size(0), N / TILE_SIZE, rows);
   const size_t shared_bytes = 2 * TILE_SIZE * sizeof(scalar_t);
-  inverse_ntt_radix16_smem_two_digit_prefix_kernel<scalar_t>
-      <<<grid, THREAD_COUNT, shared_bytes, stream>>>(
-          a_acc,
-          outer_twiddles_acc,
-          radix_root_powers_acc,
-          params_acc,
-          first_outer_twiddle_offset,
-          second_outer_twiddle_offset);
+  fhelium_launch(
+      inverse_ntt_radix16_smem_two_digit_prefix_kernel<scalar_t>,
+      grid,
+      THREAD_COUNT,
+      shared_bytes,
+      stream,
+      [&](fhelium::describe::Work& work) {
+        describe_ntt_stages(work, a_acc, 8, outer_twiddles_acc.data(), N);
+      },
+      a_acc,
+      outer_twiddles_acc,
+      radix_root_powers_acc,
+      params_acc,
+      first_outer_twiddle_offset,
+      second_outer_twiddle_offset);
 }
 
 template <typename scalar_t, int ROOT_ORDER>
@@ -484,8 +491,8 @@ __global__ void inverse_ntt_power_of_two_radix_smem_prefix_kernel(
     const int outer_offset3) {
   constexpr int TILE_SIZE = fhelium::ntt::kNttSharedMemoryTileSize;
   constexpr int RADIX_BITS = ROOT_ORDER == 16 ? 4 : (ROOT_ORDER == 8 ? 3 : 2);
-  const int prime_row = blockIdx.x;
-  const int batch = blockIdx.z;
+  const int prime_row = blockIdx.z;
+  const int batch = blockIdx.x;
   const int tile_base = blockIdx.y * TILE_SIZE;
   extern __shared__ char shared_bytes[];
   auto* data = reinterpret_cast<scalar_t*>(shared_bytes);
@@ -597,19 +604,33 @@ void launch_inverse_ntt_fixed_radix_smem_prefix_cuda(
   constexpr int THREAD_COUNT = 128;
   const int rows = static_cast<int>(a_acc.size(1));
   const int N = static_cast<int>(a_acc.size(2));
-  const dim3 grid(rows, N / TILE_SIZE, a_acc.size(0));
+  const dim3 grid(a_acc.size(0), N / TILE_SIZE, rows);
   const size_t shared_bytes = 2 * TILE_SIZE * sizeof(scalar_t);
-  inverse_ntt_power_of_two_radix_smem_prefix_kernel<scalar_t, ROOT_ORDER>
-      <<<grid, THREAD_COUNT, shared_bytes, stream>>>(a_acc,
-                                                     outer_twiddles_acc,
-                                                     radix_root_powers_acc,
-                                                     params_acc,
-                                                     start_stage,
-                                                     digit_count,
-                                                     outer_offset0,
-                                                     outer_offset1,
-                                                     outer_offset2,
-                                                     outer_offset3);
+  fhelium_launch(
+      inverse_ntt_power_of_two_radix_smem_prefix_kernel<scalar_t, ROOT_ORDER>,
+      grid,
+      THREAD_COUNT,
+      shared_bytes,
+      stream,
+      [&](fhelium::describe::Work& work) {
+        int bits = 0;
+        while ((1 << bits) < ROOT_ORDER) ++bits;
+        describe_ntt_stages(work,
+                            a_acc,
+                            int64_t{digit_count} * bits,
+                            outer_twiddles_acc.data(),
+                            N);
+      },
+      a_acc,
+      outer_twiddles_acc,
+      radix_root_powers_acc,
+      params_acc,
+      start_stage,
+      digit_count,
+      outer_offset0,
+      outer_offset1,
+      outer_offset2,
+      outer_offset3);
 }
 
 template <typename scalar_t, int RADIX_BITS, int ROOT_ORDER>
@@ -626,14 +647,25 @@ void launch_inverse_ntt_fixed_radix_digit_cuda(
   const int N = static_cast<int>(a_acc.size(2));
   const int tuple_count = N >> RADIX_BITS;
   const dim3 grid(
-      rows, (tuple_count + kCudaBlockSize - 1) / kCudaBlockSize, a_acc.size(0));
-  inverse_ntt_power_of_two_radix_digit_kernel<scalar_t, RADIX_BITS, ROOT_ORDER>
-      <<<grid, kCudaBlockSize, 0, stream>>>(a_acc,
-                                            outer_twiddles_acc,
-                                            radix_root_powers_acc,
-                                            params_acc,
-                                            start_stage,
-                                            outer_twiddle_offset);
+      a_acc.size(0), (tuple_count + kCudaBlockSize - 1) / kCudaBlockSize, rows);
+  fhelium_launch(
+      inverse_ntt_power_of_two_radix_digit_kernel<scalar_t,
+                                                  RADIX_BITS,
+                                                  ROOT_ORDER>,
+      grid,
+      kCudaBlockSize,
+      0,
+      stream,
+      [&](fhelium::describe::Work& work) {
+        describe_ntt_stages(
+            work, a_acc, RADIX_BITS, outer_twiddles_acc.data(), N);
+      },
+      a_acc,
+      outer_twiddles_acc,
+      radix_root_powers_acc,
+      params_acc,
+      start_stage,
+      outer_twiddle_offset);
 }
 
 template <typename scalar_t, int RADIX_BITS, int ROOT_ORDER>

@@ -77,7 +77,7 @@ class Polynomial:
         Chebyshev approximation created on a physical interval other than
         $[-1,1]$, callers must first apply the same affine normalization
         described by the approximator.  This method is a numerical oracle; it
-        does not model CKKS rounding or depth consumption.
+        does not model CKKS rounding or level consumption.
         """
 
         x = np.asarray(values)
@@ -123,7 +123,7 @@ class ChebyshevInterpolator:
         Coefficients in the returned object are functions of normalized $x$,
         not directly of physical $t$. The consuming evaluator must therefore
         normalize its ciphertext to $x$ and account for any
-        depth spent on that affine map.
+        level spent on that affine map.
 
         `max_error` is measured on `error_samples` equally spaced normalized
         coordinates after fitting. Approximation runs on CPU binary64/complex128

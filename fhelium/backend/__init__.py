@@ -2,6 +2,8 @@
 
 from .distributed import (
     TorchBroadcastImplementation,
+    TorchAllGatherImplementation,
+    TorchGatherImplementation,
     TorchCiphertextAllReduceImplementation,
     TorchProcessGroupQueryImplementation,
     distributed_operation_contributions,
@@ -24,6 +26,8 @@ from .workspace import BackendWorkspace
 __all__ = [
     "BackendWorkspace",
     "TorchBroadcastImplementation",
+    "TorchAllGatherImplementation",
+    "TorchGatherImplementation",
     "TorchCiphertextAllReduceImplementation",
     "DEVICE_RESOURCE_KIND",
     "ImplementationRegistry",

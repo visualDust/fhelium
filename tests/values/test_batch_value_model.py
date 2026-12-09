@@ -1,5 +1,7 @@
 """Shape, compatibility, and aliasing invariants for dense CKKS batches."""
 
+import math
+
 import pytest
 import torch
 
@@ -13,7 +15,6 @@ def _ciphertext(value: int = 0, *, batch_shape=()) -> Ciphertext:
     data = torch.full((2, *batch_shape, 3, 8), value, dtype=torch.int64)
     return Ciphertext(
         data=data,
-        depth=2,
         scale=float(2**40),
         prime_ids=(2, 3, 4),
     )
@@ -56,9 +57,9 @@ def test_ciphertext_stack_batch_is_explicit_copy_and_unbind_returns_views():
 def test_ciphertext_stack_batch_rejects_heterogeneous_exact_state():
     first = _ciphertext()
     second = _ciphertext()
-    second.depth += 1
+    second.scale *= 2
 
-    with pytest.raises(ValueError, match="depth"):
+    with pytest.raises(ValueError, match="scale"):
         Ciphertext.stack_batch([first, second])
 
 
@@ -82,7 +83,6 @@ def test_ciphertext_batch_slice_preserves_state_and_aliases():
     selected = batch.slice_batch(1, 4, dim=-1)
     assert selected.batch_shape == (4, 3)
     assert selected.prime_ids == batch.prime_ids
-    assert selected.depth == batch.depth
     assert selected.scale == batch.scale
     assert selected.polynomial_domain == batch.polynomial_domain
     assert selected.residue_representation == batch.residue_representation
@@ -111,20 +111,17 @@ def test_ciphertext_limb_slice_preserves_all_batch_dimensions():
 def test_plaintext_batch_shape_and_slices_follow_active_representation():
     slots = Plaintext(
         message=torch.zeros(6, 4, dtype=torch.complex128),
-        depth=0,
         scale=float(2**40),
     )
     coefficients = Plaintext(
         message=None,
-        depth=0,
         scale=float(2**40),
-        data=torch.zeros(6, 8, dtype=torch.int64),
+        data=torch.zeros(6, 8, dtype=torch.float64),
         representation="integer_coefficients",
         polynomial_domain="coefficient",
     )
     rns = Plaintext(
         message=None,
-        depth=0,
         scale=float(2**40),
         data=torch.zeros(6, 3, 8, dtype=torch.int64),
         representation="rns",
@@ -145,7 +142,6 @@ def test_plaintext_batch_shape_and_slices_follow_active_representation():
 
     approximate = Plaintext(
         message=None,
-        depth=0,
         scale=float(2**40),
         data=torch.zeros(6, 8, dtype=torch.float64),
         representation="approximate_coefficients",
@@ -170,7 +166,6 @@ def test_compressed_batch_slice_keeps_payload_and_implicit_views_together():
         implicit_data=torch.ones(2, 4, 3, dtype=torch.int64),
         ring_dimension=8,
         compression_layout="strided_sparse",
-        depth=2,
         scale=float(2**40),
         prime_ids=(2, 3, 4),
         polynomial_domain="coefficient",
@@ -199,7 +194,6 @@ def test_compressed_batch_slice_keeps_payload_and_implicit_views_together():
 )
 def test_rns_value_batch_and_limb_views_compose(kind):
     state = dict(
-        depth=2,
         scale=float(2**40),
         prime_ids=(2, 3, 4),
         polynomial_domain="coefficient",
@@ -233,7 +227,6 @@ def test_rns_value_batch_and_limb_views_compose(kind):
     assert selected.batch_shape == (4, 2)
     assert selected.limb_count == 2
     assert selected.prime_ids == (3, 4)
-    assert selected.depth == source.depth
     assert selected.scale == source.scale
     assert selected.modulus_basis == source.modulus_basis
     assert selected.polynomial_domain == source.polynomial_domain
@@ -280,7 +273,6 @@ def test_plaintext_stack_batch_is_explicit_copy_and_unbind_returns_views():
     values = [
         Plaintext(
             message=torch.full((4,), value, dtype=torch.float64),
-            depth=0,
             scale=float(2**40),
         )
         for value in (1, 2, 3)
@@ -300,7 +292,7 @@ def test_plaintext_stack_batch_is_explicit_copy_and_unbind_returns_views():
 
 def test_scalar_slot_plaintexts_cannot_be_batch_stacked_ambiguously():
     values = [
-        Plaintext(message=torch.tensor(value), depth=0, scale=float(2**40))
+        Plaintext(message=torch.tensor(value), scale=float(2**40))
         for value in (2.0, 3.0)
     ]
 
@@ -312,24 +304,22 @@ def test_zero_sized_batch_dimensions_are_rejected():
     with pytest.raises(ValueError, match="batch dimensions must be nonzero"):
         Ciphertext(
             data=torch.empty(2, 0, 3, 8, dtype=torch.int64),
-            depth=0,
             scale=float(2**40),
             prime_ids=(0, 1, 2),
         )
     with pytest.raises(ValueError, match="cannot be empty"):
         Plaintext(
             message=torch.empty(0, 8),
-            depth=0,
             scale=float(2**40),
         )
 
 
 def test_slot_embedding_preserves_leading_batch_dimensions():
     messages = torch.randn(3, 2, 4, dtype=torch.float64)
-    tables = slot_embedding.embedding_tables(16, 3, "cpu")
+    tables = slot_embedding.embedding_tables(16, "cpu")
     seed = torch.zeros(5, dtype=torch.int64)
     encoded = ckks_ops.encode(
-        messages, tables["pre"], tables["twister"], seed, 2.0**20
+        messages, tables["pre"], tables["twister"], seed, 2.0**20, math.inf
     )
     decoded = ckks_ops.decode(
         encoded.to(torch.float64),
@@ -355,14 +345,14 @@ def batch_engine():
         pytest.skip("CUDA is not available")
     previous_device = torch.get_default_device()
     torch.set_default_device("cuda:0")
-    yield Engine(Preset.slots8192_scale40_depth7)
+    yield Engine(Preset.slots8192_scale40_levels7)
     torch.set_default_device(previous_device)
 
 
 @pytest.fixture(scope="module")
 def cpu_batch_engine():
     return Engine(
-        Preset.slots8192_scale40_depth7,
+        Preset.slots8192_scale40_levels7,
         ntt_backend="radix2_indexed",
     )
 
@@ -496,9 +486,7 @@ def test_batched_multiply_relinearize_pipeline(batch_engine):
 
     operand = batch_engine.coefficient_domain_to_ntt_domain(ciphertext)
     triplet = batch_engine.multiply(operand, operand)
-    product = batch_engine.rescale_to_next_depth(
-        batch_engine.relinearize(triplet)
-    )
+    product = batch_engine.rescale(batch_engine.relinearize(triplet))
     decoded = batch_engine.decrypt_message(product, is_real=True)
 
     assert triplet.data.shape[:2] == (3, 2)
@@ -523,7 +511,7 @@ def test_batched_plaintext_operations(batch_engine):
     )
 
     added = batch_engine.add_plaintext(ciphertext, addend)
-    multiplied = batch_engine.rescale_to_next_depth(
+    multiplied = batch_engine.rescale(
         batch_engine.ntt_domain_to_coefficient_domain(
             batch_engine.multiply_plaintext(
                 batch_engine.coefficient_domain_to_ntt_domain(ciphertext),
@@ -574,7 +562,7 @@ def test_unbatched_public_plaintext_constants_broadcast_without_copy(
     added = batch_engine.add_plaintext(ciphertext, addend)
     ciphertext_ntt = batch_engine.coefficient_domain_to_ntt_domain(ciphertext)
     product = batch_engine.multiply_plaintext(ciphertext_ntt, multiplier)
-    multiplied = batch_engine.rescale_to_next_depth(
+    multiplied = batch_engine.rescale(
         batch_engine.ntt_domain_to_coefficient_domain(product)
     )
 
@@ -729,18 +717,13 @@ def test_batched_rotation_conjugation_and_explicit_key_switch(batch_engine):
 def test_batch_mismatch_rejection(batch_engine):
     messages = _messages(torch.get_default_device())
     ciphertext = batch_engine.encrypt_message(messages)
-    with pytest.raises(RuntimeError, match="operand batch counts differ"):
-        batch_engine.add(ciphertext, ciphertext.select_batch(0))
-
     ntt = batch_engine.coefficient_domain_to_ntt_domain(ciphertext)
-    with pytest.raises(RuntimeError, match="exactly two components"):
-        batch_engine.multiply(ntt, ntt.select_batch(0))
 
     mismatched_messages = torch.stack((messages[0], messages[0], messages[0]))
     plaintext = batch_engine.prepare_plaintext_for_addition(
         batch_engine.encode(mismatched_messages)
     )
-    with pytest.raises(RuntimeError, match="operand batch counts differ"):
+    with pytest.raises(RuntimeError, match="broadcast"):
         batch_engine.add_plaintext(ciphertext, plaintext)
 
     singleton_batched_plaintext = batch_engine.prepare_plaintext_for_addition(

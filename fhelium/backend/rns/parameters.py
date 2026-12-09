@@ -25,12 +25,11 @@ class RnsRowParameters:
     Mixed-radix tables exist only for multi-row source digits. Normalizers have
     shape ``[digit - 1]``; propagation coefficients have shape
     ``[digit - 1, digit]``; basis-extension coefficients have shape
-    ``[digit - 1, destination_limb]`` in depth-zero QP destination
-    order. Their entries include the Montgomery factors required by their
+    ``[digit - 1, destination_limb]`` in the layout's QP destination
+    order (every Q prime, then every P prime). Their entries include the Montgomery factors required by their
     native consumers.
 
-    ``parameter_row_start`` identifies the first row in the context's
-    depth-zero QP order. ``native_parameters`` is the cached
+    ``parameter_row_start`` is the first prime id. ``native_parameters`` is the cached
     ``[parameter, limb]`` table consumed by native RNS kernels; it is a
     zero-copy view when ``prime_ids`` is one interval and a gathered copy
     otherwise.
@@ -55,9 +54,8 @@ class RnsRowParameters:
 class RnsParameterStore:
     r"""Build context-owned parameter views for RNS basis extension.
 
-    Each store belongs to one device-local context with ``[Q | P]`` prime
-    order. The configured depth bases select active Q intervals; a QP basis
-    appends the fixed P rows. Interval selections are views of the source
+    Each store belongs to one device-local context whose tables are in prime-id
+    order. A chain basis selects its Q rows; a QP basis appends the P rows. Interval selections are views of the source
     table storage; other selections gather rows in the requested order.
     """
 
@@ -82,9 +80,7 @@ class RnsParameterStore:
         self.montgomery_parameters = montgomery_parameters
         self.device = device
         self.torch_dtype = torch_dtype
-        self.basis_count = rns_layout.chain.basis_count
-        self.qp_row_stop = rns_layout.chain.total_modulus_count
-        self.q_row_stop = rns_layout.chain.num_q_primes
+        self.qp_row_stop = len(moduli)
         self.montgomery_reduction_parameter_tables = (
             montgomery_reduction_parameter_tables
         )
@@ -119,21 +115,19 @@ class RnsParameterStore:
         return result
 
     def basis_parameters(
-        self, depth: int, *, include_p: bool = False
+        self, basis, *, include_p: bool = False
     ) -> RnsRowParameters:
         return self.row_parameters(
-            self._active_basis_key(depth, include_p=include_p)
+            self.rns_layout.prime_ids(basis, include_p=include_p)
         )
 
     def twice_modulus_for_basis(
-        self, depth: int, *, include_p: bool = False
+        self, basis, *, include_p: bool = False
     ) -> torch.Tensor:
-        return self.basis_parameters(depth, include_p=include_p).twice_modulus
+        return self.basis_parameters(basis, include_p=include_p).twice_modulus
 
-    def moduli_for_basis(
-        self, depth: int, *, include_p: bool = False
-    ) -> list[int]:
-        return list(self.basis_parameters(depth, include_p=include_p).moduli)
+    def moduli_for_basis(self, basis, *, include_p: bool = False) -> list[int]:
+        return list(self.basis_parameters(basis, include_p=include_p).moduli)
 
     def _build_row_parameters(
         self, prime_ids: tuple[int, ...]
@@ -167,30 +161,27 @@ class RnsParameterStore:
             moduli=tuple(self.moduli[i] for i in prime_ids),
         )
 
-    def _active_basis_key(
-        self, depth: int, *, include_p: bool
-    ) -> tuple[int, ...]:
-        return self.rns_layout.prime_ids(depth, include_p=include_p)
-
     def _required_row_keys(self) -> list[tuple[int, ...]]:
-        full_rows = len(self.rns_layout.prime_ids(0, include_p=True))
-        keys: list[tuple[int, ...]] = [(row_id,) for row_id in range(full_rows)]
+        layout = self.rns_layout
+        keys: list[tuple[int, ...]] = [
+            (row_id,) for row_id in range(self.qp_row_stop)
+        ]
         keys.extend(
-            self._active_basis_key(depth, include_p=include_p)
-            for depth in range(self.basis_count)
+            layout.prime_ids(basis, include_p=include_p)
+            for basis in layout.chain
             for include_p in (False, True)
         )
         keys.extend(
             digit_spec.prime_ids
-            for depth in range(self.rns_layout.basis_count)
-            for digit_spec in self.rns_layout.digit_specs(depth)
+            for basis in layout.chain
+            for digit_spec in layout.digit_specs(basis)
         )
-        keys.append(self.rns_layout.chain.p_prime_ids)
+        keys.append(layout.p_prime_ids)
         return list(dict.fromkeys(key for key in keys if key))
 
     def _attach_basis_extension_coefficients(self) -> None:
-        for depth in range(self.rns_layout.basis_count):
-            for spec in self.rns_layout.digit_specs(depth):
+        for basis in self.rns_layout.chain:
+            for spec in self.rns_layout.digit_specs(basis):
                 self.row_parameters(spec.prime_ids)
 
     def _attach_digit_coefficients(
@@ -207,7 +198,7 @@ class RnsParameterStore:
         ]
         destination_moduli = [
             self.montgomery_parameters.moduli[index]
-            for index in self.rns_layout.prime_ids(0, include_p=True)
+            for index in self.rns_layout.qp_prime_ids
         ]
         normalizers, propagation, extension = rns_ops.mixed_radix_tables(
             source_moduli, destination_moduli, self.torch_dtype

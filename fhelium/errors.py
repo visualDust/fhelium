@@ -36,20 +36,17 @@ class SecurityBudgetExceededError(ConfigurationError):
         self,
         *,
         ring_dimension: int,
-        max_depth: int,
         maximum_modulus_bits: int,
         requested_modulus_bits: int,
     ) -> None:
         self.ring_dimension = int(ring_dimension)
-        self.max_depth = int(max_depth)
         self.maximum_modulus_bits = int(maximum_modulus_bits)
         self.requested_modulus_bits = int(requested_modulus_bits)
         super().__init__(
             "Requested modulus chain exceeds the security budget: "
             f"requested_modulus_bits={self.requested_modulus_bits}, "
             f"maximum_modulus_bits={self.maximum_modulus_bits}, "
-            f"ring_dimension={self.ring_dimension}, "
-            f"max_depth={self.max_depth}."
+            f"ring_dimension={self.ring_dimension}."
         )
 
 
@@ -76,6 +73,18 @@ class SecurityParametersUnsupportedError(ConfigurationError):
             f"target_bits={self.target_bits}, "
             f"secret_distribution={self.secret_distribution!r}, "
             f"error_stddev={self.error_stddev!r}. {self.reason}"
+        )
+
+
+class ParameterDigestMismatchError(ConfigurationError):
+    """A serialized value records the parameter digest of another CKKS parameter set."""
+
+    def __init__(self, *, recorded: str, expected: str) -> None:
+        self.recorded = recorded
+        self.expected = expected
+        super().__init__(
+            "The value was produced under other CKKS parameters: recorded "
+            f"parameter digest {recorded}, expected {expected}"
         )
 
 
@@ -424,15 +433,17 @@ class SecretKeyModulusBasisError(StateError):
         )
 
 
-class MaximumDepthError(StateError):
-    """No further depth drop is available for a ciphertext."""
+class ChainEndError(StateError):
+    """The modulus chain has no basis after a value's basis.
 
-    def __init__(self, *, depth: int, maximum_depth: int) -> None:
-        self.depth = int(depth)
-        self.maximum_depth = int(maximum_depth)
+    ``prime_ids`` is the Q basis of the value: the last chain basis, or a basis outside the chain for which the caller gave no target.
+    """
+
+    def __init__(self, *, prime_ids: tuple[int, ...]) -> None:
+        self.prime_ids = tuple(prime_ids)
         super().__init__(
-            "Ciphertext modulus-chain depth is exhausted: "
-            f"depth={self.depth}, maximum_depth={self.maximum_depth}."
+            "The modulus chain has no next basis for the Q basis "
+            f"{list(self.prime_ids)}; bootstrap the value or give a target basis."
         )
 
 
@@ -443,9 +454,9 @@ __all__ = [
     "CudaGraphInputError",
     "ExecutionError",
     "ExecutionInputError",
+    "ChainEndError",
     "FHEliumError",
     "InvalidScaleError",
-    "MaximumDepthError",
     "PolynomialDomainError",
     "ResidencyBudgetError",
     "ResidencyClosedError",

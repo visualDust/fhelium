@@ -1,96 +1,90 @@
-# Programming CKKS with FHElium
+# Programming reference
 
-## Choose a preset
+## Parameters and devices
 
-1. Count slots. A ring with `logN = k` has `2^(k-1)` complex slots; count padding and intermediate layouts. Presets: `slots8192` (logN 14), `slots16384` (15), `slots32768` (16), `slots65536` (17).
-2. Count depth. Each rescale consumes one depth: a ciphertext × ciphertext product followed by relinearize-and-rescale, a plaintext product followed by rescale, and each multiplicative level of a polynomial. Example: `(W x)` by a plaintext linear transform (1) then a degree-7 polynomial by Paterson-Stockmeyer (about 3–4) needs about 5 depths; `slots8192-scale40-depth7` fits.
-3. Choose the scale. 40-bit scales are the usual default; 30-bit gives more depth with less precision, 50-bit the opposite. Scale bits set precision, not range; keep magnitudes of inputs and intermediates bounded (polynomial approximations assume an input interval).
-4. Bootstrapping: use a `-boot{k}` preset (`slots32768-scale40-depth29-boot13` etc.); `k` application depths remain after each refresh.
-5. Inspect: `config = fh.CkksConfig.parse(preset)`; `config.max_depth`, `config.q_bases`, `config.scale_at(d)`, `config.num_slots`, `config.logN`. `examples/03_eager_depth_and_scale.py --preset NAME` prints the chain.
+```python
+import torch
+import fhelium as fh
+from fhelium.eager import Engine
 
-Depth is a consumed-depth index: 0 is the full Q basis, `engine.max_depth` is the last usable depth, `engine.depth_remaining(value)` is the number of rescales left. Report depth transitions as `input depth -> output depth`.
+parameters = fh.CkksParameters.parse(fh.Preset.slots8192_scale40_levels7)
+engine = Engine(parameters, allow_automatic_key_generation=False)
+device = torch.device("cpu")
+sk = engine.create_secret_key(device=device)
+pk = engine.create_public_key(sk, device=device)
+```
 
-Residues are `torch.int32` when every prime is below 2^30 (all built-in presets) and `torch.int64` otherwise; `engine.dtype` reports it.
+Preset names are `slots{n}-scale{bits}-levels{L}`, with an optional `-boot{k}` suffix. For example, `fh.Preset.slots32768_scale40_levels29_boot13` has string value `slots32768-scale40-levels29-boot13`. Iterate `fh.Preset` to inspect the supported choices. Built-in presets use primes below `2^30` and int32 residues; `engine.dtype` reports the selected residue dtype.
+
+The Engine owns parameters and resources; operations run on their operands' devices. Tensor messages retain their device unless `device=` is supplied, and factories follow PyTorch's default device. `value.to(device)` moves a value. `parameters.chain[level]` gives the basis with that many rescale transitions remaining; `engine.levels_remaining(value)` reports its level.
 
 ## Keys
 
 ```python
-engine = Engine(fh.Preset.slots16384_scale40_depth16)
-sk = engine.create_secret_key(device=device)
-pk = engine.create_public_key(sk, device=device)
 relin = engine.create_relinearization_key(sk, device=device)
-rot = {s: engine.create_rotation_key(s, sk, device=device) for s in steps}
-conj = engine.create_conjugation_key(sk, device=device)
-keys = fh.EvaluationKeySet([relin, *rot.values()])
+rotation = engine.create_rotation_key(1, sk, device=device)
+keys = fh.EvaluationKeySet([relin, rotation])
+engine.keys.update(keys)
+x = engine.encrypt_message(torch.ones(engine.num_slots), pk, device=device)
 ```
 
-- Rotation steps follow `torch.roll(message, shifts=step)`.
-- Required steps: `linear.plan(t).required_rotation_offsets(t)` for a linear transform; `bootstrap.create_evaluation_keys(engine, plan, sk)` adds all bootstrap keys to `engine.keys` (`plan.key_requirements` lists them); for a compiled function, `compiled.required_keys(*args)` returns its `EvaluationKeyRequirements`, and `engine.create_keys(requirements, device=...)` generates them.
-- Keys are created at `source_depth=0` by default and serve every lower depth. `Engine(expand_keys=True)` (default) stores expanded key layouts; compact keys loaded from files are expanded with `KeySwitchKey.expand()` when needed.
-- Ciphertext operators and keyless methods (`rotate_by_step`, `relinearize(v)` without a key, `rotation_key(step)`) select keys from `engine.keys` (add keys with `engine.keys.update(...)`, or share a set with `Engine(config, keys=keys)`). With the default `allow_automatic_key_generation=True` they generate missing keys from the secret key and add them to `engine.keys`; use `Engine(..., allow_automatic_key_generation=False)` in deployments so missing keys raise `KeyError` instead. Linking and `fc.load` never generate keys. A Tensor message stays on its device; lists, scalars and keys without `device=` use PyTorch's default device.
-- Docs: [Manage evaluation keys](https://fhelium.550w.host/how-to/provision-keyset), example 02.
+Operators and keyless methods select from `engine.keys`. An Engine with automatic generation enabled can create missing keys from its secret key; deployment uses `allow_automatic_key_generation=False` and supplies the required inventory. `compiled.required_keys(*args)` returns requirements that `engine.create_keys(requirements, sk, device=...)` can provision. Bootstrap key creation uses `bootstrap.create_evaluation_keys`.
 
-## State transitions
+A key's source prime basis, digits, auxiliary primes, role, and rotation step describe its supported layout. Default creation uses the configuration's top basis; derived layouts can reduce application-key cost. `engine.declare_key` creates a layout without numerical data for preparation/export. Calling an evaluator requires actual key data. Keys on other devices can be moved or replicated with the Engine's replication option.
 
-| Operation | Input requirement | Result |
+## Value transitions
+
+| Operation | Required state | Result |
 | --- | --- | --- |
-| `encrypt_message(m, pk, depth=d)` | — | depth d, default scale of d, coefficient domain |
-| `coefficient_domain_to_ntt_domain(c)` / inverse | — | domain changes; depth and scale unchanged |
-| `add`, `subtract` | same depth, scale, domain | same state |
-| `multiply(a, b)` | NTT domain, same depth | 3 components, scale `sa*sb` |
-| `relinearize(c, key, rescale=False)` | 3 components | 2 components; with `rescale=True` depth+1 and scale divided by the dropped primes |
-| `multiply_plaintext(c, p)` | p prepared at c's depth | scale `sc*sp`, no implicit rescale |
-| `rescale_to_next_depth(c)` | — | depth+1, scale `s*R/D` (D: Q primes dropped, R: Q primes added; either may be several) |
-| `mod_switch_to_depth(c, d)` | d ≥ c.depth | depth d, scale unchanged |
-| `rotate_with_key(c, key)` | key for the step | same depth and scale |
-| `reinterpret_at_scale(c, s)` | — | scale label changes, data unchanged |
+| `encrypt_message(m, pk, basis=B, scale=s)` | Message and key on the selected device | Coefficient-domain ciphertext on `B`, actual scale `s` (defaults from the chain) |
+| Domain conversion | Supported value representation | Changes coefficient/NTT domain while retaining message scale and basis |
+| `add(a,b)` / `subtract(a,b)` | Matching basis, scale, domain, and components | Same state |
+| `multiply(a,b)` | NTT operands on the same basis | Three components for two-component inputs, scale `a.scale*b.scale` |
+| `relinearize(c,key)` | Product components and compatible key | Two components; `rescale=True` also advances to the next basis |
+| `multiply_plaintext(c,p)` | Prepared plaintext on the consuming basis | Product scale; rescale remains a separate operation |
+| `rescale(c)` | A next chain basis | Level decreases by one; actual scale divides by dropped-prime product over restored-prime product |
+| `mod_switch(c,basis)` | Supported target basis | Drops modulus capacity; subset transitions retain scale, restored-prime transitions follow the target scale policy |
+| Rotation | A key/path for the step | Slot permutation with the same basis and scale |
 
-Rules:
+Operators manage relinearization, delayed rescale, and alignment for common expressions. Direct methods expose each operation; inspect `value.prime_ids`, `value.scale`, and its domain when combining branches. `reinterpret_at_scale` changes the represented message by changing the scale label, so its use belongs in the mathematical normalization.
 
-- Bring operands to the same depth with `mod_switch_to_depth` before `add`. Operands at the same depth from different paths can carry different actual scales; `add`, `subtract`, `add_plaintext`, `sum_ciphertexts`, and `sum_plaintext_products` raise `ScaleMismatchError` for unequal scales and `StateError` for other mismatched fields, so read `value.scale` and align them.
-- The actual scale is per value (`value.scale`) and differs from the preset's nominal `2^bits`. Do not assume one prime drop per depth: a depth can drop a group of primes.
-- Encode plaintexts at the depth of the ciphertext they multiply: `engine.prepare_compressed_plaintext(m, depth=c.depth, device=c.device)`. A message shorter than the slot count that tiles evenly is stored compressed.
-- Docs: [State transitions](https://fhelium.550w.host/concepts/ckks/value-state-transitions), [Diagnose a value-state mismatch](https://fhelium.550w.host/how-to/diagnose-value-state-mismatch), example 03.
-
-## Structured operations
-
-Prefer these over Python loops; each runs fused or hoisted kernels and compiles to fewer nodes.
-
-- Sum of products `Σ c_i · p_i`: `engine.sum_plaintext_products(cts, pts)`; stack plaintexts with `fh.Plaintext.stack_batch` for many terms.
-- Several rotations of one ciphertext: `engine.rotate_many_with_keys(c, keys)` (hoisted decomposition).
-- `Σ rot(c_i, s_i)`: `engine.sum_rotations([(c_i, key_i), ...])` (`None` key for step 0).
-- Baby-step/giant-step matvec: `engine.sum_rotated_plaintext_product_groups`, or the higher-level `fhelium.algorithms.linear`:
+## Prepared linear and polynomial algorithms
 
 ```python
 from fhelium.algorithms import linear, polynomial
-t = linear.LinearTransform({step: diagonal, ...}, engine.num_slots)  # diagonal tensors of length slots
-p = linear.plan(t)                       # DirectPlan or BsgsPlan
-keys = fh.EvaluationKeySet(engine.create_rotation_key(s, sk) for s in sorted(p.required_rotation_offsets(t)))
-prepared = linear.prepare(engine, x, t, p, keys=keys)   # encodes diagonals once at x's depth; or linear.apply(engine, x, t, p, keys=keys)
-y = linear.apply(engine, x, prepared=prepared)          # consumes one depth
 
-f = polynomial.chebyshev_fit(np.tanh, 15, domain=(-4.0, 4.0))  # NumPy function, input interval
-y = polynomial.evaluate(engine, y, f, polynomial.plan(f), keys=fh.EvaluationKeySet([relin]))  # degree 15: 5 depths
+transform = linear.LinearTransform({0: diagonal}, engine.num_slots)
+linear_materials = linear.prepare(engine, x, transform, keys=engine.keys)
+y = linear.apply(engine, x, prepared=linear_materials)
+
+p = polynomial.chebyshev_fit(lambda u: u * u, 2)
+plan = polynomial.plan(p)
+print(plan.consumed_levels(p))
+poly_materials = polynomial.prepare(engine, y, p, plan, keys=engine.keys)
+z = polynomial.evaluate(engine, y, prepared=poly_materials)
 ```
 
-- Docs: [Linear layer and polynomial activation](https://fhelium.550w.host/tutorial/linear-layer-and-polynomial), [Rotation hoisting](https://fhelium.550w.host/tutorial/rotation-hoisting), [Compressed plaintexts](https://fhelium.550w.host/tutorial/compressed-plaintext), examples 04–08.
+Preparation evaluates the plan once to record its encoded constants and selected keys for the input state. Subsequent prepared calls reuse them. The fitted Chebyshev coordinate is normalized to `[-1,1]`; when fitting with `domain=(a,b)`, provide `(2*x-a-b)/(b-a)` to evaluation. [Nonlinear design](../design/nonlinear.md) explains interval and degree choices.
 
-## Bootstrapping
+Periodic diagonal messages can be encoded directly with `engine.prepare_compressed_plaintext(period_values, basis=x.prime_ids, scale=plaintext_scale, device=x.device)`. Full-slot messages use `engine.encode` and the appropriate multiplication/addition preparation method. `linear.prepare` chooses compressed storage when it finds a shorter power-of-two period.
+
+## Bootstrap
 
 ```python
-config = fh.CkksConfig.parse(fh.Preset.slots32768_scale40_depth29_boot13)
-engine = Engine(config, allow_automatic_key_generation=False)
-plan = bootstrap.plan(engine)                 # default profile "3/38"; intermediate_weight=... for encapsulated raise
+from fhelium import bootstrap
+
+engine = Engine(fh.Preset.slots32768_scale40_levels29_boot13,
+                allow_automatic_key_generation=False)
+sk = engine.create_secret_key(device=device)
+plan = bootstrap.plan(engine)
 keys = bootstrap.create_evaluation_keys(engine, plan, sk)
-prepared = bootstrap.prepare(engine, plan, x, keys=keys)
-fresh = bootstrap.bootstrap(engine, x, prepared=prepared)   # or fc.compile(prepared)(x)
+# sample is encrypted at plan.source_basis and the plan's input scale.
+prepared = bootstrap.prepare(engine, plan, sample, keys=keys)
+fresh = bootstrap.bootstrap(engine, sample, prepared=prepared)
 ```
 
-`plan.output_depth` is the depth after refresh. Inputs must lie in the message range the EvalMod approximation supports. Docs: [Bootstrap a full-slot CKKS ciphertext](https://fhelium.550w.host/tutorial/composable-ckks-bootstrap), [Compose a bootstrap plan](https://fhelium.550w.host/how-to/compose-bootstrap-circuit), example 09.
+The plan exposes `source_basis`, `output_basis`, `refresh_window`, and required keys. `slots=period` selects a periodic-message bootstrap; the plaintext message must have that period. [Level design](../design/levels.md) connects these calls to the application schedule.
 
-## Placement and batching
+## Batching and persistence
 
-- Pass `device=` to key, encryption, and encoding factories. Operations follow operands; `value.to(device)` moves values; keys must be on the operand's device (`allow_automatic_key_replication=True` replicates them on demand).
-- Batch independent ciphertexts along a leading dimension for one kernel per operation: [Homogeneous batching](https://fhelium.550w.host/tutorial/homogeneous-batching), example 06.
-- Multi-GPU: `fhelium.distributed`, examples 20–23, [Choose a multi-GPU partition](https://fhelium.550w.host/how-to/choose-multi-gpu-partition).
-- Save and load values: `fh.save_value(value, path)` (`allow_secret=True` for secret keys), `fh.load_value(path, device=...)`, example 10; named stores: `fhelium.store.ValueStore`, example 11.
+Leading batch axes evaluate independent ciphertexts together when their state and layout match. `fhelium.distributed` partitions work across GPUs and supplies encrypted collectives. `fh.save_value` / `fh.load_value` persist values, while `fhelium.store.ValueStore` gives named storage. `engine.attach(ciphertext)` associates loaded values with an Engine for operator syntax. See the [API map](api-map.md) for related entry points.

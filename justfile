@@ -51,12 +51,6 @@ build-pip: # rebuild FHElium against the active environment's selected Torch
     python -m pip install --editable . --verbose --no-build-isolation --no-cache-dir
     just _refresh-compile-commands python
 
-generate-prime-catalog:
-    python scripts/generate_prime_catalog.py --force
-
-generate-ckks-presets:
-    python scripts/generate_ckks_presets.py
-
 wrappers-generate:
     python scripts/generate_native_wrappers.py --verbose
 

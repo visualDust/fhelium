@@ -29,8 +29,7 @@ fhelium/
   store/           value store references, generations, and repository
   residency/       live-value ownership, accounting, admission, plans, and lifetimes
   algorithms/      polynomial evaluation and linear transforms over Eager arithmetic
-  bootstrap/       CKKS full-slot bootstrapping plans, keys, preparation, and steps
-  experimental/    opt-in multiparty CKKS
+  bootstrap/       CKKS bootstrapping plans (full-slot and periodic), keys, preparation, and steps
   benchmarks/      benchmark definitions, evidence schemas, and built-in runners
   utils/           narrowly shared algorithms such as rotation decomposition
   _cli/            command-line entry points
@@ -130,7 +129,7 @@ An `Engine` owns one CKKS configuration and creates per-device services lazily. 
 | --- | --- |
 | Dialect, type, and pass definitions | `csrc/compiler/include/fhelium-compiler/Dialect/<Name>/IR/`, `csrc/compiler/include/fhelium-compiler/Dialect/<Name>/Transforms/Passes.td`, `csrc/compiler/include/fhelium-compiler/Conversion/Passes.td` |
 | Type inference, verifiers, and folders | `csrc/compiler/lib/Dialect/<Name>/IR/` |
-| CKKS depth and scale assignment, mod_switch sinking, rotation hoisting, preparation outlining | `csrc/compiler/lib/Dialect/CKKS/Transforms/` |
+| CKKS level and scale assignment, mod_switch sinking, rotation hoisting, preparation outlining | `csrc/compiler/lib/Dialect/CKKS/Transforms/` |
 | Managed-value placement and rotation factoring | `csrc/compiler/lib/Dialect/Logical/Transforms/` |
 | Logical-to-CKKS and CKKS-to-RNS lowering | `csrc/compiler/lib/Conversion/` |
 | RNS fusion | `csrc/compiler/lib/Dialect/RNS/Transforms/FuseRns.cpp` |
@@ -208,7 +207,7 @@ Run `python scripts/generate_native_wrappers.py` after changing a native schema 
 | Schedule planning: storage, arena, Graph segments, transfers | `csrc/compiler/lib/Schedule/SchedulePlanning.cpp` |
 | Native Runner and Graph capture | `csrc/runner/runner.cpp`, `csrc/runner/graph_capture.h`, `csrc/include/fhelium/runner.h`, `csrc/torchops/runner_ops.cpp` |
 | Native artifact and container loading | `csrc/artifact/artifact.cpp`, `csrc/artifact/container.cpp`, `csrc/artifact/values.cpp`, `csrc/include/fhelium/artifact.h`, `csrc/include/fhelium/container.h` |
-| CPU/GPU topology and memory observation | `fhelium/runtime/topology.py`, `fhelium/runtime/memory.py` |
+| CPU/GPU topology and memory observation | `csrc/runtime/`, `fhelium/compile/target/`, `fhelium/runtime/memory.py` |
 | Reusable buffers, `DoubleBuffer`, and manual CUDA Graphs | `fhelium/runtime/buffer.py`, `fhelium/runtime/cuda_graph.py` |
 | Rank and process-group initialization | `fhelium/distributed/_state.py` |
 | Typed value transport and collectives | `fhelium/distributed/_transfer.py`, `fhelium/distributed/_value_collectives.py` |
@@ -220,7 +219,6 @@ Run `python scripts/generate_native_wrappers.py` after changing a native schema 
 | Versioned value serialization | `fhelium/serialization/value.py` |
 | Polynomial evaluation and linear transforms | `fhelium/algorithms/polynomial/`, `fhelium/algorithms/linear/` |
 | Bootstrapping plans, keys, and periodic reduction | `fhelium/bootstrap/` |
-| Multiparty CKKS | `fhelium/experimental/mpc/` |
 
 ## Focused test entry points
 
@@ -261,7 +259,7 @@ compile.compile → capture (fhelium_ckks) → Pipeline → hoist, lower, fuse
 
 See [Dialects, capture, and passes](ir-capture-and-passes.md) and [Lowering, linking, and the Runner](linking-and-runner.md).
 
-Read the focused tests beside each owner before changing an execution path. They capture value-state, mutation, resource, singleton-row, last-depth, and Q/QP behavior that may not be visible from a benchmark.
+Read the focused tests beside each owner before changing an execution path. They capture value-state, mutation, resource, singleton-row, last-level, and Q/QP behavior that may not be visible from a benchmark.
 
 ## Native GPU backends
 

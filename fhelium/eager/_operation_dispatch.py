@@ -7,6 +7,7 @@ from copy import copy
 from threading import RLock
 from typing import cast
 
+import math
 import torch
 
 from fhelium.backend.ckks import (
@@ -183,9 +184,9 @@ class _EagerOperationDispatcher:
         selected, prepared_resources = prepared
         if operation in {"fhelium_ckks.encrypt", "fhelium_ckks.decrypt"}:
             context = self.rns_context
-            depth = int(cast(int, invocation.attributes["depth"]))
+            basis = cast(tuple[int, ...], invocation.attributes["prime_ids"])
             ids = context.rns_layout.prime_ids(
-                depth, include_p=invocation.attributes["modulus_basis"] == "QP"
+                basis, include_p=invocation.attributes["modulus_basis"] == "QP"
             )
             tensors = {"parameters": context.rns_parameters_for_prime_ids(ids)}
             tensors.update(
@@ -213,19 +214,22 @@ class _EagerOperationDispatcher:
                             "propagation",
                             "half_digits",
                         ),
-                        self.device_resources.reconstruction_operands(depth),
+                        self.device_resources.reconstruction_operands(basis),
                         strict=True,
                     )
                 )
-            start = ids[0]
-            if ids != tuple(range(start, start + len(ids))):
+            key_rows = tuple(
+                context.rns_layout.qp_prime_ids.index(i) for i in ids
+            )
+            start = key_rows[0]
+            if key_rows != tuple(range(start, start + len(key_rows))):
                 # Gather the key rows of a basis that is not a row interval.
-                key = inputs[1]
-                rows = torch.tensor(ids, device=key.device)
+                key_data = inputs[1]
+                rows = torch.tensor(key_rows, device=key_data.device)
                 dimension = 1 if operation == "fhelium_ckks.encrypt" else 0
                 inputs = (
                     inputs[0],
-                    key.index_select(dimension, rows),
+                    key_data.index_select(dimension, rows),
                     *inputs[2:],
                 )
                 start = 0
@@ -246,7 +250,7 @@ class _EagerOperationDispatcher:
         elif operation == "fhelium_ckks.integer_coefficients_to_rns":
             context = self.rns_context
             ids = context.rns_layout.prime_ids(
-                int(cast(int, invocation.attributes["depth"])),
+                cast(tuple[int, ...], invocation.attributes["prime_ids"]),
                 include_p=invocation.attributes["modulus_basis"] == "QP",
             )
             inputs = (*inputs, context.rns_parameters_for_prime_ids(ids)[0])
@@ -257,18 +261,35 @@ class _EagerOperationDispatcher:
         elif operation == "fhelium_ckks.prepare_compressed":
             tables = self.device_resources.periodic_encode_operands(
                 inputs[0].size(-1),
-                int(cast(int, invocation.attributes["depth"])),
-                str(invocation.attributes["modulus_basis"]),
+                self.rns_context.rns_layout.prime_ids(
+                    cast(tuple[int, ...], invocation.attributes["prime_ids"]),
+                    include_p=invocation.attributes["modulus_basis"] == "QP",
+                ),
             )
             inputs = (*inputs, *tables)
             prepared_resources = ()
-        elif operation in {"fhelium_ckks.encode", "fhelium_ckks.decode"}:
-            tables = (
-                self.device_resources.encode_operands()
-                if operation == "fhelium_ckks.encode"
-                else self.device_resources.decode_operands()
+        elif operation == "fhelium_ckks.encode":
+            inputs = (*inputs, *self.device_resources.encode_operands())
+            modulus = math.prod(
+                self.rns_context.moduli_for_basis(
+                    cast(tuple[int, ...], invocation.attributes["prime_ids"])
+                )
             )
-            inputs = (*inputs, *tables)
+            # Rounded coefficients are determined by their Q_B residues below Q_B / 2.
+            invocation = OperationInvocation._from_eager(
+                operation,
+                len(inputs),
+                result_count,
+                {
+                    **invocation.attributes,
+                    "coefficient_bound": float(modulus >> 1)
+                    if modulus.bit_length() <= 1024
+                    else math.inf,
+                },
+            )
+            prepared_resources = ()
+        elif operation == "fhelium_ckks.decode":
+            inputs = (*inputs, *self.device_resources.decode_operands())
             prepared_resources = ()
         elif operation in {
             "fhelium_ckks.add_scalar",
@@ -329,9 +350,7 @@ class _EagerOperationDispatcher:
             "fhelium_ckks.relinearize",
             "fhelium_ckks.rotate",
         }:
-            depth = self.rns_context.rns_layout.depth_for_active_row_count(
-                inputs[0].size(-2), include_p=False
-            )
+            basis = cast(tuple[int, ...], invocation.attributes["prime_ids"])
             rounding = str(
                 invocation.attributes.get("moddown_rounding", "nearest")
             )
@@ -340,7 +359,7 @@ class _EagerOperationDispatcher:
                     "moddown_rounding must be 'floor' or 'nearest'"
                 )
             tensors, facts = self.device_resources.key_switch_operands(
-                depth,
+                basis,
                 moddown_rounding=rounding,
                 basis_conversion=str(
                     invocation.attributes.get("basis_conversion", "exact")
@@ -397,6 +416,7 @@ class _EagerOperationDispatcher:
             "fhelium_rns.montgomery_multiply",
             "fhelium_rns.montgomery_weighted_sum",
             "fhelium_rns.montgomery_weighted_sums",
+            "fhelium_rns.sum_integer_scalar_products",
             "fhelium_rns.add_montgomery_lazy",
             "fhelium_rns.standard_to_montgomery",
             "fhelium_rns.montgomery_to_standard",
@@ -491,7 +511,9 @@ def _galois_operands(
 ) -> list[torch.Tensor]:
     """The Galois tables that a whole key-switching operation applies: one automorphism per rotation step, or conjugation."""
     if operation == "fhelium_ckks.conjugate":
-        return list(resources.galois_tables(2 * resources.config.N - 1))
+        return list(
+            resources.galois_tables(2 * resources.parameters.ring.N - 1)
+        )
     steps: tuple[int, ...] = ()
     if operation == "fhelium_ckks.rotate":
         steps = (int(cast(int, attributes["rotation_step"])),)

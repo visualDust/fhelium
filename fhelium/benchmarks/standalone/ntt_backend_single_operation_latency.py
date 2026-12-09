@@ -28,7 +28,7 @@ from fhelium.benchmarks.standalone.ntt_kernel import (
     measure_ntt_operation,
     prepare_ntt_operation_inputs,
 )
-from fhelium.config import CkksConfig
+from fhelium.config import CkksParameters
 from fhelium.config.ntt import compatible_ntt_backends
 
 
@@ -99,21 +99,21 @@ def _run_ntt_backend_single_op(
     profile: BenchmarkProfile,
     progress: ProgressCallback,
 ) -> BenchmarkResult:
-    parameters = profile.parameters
-    preset_name = str(parameters["preset"])
+    profile_parameters = profile.parameters
+    preset_name = str(profile_parameters["preset"])
     preset = _preset(preset_name)
-    config = CkksConfig.parse(preset)
-    device = str(parameters.get("device", "cuda:0"))
-    warmup = int(parameters["warmup"])
-    runs = int(parameters["runs"])
-    seed = int(parameters.get("seed", 20260530))
-    configured_backends = parameters.get("backends")
+    parameters = CkksParameters.parse(preset)
+    device = str(profile_parameters.get("device", "cuda:0"))
+    warmup = int(profile_parameters["warmup"])
+    runs = int(profile_parameters["runs"])
+    seed = int(profile_parameters.get("seed", 20260530))
+    configured_backends = profile_parameters.get("backends")
     backends = _resolve_backends(
-        log_ring_dimension=config.logN,
+        log_ring_dimension=parameters.ring.logN,
         configured_backends=configured_backends,
     )
     operations = _resolve_operations(
-        parameters.get("operations", NTT_OPERATIONS)
+        profile_parameters.get("operations", NTT_OPERATIONS)
     )
 
     rows = []
@@ -124,7 +124,7 @@ def _run_ntt_backend_single_op(
     for backend in backends:
         progress(f"Creating {preset_name} engine for {backend}")
         engine = NttContext(
-            RnsContext(CkksConfig.parse(preset), device=device),
+            RnsContext(CkksParameters.parse(preset), device=device),
             ntt_backend=backend,
         )
         standard_rows = make_residue_rows(engine, seed=seed)
@@ -199,7 +199,7 @@ def _run_ntt_backend_single_op(
         if baseline is not None:
             row["speedup"] = round(baseline / raw_mean_ms, 3)
 
-    effective_parameters = dict(parameters)
+    effective_parameters = dict(profile_parameters)
     resolved_parameters = {
         "preset": preset_name,
         "device": device,
@@ -242,11 +242,12 @@ def _run_ntt_backend_single_op(
             "timed_boundary": timed_boundary.to_dict(),
             "effective_parameters": effective_parameters,
             "resolved_parameters": resolved_parameters,
-            "depth": 0,
+            "level": len(parameters.chain) - 1,
             "modulus_basis": "QP",
             "residue_dtype": (
                 "torch.int32"
-                if RnsExecutionFormat.select(config.moduli).dtype == torch.int32
+                if RnsExecutionFormat.select(parameters.primes).dtype
+                == torch.int32
                 else "torch.int64"
             ),
             "forward_input": "coefficient/Montgomery",
@@ -293,49 +294,49 @@ register_benchmark(
         description=(
             "Compares forward NTT, inverse NTT, and NTT+INTT roundtrip latency "
             "across every registered FHElium NTT backend compatible with the "
-            "selected logN, without higher-depth CKKS, key-switch, or rotation "
+            "selected logN, without higher-level CKKS, key-switch, or rotation "
             "work."
         ),
         profiles=(
             _profile(
                 "quick",
-                "Short 8,192-slot/40-bit-scale/7-depth all-compatible-backend smoke comparison.",
-                preset=Preset.slots8192_scale40_depth7.value,
+                "Short 8,192-slot/40-bit-scale/7-level all-compatible-backend smoke comparison.",
+                preset=Preset.slots8192_scale40_levels7.value,
                 warmup=1,
                 runs=3,
             ),
             _profile(
                 "core",
                 "Versioned 8,192-slot all-compatible-backend core comparison.",
-                preset=Preset.slots8192_scale40_depth7.value,
+                preset=Preset.slots8192_scale40_levels7.value,
                 warmup=5,
                 runs=20,
             ),
             _profile(
-                Preset.slots8192_scale40_depth7.value,
-                "Stable 8,192-slot/40-bit-scale/7-depth all-compatible-backend comparison.",
-                preset=Preset.slots8192_scale40_depth7.value,
+                Preset.slots8192_scale40_levels7.value,
+                "Stable 8,192-slot/40-bit-scale/7-level all-compatible-backend comparison.",
+                preset=Preset.slots8192_scale40_levels7.value,
                 warmup=5,
                 runs=50,
             ),
             _profile(
-                Preset.slots16384_scale40_depth16.value,
-                "Stable 16,384-slot/40-bit-scale/16-depth all-compatible-backend comparison.",
-                preset=Preset.slots16384_scale40_depth16.value,
+                Preset.slots16384_scale40_levels16.value,
+                "Stable 16,384-slot/40-bit-scale/16-level all-compatible-backend comparison.",
+                preset=Preset.slots16384_scale40_levels16.value,
                 warmup=5,
                 runs=50,
             ),
             _profile(
-                Preset.slots32768_scale40_depth34.value,
-                "Stable 32,768-slot/40-bit-scale/34-depth all-compatible-backend comparison.",
-                preset=Preset.slots32768_scale40_depth34.value,
+                Preset.slots32768_scale40_levels34.value,
+                "Stable 32,768-slot/40-bit-scale/34-level all-compatible-backend comparison.",
+                preset=Preset.slots32768_scale40_levels34.value,
                 warmup=5,
                 runs=50,
             ),
             _profile(
-                Preset.slots65536_scale40_depth75.value,
-                "Stable 65,536-slot/40-bit-scale/72-depth all-compatible-backend comparison.",
-                preset=Preset.slots65536_scale40_depth75.value,
+                Preset.slots65536_scale40_levels75.value,
+                "Stable 65,536-slot/40-bit-scale/72-level all-compatible-backend comparison.",
+                preset=Preset.slots65536_scale40_levels75.value,
                 warmup=5,
                 runs=50,
             ),

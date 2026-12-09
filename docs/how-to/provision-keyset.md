@@ -26,11 +26,11 @@ y = (x * x).roll(3)              # adds a relinearization key and RotationKey(3)
 print(sorted(engine.keys.rotation_steps()))
 ```
 
-`engine.relinearization_key`, `engine.rotation_key(step, device=...)` and `engine.conjugation_key` return the key that a depth-0 operation on that device selects, adding one under the same rules. Key-taking operations such as `engine.rotate_with_key(x, key)` and `engine.relinearize(x, key)` use the key they receive and leave `engine.keys` unchanged.
+`engine.relinearization_key`, `engine.rotation_key(step, device=...)` and `engine.conjugation_key` return the key that an operation on the highest-level chain basis on that device selects, adding one under the same rules. Key-taking operations such as `engine.rotate_with_key(x, key)` and `engine.relinearize(x, key)` use the key they receive and leave `engine.keys` unchanged.
 
 ## 2. Provision keys ahead of time
 
-`EvaluationKeyRequirements` names the roles and rotation steps a computation uses. A compiled function reports the requirements of a call without running it, and `engine.create_keys` generates them at the depth-0 layout:
+`EvaluationKeyRequirements` maps each role a computation uses (relinearization, conjugation and each rotation step) to the Q bases of the ciphertexts whose key switches use it. A compiled function reports the requirements of a call without running it, and `engine.create_keys` generates one key per role for a Q basis that covers all its uses:
 
 ```python
 from fhelium import compile as fc
@@ -41,21 +41,27 @@ keys = engine.create_keys(requirements, device="cuda:0")
 engine.keys.update(keys)
 ```
 
-`required_keys` captures the source for the arguments' signature: products contribute the relinearization key, rotations, rolls and sums contribute their normalized steps, and conjugations contribute the conjugation key. The arguments only need the state and layout of real inputs. Requirements can also be written directly, `EvaluationKeyRequirements(rotation_steps=frozenset({1, 2, 4}), requires_relinearization=True)`, or obtained from algorithm plans such as `plan.key_requirements(strategy)` of a bootstrap.
+`required_keys` captures the source for the arguments' signature and runs the call's pass pipeline and lowering without executing anything; the requirements are read from the key switches of the lowered program, including those inside bootstrapping, so a custom pipeline changes them accordingly. The next compilation of the same signature reuses that lowering when the installed keys have the layouts `create_keys` generated. The arguments only need the state and layout of real inputs. Requirements can also be written directly, `EvaluationKeyRequirements(rotations={1: frozenset({chain[-1]}), 2: frozenset({chain[-4]})}, relinearization=frozenset({chain[-1], chain[-2]}))` with `chain = engine.parameters.chain`, or obtained from algorithm plans such as `plan.key_requirements(strategy)` of a bootstrap, and `|` unites the requirements of several computations.
 
-An Engine that must not generate keys at run time is created with `allow_automatic_key_generation=False`; a missing key then raises `KeyError` at the operation that needs it.
+A key generated for source basis $B$ stores the Q rows of $B$ and covers every Q basis whose rows $B$ contains. `create_keys` generates each key for the level-0 chain basis, no later on the chain than the role's first use, that contains the rows of all its use bases; on a chain that drops primes from one end, this is the first use basis. `create_keys(requirements, basis=engine.parameters.chain[-1])` generates every key with the full-basis layout, which covers all chain bases, and `create_rotation_key(step, secret_key, source_basis=..., digit_prime_ids=...)` selects other layouts. Compilation checks that each key bound to a program covers every basis on which the program uses it, and Eager key switches apply the same rule; a key that does not raises `ValueError` naming the role or step, the Q basis and the key's layout.
+
+Deployment with supplied keys installs the application's evaluation keys before compilation and sets `allow_automatic_key_generation=False`. Compile then keeps the layout of the key that the Engine actually selects, including an implicit key selected for ciphertext operators; it may change only the basis conversion within the operation's numerical contract. `required_keys().layouts` does not request replacement layouts for these supplied keys. A missing key must be provisioned by the application.
+
+Planning before key generation keeps `allow_automatic_key_generation=True` while calling `compiled.required_keys(x)`. The returned `layouts` describe the implicit keys selected by the compilation pipeline, and `engine.create_keys(requirements, secret_key, device=...)` creates the corresponding data. Install those keys in `engine.keys` before execution, or let a direct compiled call generate missing layouts through the frontend.
 
 ## 3. Share keys and deploy without the secret key
 
-`Engine(config, keys=keys)` uses an application-owned set instead of creating an empty one. Several Engines can share one set, and keys added through any of them are visible to all. A server that evaluates but never decrypts holds the evaluation keys and no secret key:
+`Engine(parameters, keys=keys)` uses an application-owned set instead of creating an empty one. Several Engines can share one set, and keys added through any of them are visible to all. A server that evaluates but never decrypts holds the evaluation keys and no secret key:
 
 ```python
-server = Engine(config, keys=keys, allow_automatic_key_generation=False)
+server = Engine(parameters, keys=keys, allow_automatic_key_generation=False)
 x = server.attach(received)      # a deserialized or transferred ciphertext
 y = (x * x).roll(1)
 ```
 
 `attach` validates a ciphertext against the Engine's configuration and binds it, so its operators run on this Engine. Values that an Engine produces are bound to it already, and an operator that combines values of two Engines raises. A bound value keeps its Engine, and with it the Engine's keys and tables, allocated for as long as the value is alive. Serialization, call signatures and compile cache keys exclude the binding.
+
+Keys of several parties can share their uniform components through a common seed: `engine.create_public_key(secret, uniform_seed=seed)` and the `create_*_key` methods with `uniform_seed=seed` give every party the same $k_1$, which `engine.expand_seed(seed, prime_ids=key.prime_ids)` reproduces without a secret key.
 
 `engine.set_secret_key(key)` installs a secret key and removes the public key. When the Engine created its own `keys`, that set is cleared, because its generated keys belong to the previous secret; an application-owned set keeps its entries, and the Engine stops selecting the keys it generated under the previous secret.
 
@@ -71,13 +77,17 @@ keys.rotation_keys, keys.relinearization_keys, keys.conjugation_keys
 
 ## 5. Multiple layouts per step
 
-The set can hold several keys for one role and step, for example a depth-0 key and a smaller key generated for a later depth, or copies on different devices:
+The set can hold several keys for one role and step, for example a key for the highest-level chain basis and a smaller key generated for a later chain basis, or copies on different devices:
 
 ```python
-keys.add(engine.create_rotation_key(1, secret_key, source_depth=3, device="cuda:0"))
+keys.add(
+    engine.create_rotation_key(
+        1, secret_key, source_basis=engine.parameters.chain[-4], device="cuda:0"
+    )
+)
 ```
 
-Selection considers keys whose rows cover the operation's active Q basis on its device. Among those, rotation groups prefer fewer primitive rotations and then fewer active digits, single keys prefer fewer active digits, and both then prefer smaller payloads and insertion order. A rotation at depth 3 therefore selects the depth-3 key above, and a rotation at depth 0 selects the depth-0 key. Selections are cached per set version, so adding or removing a key takes effect at the next operation. Sections 7 and 8 describe depth-specific and alternative-P layouts in detail.
+Selection considers keys whose rows cover the operation's active Q basis on its device. Among those, rotation groups prefer fewer primitive rotations and then fewer active digits, single keys prefer fewer active digits, and both then prefer smaller payloads and insertion order. A rotation on `chain[-4]` therefore selects the `chain[-4]` key above, and a rotation on `chain[-1]` selects the `chain[-1]` key. Selections are cached per set version, so adding or removing a key takes effect at the next operation. Sections 7 and 8 describe basis-specific and alternative auxiliary layouts in detail.
 
 ## 6. Choose rotation coverage
 
@@ -114,50 +124,50 @@ The helper returns the set it filled, reuses compatible existing groups, and cre
 
 Inspect `plan.key_steps(strategy)` and `plan.key_requirements(strategy)` to see the requested rotation strategy and capability roles. These queries describe the standalone basis and contain no generated key data. The default `all_required` strategy requires direct keys for its logical rotations, and the baby-step strategy requires direct baby keys. Signed-power requests can reuse more direct paths already present in the set. Generate or load the needed keys before `prepare`, capture or linking.
 
-## 8. Select depth-specific layouts when they reduce total storage
+## 8. Select basis-specific layouts when they reduce total storage
 
-A primitive factory can create a key for the Q basis of a chosen source depth:
+A primitive factory can create a key for a chosen source basis:
 
 ```python
-depth3_key = engine.create_rotation_key(
-    8, secret_key, source_depth=3, device=secret_key.device
+basis = engine.parameters.chain[-4]
+narrow_key = engine.create_rotation_key(
+    8, secret_key, source_basis=basis, device=secret_key.device
 )
-engine.keys.add(depth3_key)
-print(depth3_key.prime_ids, depth3_key.digit_prime_ids)
+engine.keys.add(narrow_key)
+print(narrow_key.prime_ids, narrow_key.digit_prime_ids)
 ```
 
-At `source_depth=3`, the fresh key stores the active Q basis and P and uses a greedy digit partition constrained by the auxiliary product. With the default P basis, `source_depth=0` uses the configured depth-zero decomposition. `digit_prime_ids=` permits a caller-selected partition in either scope. An existing broader key instead keeps its stored digit planes when used on a smaller basis: execution intersects each stored support with active Q and uses the original plane indices.
+For `source_basis=basis`, the fresh key uses `engine.parameters.key_layout(basis)`: `source_ids`, the source basis; `auxiliary_ids`, an auxiliary basis minimizing row work; and `digit_prime_ids`, and a balanced consecutive digit partition whose products are below the auxiliary product. A supplied `p_prime_ids` basis uses a greedy partition unless the caller supplies the digit partition. `digit_prime_ids=` permits a caller-selected partition in either scope. An existing broader key instead keeps its stored digit planes when used on a smaller basis: execution intersects each stored support with active Q and uses the original plane indices.
 
-The key-switch, rotation, relinearization and conjugation factories also accept `p_prime_ids=`. The selected IDs must be distinct catalog primes outside the key's source Q basis. For example, a key generated at depth 3 can use the Q primes outside $B_3$ together with the configured P primes:
+The key-switch, rotation, relinearization and conjugation factories also accept `p_prime_ids=`. The selected ids must be distinct pool primes outside the key's source basis. For example, a key generated for $B_3$ can use the chain primes outside $B_3$ together with the spare primes:
 
 ```python
-config = engine.config
-auxiliary_ids = (
-    *(i for i in range(config.num_q_primes) if i not in config.q_prime_ids(3)),
-    *range(config.num_q_primes, config.total_num_primes),
+parameters = engine.parameters
+auxiliary_ids = tuple(
+    i for i in range(len(parameters.primes)) if i not in parameters.chain[-4]
 )
 alternative = engine.create_rotation_key(
     8,
     secret_key,
-    source_depth=3,
+    source_basis=parameters.chain[-4],
     p_prime_ids=auxiliary_ids,
     device=secret_key.device,
 )
 engine.keys.add(alternative)
 ```
 
-This generates new key material with Q rows followed by the selected P order. Supplying P also makes the default digit partition use that auxiliary product; omitting `p_prime_ids` retains the configured P basis. A larger P can reduce the digit count while increasing quotient and transform work. Compare the complete consuming operation and shared inventory before choosing an alternative.
+This generates new key material with Q rows followed by the selected P order. Supplying auxiliary ids also makes the default digit partition use that auxiliary product; omitting `p_prime_ids` retains the auxiliary basis of `key_layout`. A larger P can reduce the digit count while increasing quotient and transform work. Compare the complete consuming operation and shared inventory before choosing an alternative.
 
-The set can retain both keys for step 8. Selection reads the actual digit supports, QP rows, ring dimension, dtype and device required by the consumer. Depth supplies the active Q basis in that consumer's context; it is not a lookup identity of the set. Members of a hoisted group share the stored QP row order and digit supports required by its common decomposition.
+The set can retain both keys for step 8. Selection reads the actual digit supports, QP rows, ring dimension, dtype and device required by the consumer. The consumer's Q basis selects the rows it needs; it is not a lookup identity of the set. Members of a hoisted group share the stored QP row order and digit supports required by its common decomposition.
 
-A depth-specific key can reduce one operation's key payload and digit work, but a separate depth-specific key at every depth can increase the total retained inventory. Compare the additional bytes needed for the entire workload before generating alternatives. A shared broader key can be preferable when several consumers reuse it.
+A basis-specific key can reduce one operation's key payload and digit work, but a separate key for every chain basis can increase the total retained inventory. Compare the additional bytes needed for the entire workload before generating alternatives. A shared broader key can be preferable when several consumers reuse it.
 
 ## 9. Keep keys compact when memory is short
 
 Generated keys are expanded by default: each digit holds both components, and key switches read them. Compact keys hold the first component and a seed and generate the uniform component during each key switch, which halves key memory and lengthens key switches (about 6% for a 13-tier bootstrap and 13–16% for Eager key switches on an RTX PRO 6000 Blackwell Max-Q Workstation Edition at 300 W; unchanged bootstrap latency on an RTX A6000 at 300 W). Create the Engine with `expand_keys=False` to generate and keep compact keys:
 
 ```python
-engine = Engine(config, expand_keys=False)
+engine = Engine(parameters, expand_keys=False)
 rotation_key = engine.create_rotation_key(8, secret_key)
 assert not rotation_key.is_expanded
 ```
@@ -203,10 +213,10 @@ A key layout can be declared before the key exists:
 from fhelium.values import RelinearizationKey, RotationKey
 
 declared = engine.declare_key(RotationKey, rotation_step=1)
-relin = engine.declare_key(RelinearizationKey, source_depth=0)
+relin = engine.declare_key(RelinearizationKey, source_basis=engine.parameters.chain[-1])
 ```
 
-`declare_key(role, *, rotation_step=None, source_depth=0, digit_prime_ids=None, p_prime_ids=None)` accepts `RotationKey`, `RelinearizationKey`, and `ConjugationKey` and returns a key whose prime rows and digit partition are those that the matching `create_*_key` call produces for the same arguments, with its data on the `meta` device; it needs no secret key. `compiled.prepare(...)` and `fc.export(...)` compile without running the function and accept declared keys wherever the function reads keys. After `prepare` with declared keys, a call with generated keys of the same role and layout on the execution device reuses that specialization and binds the generated keys; a call that would run on the declared keys raises `ValueError`.
+`declare_key(role, *, rotation_step=None, source_basis=None, digit_prime_ids=None, p_prime_ids=None)` accepts `RotationKey`, `RelinearizationKey`, and `ConjugationKey` and returns a key whose prime rows and digit partition are those that the matching `create_*_key` call produces for the same arguments, with its data on the `meta` device; it needs no secret key. `compiled.prepare(...)` and `fc.export(...)` compile without running the function and accept declared keys wherever the function reads keys. After `prepare` with declared keys, a call with generated keys of the same role and layout on the execution device reuses that specialization and binds the generated keys; a call that would run on the declared keys raises `ValueError`.
 
 An artifact written by `fc.export` stores the role and layout of every key it reads, declared or generated, and no key data. `fc.load(path, keys=...)` binds them:
 
@@ -264,6 +274,15 @@ Compare the decoded result with `message.conj()` under the selected packing conv
 ## 14. Persist values and report key cost
 
 Save individual key values with `fh.save_value` or a `ValueStore`. Stored metadata preserves the actual prime rows, digit supports and operation specialization. After loading, reconstruct the application's inventory and restore its parameter and secret-relation associations. Saving a key leaves its live placement unchanged.
+
+To send keys or ciphertexts over a connection, encode them as bytes and check the receiver's parameters on load:
+
+```python
+payload = fh.dumps(key, parameters=client)            # records client.parameter_digest
+key = fh.loads(payload, parameters=server, device="cuda:0")
+```
+
+`loads` raises `ParameterDigestMismatchError` when the payload was produced under other parameters. A client can also encrypt under its secret key with `engine.encrypt(plaintext, secret_key=secret)`; the ciphertext is transmitted as $c_0$ and a seed, about half the size of a public-key encryption, and arrives as an ordinary ciphertext.
 
 Before writing sensitive material, verify the destination's access controls, encryption and deletion policy. Typed secret serialization requires an opt-in. Sensitivity labels classify stored data; the storage system supplies confidentiality and access control. Keep key payloads out of logs and benchmark metadata.
 

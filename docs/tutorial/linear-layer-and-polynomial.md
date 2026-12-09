@@ -2,7 +2,7 @@
 
 **Example source:** [`examples/08_algorithms_linear_polynomial.py`](https://github.com/VisualDust/fhelium/blob/main/examples/08_algorithms_linear_polynomial.py)
 
-This example evaluates one encrypted network layer $z=p(Wx)$: a dense $n\times n$ matrix-vector product with `fhelium.algorithms.linear`, followed by a Chebyshev approximation $p$ of GELU with `fhelium.algorithms.polynomial`. The same Python function runs directly on the Engine and under `fc.compile`, and the example compares their depth, scale, error, and latency.
+This example evaluates one encrypted network layer $z=p(Wx)$: a dense $n\times n$ matrix-vector product with `fhelium.algorithms.linear`, followed by a Chebyshev approximation $p$ of GELU with `fhelium.algorithms.polynomial`. The same Python function runs directly on the Engine and under `fc.compile`, and the example compares their level, scale, error, and latency.
 
 ## Run the example
 
@@ -58,21 +58,25 @@ $$
 p(t)=\sum_{m=0}^{\text{degree}} c_m T_m(t).
 $$
 
-`max_error` reports the interpolation error sampled on the interval. The approximation is valid only for inputs in $[-1,1]$, so the example normalizes each row of $W$ to unit $\ell_1$ norm: $|x_j|\le 1$ then implies $|(Wx)_i|\le 1$. `polynomial.plan(activation)` selects the evaluation schedule, and `activation_plan.required_depths(activation)` reports the depth it consumes; the degree-15 schedule consumes five depths.
+`max_error` reports the interpolation error sampled on the interval. The approximation is valid only for inputs in $[-1,1]$, so the example normalizes each row of $W$ to unit $\ell_1$ norm: $|x_j|\le 1$ then implies $|(Wx)_i|\le 1$. `polynomial.plan(activation)` selects the evaluation schedule, and `activation_plan.consumed_levels(activation)` reports the level it consumes; the degree-15 schedule consumes five levels.
 
 ## 4. Prepare once, then evaluate
 
-`linear.prepare` encodes the shifted diagonals $\operatorname{Rot}_{-gb}(d_{gb+j})$ as plaintexts at the depth and scale of the example input, and selects the keys for each rotation:
+`linear.prepare` encodes the shifted diagonals $\operatorname{Rot}_{-gb}(d_{gb+j})$ as plaintexts at the level and scale of the example input, and selects the keys for each rotation:
 
 ```python
 prepared = linear.prepare(engine, x, transform, keys=keys)
+hidden = linear.apply(engine, x, prepared=prepared)
+prepared_activation = polynomial.prepare(
+    engine, hidden, activation, activation_plan, keys=keys
+)
 
 def layer(value):
     hidden = linear.apply(engine, value, prepared=prepared)
-    return polynomial.evaluate(engine, hidden, activation, activation_plan, keys=keys)
+    return polynomial.evaluate(engine, hidden, prepared=prepared_activation)
 ```
 
-Diagonal encoding draws stochastic-rounding samples. Preparing outside `layer` encodes once and reuses the same plaintexts for every call, Eager or compiled. `linear.apply` consumes one depth: the plaintext products are followed by one rescale. `polynomial.evaluate` multiplies ciphertexts, relinearizes the products, and rescales according to its plan.
+Diagonal and scalar encoding draw stochastic-rounding samples. `polynomial.prepare` evaluates the activation once to record its scalar plaintexts and relinearization keys at each product level. Preparing outside `layer` encodes once and reuses the same plaintexts for every call, Eager or compiled, without further stochastic rounding. `linear.apply` consumes one level: the plaintext products are followed by one rescale. `polynomial.evaluate` multiplies ciphertexts, relinearizes the products, and rescales according to its plan.
 
 ## 5. Compile the same function
 
@@ -80,16 +84,16 @@ Diagonal encoding draws stochastic-rounding samples. Preparing outside `layer` e
 
 ## 6. Read the output
 
-The example prints the depth and actual scale after each step:
+The example prints the level and actual scale after each step:
 
-| value | depth | log2 scale |
+| value | level | log2 scale |
 | --- | --- | --- |
 | input | 0 | 44.976 |
 | $Wx$ | 1 | 40.008 |
 | $p(Wx)$, Eager | 6 | 40.014 |
 | $p(Wx)$, compiled | 6 | 40.014 |
 
-These values are from the default `slots8192-scale40-depth7` preset, $n=16$, and degree 15. The linear layer consumes one depth and the activation five, so the layer uses six of the seven depths. Each rescale divides by the product of the primes in the dropped depth group, and the actual scales therefore stay near $2^{40}$ without equaling it. The Eager and compiled results have the same depth and scale; their maximum absolute error against the cleartext reference $\operatorname{GELU}(Wx)$ was about $2\times10^{-8}$ in both cases. The compiled and Eager ciphertexts need not be bit-identical, so the example compares them after decryption.
+These values are from the default `slots8192-scale40-levels7` preset, $n=16$, and degree 15. The linear layer consumes one level and the activation five, so the layer uses six of the seven levels. Each rescale divides by the product of the primes in the dropped level group, and the actual scales therefore stay near $2^{40}$ without equaling it. The Eager and compiled results have the same level and scale; their maximum absolute error against the cleartext reference $\operatorname{GELU}(Wx)$ was about $2\times10^{-8}$ in both cases. The compiled and Eager ciphertexts need not be bit-identical, so the example compares them after decryption.
 
 The final table reports the mean and minimum latency of repeated `layer(x)` and `compiled_layer(x)` calls with CUDA synchronization.
 
@@ -99,7 +103,7 @@ The final table reports the mean and minimum latency of repeated `layer(x)` and 
 
 ## Related concepts and guides
 
-- [Depth and scale](depth-and-scale.md)
+- [Modulus chain and scale](level-and-scale.md)
 - [Evaluator operation transitions](../concepts/ckks/evaluator-operation-transitions.md)
 - [Manage evaluation keys](../how-to/provision-keyset.md)
 - [Homogeneous batching](homogeneous-batching.md)

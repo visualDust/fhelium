@@ -9,7 +9,7 @@ Repeated execution copies new values into retained storage. A device-independent
 - Python container structure and dictionary keys;
 - tensor shape, stride, dtype, layout, and `requires_grad`;
 - concrete FHElium value type and schema version;
-- depth, scale, prime IDs, polynomial domain, modulus basis, and residue representation;
+- scale, prime IDs, polynomial domain, modulus basis, and residue representation;
 - key specialization such as a rotation step.
 
 Signatures compare device-independent value metadata and Tensor topology, so compatible CPU and CUDA sources can feed the same buffer. The buffer records target placement. Applications separately validate CKKS parameter provenance and ciphertext/key relations that are absent from the value fields.
@@ -30,7 +30,7 @@ Validation completes for the entire tree before any leaf is copied. A mismatch t
 
 ## Buffer compatibility and callable specialization
 
-A buffer signature describes the value tree that fits one fixed allocation. A callable specialization describes the call conditions under which a compiled schedule can be reused. These conditions can include device placement and static scalar arguments as well as Tensor metadata. A CPU source may be copied into an existing CUDA buffer when its buffer signature matches; a compiled callable receiving that CPU value directly may require a different specialization.
+A buffer signature describes the value tree that fits one fixed allocation. A callable specialization of `fc.compile` describes the call conditions under which a compiled schedule is reused; a call selects the specialization whose conditions it meets and compiles a new one otherwise. These conditions can include device placement and static scalar arguments as well as Tensor metadata. A CPU source may be copied into an existing CUDA buffer when its buffer signature matches; a compiled callable receiving that CPU value directly may require a different specialization. A function loaded with `fc.load` is one fixed program: it was compiled for the input states of its example call, which `LoadedFunction.states` reports, and a call passes the argument payloads to that program without reading or matching their CKKS state.
 
 Both mechanisms keep numerical contents separate from structural compatibility. Replacing input data can reuse a buffer or a specialization when the corresponding conditions remain satisfied. A compiled call reads its arguments where they lie, so a value in a reusable buffer is read in place. [Compile pipeline](../compile-pipeline.md) describes how specializations are prepared and retained.
 
@@ -132,7 +132,7 @@ A `ReusableValueBuffer` owns fixed destination storage for one value signature. 
 
 ## Compatibility and lifetime invariants
 
-Copy compatibility includes depth, prime IDs, scale, and key specialization as well as Tensor structure. Asynchronous transfer requires suitable source storage and retained source lifetime. Buffer reuse requires preceding consumers to finish before overwrite, and closing the owner requires all uses of its storage to have completed. These conditions jointly define safe reuse of one fixed allocation.
+Copy compatibility includes prime IDs, scale, and key specialization as well as Tensor structure. Asynchronous transfer requires suitable source storage and retained source lifetime. Buffer reuse requires preceding consumers to finish before overwrite, and closing the owner requires all uses of its storage to have completed. These conditions jointly define safe reuse of one fixed allocation.
 
 ## Related concepts
 

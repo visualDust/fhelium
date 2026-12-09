@@ -4,7 +4,7 @@
 
 ## From represented operations to kernels
 
-`fhelium-fuse-rns` (`csrc/compiler/lib/Dialect/RNS/Transforms/FuseRns.cpp`) forms the regions, and `fhelium.backend.fusion.FusedRegion` describes one region to its implementation: its distinct input Tensors, its RNS and NTT operations in program order with their attributes and the residue structure registered in `fhelium.ir._operations`, and its outputs. `backend/triton/_matching.py` checks that an implementation accepts a region, `_expressions.py` represents component arithmetic, `_pointwise.py` generates modular kernels, `_ntt.py`, `_ntt_codegen.py`, and `_ntt_compiler.py` prepare transform regions, and `_launch.py` owns launch records.
+`fhelium-fuse-rns` (`csrc/compiler/lib/Dialect/RNS/Transforms/FuseRns.cpp`) forms the regions, and `fhelium.backend.fusion.FusedRegion` describes one region to its implementation: its distinct input Tensors, its RNS and NTT operations in program order with their attributes and the residue structure registered in `fhelium.ir._operations`, and its outputs. The fusion plan (`csrc/include/fhelium/fusion_plan.h`, bound as `_fhelium_cost.fusion_plan`) divides a region into kernels and fixes each kernel's elements, grid, warps, scratch reads and writes and stored components; the pass checks regions against the same plan, and the cost model prices fused regions from it. `_resources.py` obtains the plan of a region, `_expressions.py` represents component arithmetic, `_pointwise.py` generates modular kernels, `_ntt.py`, `_ntt_codegen.py`, and `_ntt_compiler.py` prepare transform regions, and `_launch.py` owns launch records.
 
 Whole native CKKS implementations remain selectable alongside lowered and generated regions: the `key-switches` option of `fhelium-lower-ckks-to-rns` keeps key switches whole. A generated region can execute several kernels, and native NTT middle stages can participate in that sequence. Fusion changes the execution grouping while retaining equations, effects, external outputs, and the selected numerical representations.
 
@@ -16,22 +16,21 @@ The NTT schedule of a compiled function is the schedule of the device resources'
 
 ## Fusion representation
 
-A region holds operations on one prime basis between key switches and the automorphism and ModDown stages of lowered key switches. Within each such window, the pass schedules RNS and NTT operations in dependency order, preferring the earliest ready operation that extends the current region. NTT transforms are anchors, at most `max-anchors` (default 8) per region, and a region with anchors keeps one batch shape across its escaping results and transform inputs. Regions with at least `min-operations` (default 2) computational operations, a tensor product counting two, become `fhelium_rns.fused` operations whose `implementation` is `triton-ntt-fused` with anchors and `triton-rns-fused` otherwise; `include-ntt=false` keeps transforms outside regions. Externally used intermediate results remain results of the region, so fusion does not discard fan-out.
+A region is a convex group of operations that the generated-kernel capability evaluates and whose fusion plan has no error: RNS parameters of one prime basis, operands of one row count and ring dimension, transforms and stored results of one batch shape, and at most 100 Montgomery multiplication sites per kernel. [`fhelium-fuse-rns`](passes/fuse-rns.md) forms regions by greedy merging on estimated device time and makes each a `fhelium_rns.fused` operation whose `implementation` is `triton-fused`. Externally used intermediate results remain results of the region, so fusion does not discard fan-out.
 
-A fused region does not assume that distinct input values have distinct storage; for pure out-of-place arithmetic, aliasing inputs is valid. An implementation that does not accept a region runs its operations one by one through their registered implementations.
+A fused region does not assume that distinct input values have distinct storage; for pure out-of-place arithmetic, aliasing inputs is valid. An implementation that does not accept a region's dtype or device runs its operations one by one through their registered implementations.
 
 ## Triton implementations
 
 `fhelium.backend.triton` supplies individual-operation and region implementations:
 
-- `TritonFusionImplementation`, named `triton-rns-fused`, generates a component-indexed arithmetic kernel.
-- `TritonFusionImplementation(name="triton-ntt-fused", include_ntt=True)` generates regions with NTT anchors.
+- `TritonFusionImplementation`, named `triton-fused`, generates the kernels of a region's plan: component-indexed arithmetic kernels, and NTT endpoint kernels with the arithmetic before and after them.
 
 The Backend registry stores these implementations under their names, and linking resolves the name in each region's `implementation` attribute.
 
 ### Component expressions and modular arithmetic
 
-Each represented polynomial bundle maps to component expressions evaluated at a batch, prime-row, and polynomial index. Component extraction selects expressions; packing specifies output indexing. These operations need not allocate intermediate tensors. Plaintext broadcasting and input strides are part of the index mapping. Common arithmetic expressions can reuse register values while independently returned arrays retain separate storage.
+Each represented polynomial bundle maps to component expressions evaluated at a batch, prime-row, and polynomial index. Component extraction selects expressions; packing specifies output indexing. These operations need not allocate intermediate tensors. Operand batch broadcasting and input strides are part of the index mapping. Common arithmetic expressions can reuse register values while independently returned arrays retain separate storage.
 
 The generator supports modular addition, subtraction, negation, Montgomery multiplication, plaintext arithmetic, and standard/Montgomery conversion. Ciphertext multiplication lowers to the component expressions
 
@@ -67,7 +66,7 @@ Basis extension and rounded rescale/ModDown execute through their selected imple
 
 ## Reuse and intermediate lifetimes
 
-The default pipeline runs upstream `cse` on the CKKS function, which combines operations with the same operands, attributes, and result types; it does not merge independently returned values or cancel transform/inverse pairs. After lowering, linking shares one Tensor between table descriptions that read the same parameters. `fhelium-hoist-rotations` groups rotations of one ciphertext into `rotate_many` operations that share one key-switch decomposition, as described in [Rotation hoisting](../tutorial/rotation-hoisting.md).
+The default pipeline runs `fhelium-cse`, MLIR's `cse` with location fusion, on the CKKS function, which combines operations with the same operands, attributes, and result types; it does not merge independently returned values or cancel transform/inverse pairs. After lowering, linking shares one Tensor between table descriptions that read the same parameters. `fhelium-hoist-rotations` groups rotations of one ciphertext into `rotate_many` operations that share one key-switch decomposition, as described in [Rotation hoisting](../tutorial/rotation-hoisting.md).
 
 ## Preparation and measurement
 
@@ -83,7 +82,7 @@ For integer fusion, compare the specified residue representatives as well as agr
 
 ## Key-switch ModDown rounding
 
-Key switching removes the auxiliary-prime product $P$ from a QP accumulator. For each coefficient, `nearest` computes $\lfloor(x+(P-1)/2)/P\rfloor\bmod Q$ and `floor` computes $\lfloor x/P\rfloor\bmod Q$. Nearest is the default. Both preserve the ciphertext's active Q rows, depth, and actual scale.
+Key switching removes the auxiliary-prime product $P$ from a QP accumulator. For each coefficient, `nearest` computes $\lfloor(x+(P-1)/2)/P\rfloor\bmod Q$ and `floor` computes $\lfloor x/P\rfloor\bmod Q$. Nearest is the default. Both preserve the ciphertext's active Q rows, level, and actual scale.
 
 Eager key switching, rotation, conjugation, relinearization, and grouped rotations accept `moddown_rounding="nearest"` or `"floor"`. The corresponding CKKS operations carry `moddown_rounding`; lowering transfers it to the `rounding` attribute of `fhelium_rns.moddown_qp_to_q` or `fhelium_rns.moddown_ntt_qp_to_q`. An omitted attribute selects nearest. Rotation hoisting groups only rotations with the same rule. Rescale has its own independent `rounding` argument.
 

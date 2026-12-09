@@ -60,7 +60,7 @@
     <rect x="81" y="355" width="72" height="5" rx="2.5" fill="#e39a13"/>
     <rect x="159" y="355" width="150" height="5" rx="2.5" fill="#526edf"/>
 
-    <text x="82" y="410" fill="#b7c0d7" font-size="25" font-weight="450" letter-spacing="0.1">Tensor-native CKKS for inspectable encrypted execution.</text>
+    <text x="82" y="410" fill="#b7c0d7" font-size="25" font-weight="450" letter-spacing="0.1">Tensor-native FHE execution across the stack.</text>
 
     <g transform="translate(80 509)" fill="none" stroke="#77819a" stroke-opacity="0.62">
       <rect x="0" y="0" width="116" height="46" rx="23"/>

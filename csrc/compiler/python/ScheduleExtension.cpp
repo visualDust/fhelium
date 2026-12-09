@@ -414,11 +414,23 @@ nb::tuple Code::encode(nb::handle kernels,
     encoder.device(spec.device);
   }
   nb::bytes buffers = encoder.take();
-  encoder.out.push_back(int64_t(schedule->instructions.size()));
+  // A `step` call precedes each run of instructions of one program step.
+  int64_t calls = 0, step = -1;
+  for (const Instruction& instruction : schedule->instructions) {
+    calls += 1 + (instruction.step != step);
+    step = instruction.step;
+  }
+  encoder.out.push_back(calls);
   size_t launch = 0, call = 0;
   nb::list streams;
+  step = -1;
   for (const Instruction& instruction : schedule->instructions) {
     const auto& a = instruction.args;
+    if (instruction.step != step) {
+      step = instruction.step;
+      encoder.out.insert(encoder.out.end(), {encoder.string("step"), 1});
+      encoder.value(Item::integer(step));
+    }
     int64_t method = encoder.string(opName(instruction.op));
     if (instruction.op == Op::Launch) {
       encoder.device(a[1].i);
@@ -564,6 +576,16 @@ NB_MODULE(_fhelium_schedule, m) {
           nb::arg("destinations") = std::vector<int64_t>(),
           "Schedule table of the exec function `name`, in the destination "
           "form for result positions `destinations`.")
+      .def(
+          "capture_safe",
+          [](Schedules& self, const std::string& name) {
+            bool safe = captureSafe(*self.module->form(name, {}), *self.module);
+            self.check();
+            return safe;
+          },
+          nb::arg("name"),
+          "Whether every instruction of the exec function `name` may run in "
+          "a captured Graph segment.")
       .def(
           "plan",
           [](Schedules& self,

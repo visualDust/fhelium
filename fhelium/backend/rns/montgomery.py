@@ -1,6 +1,6 @@
 from functools import cached_property
 
-from fhelium.config import CkksConfig
+from fhelium.config import CkksParameters
 from .format import RnsExecutionFormat
 
 
@@ -8,7 +8,7 @@ class MontgomeryParameters:
     r"""Host-side constants for per-prime Montgomery arithmetic.
 
     Let $R=2^w$, where $w=\mathtt{buffer\_bit\_length}$. For every odd modulus $q_i$
-    in depth-zero ``[Q | P]`` order, standard residue $x_i$ is stored
+    in prime-id order, standard residue $x_i$ is stored
     in Montgomery representation as $x_iR\bmod q_i$. The native reduction
 
     $$
@@ -25,17 +25,17 @@ class MontgomeryParameters:
 
     def __init__(
         self,
-        ckks_config: CkksConfig,
+        parameters: CkksParameters,
         execution_format: RnsExecutionFormat,
     ):
         radix_bits = execution_format.radix_bits
-        moduli = ckks_config.moduli
+        moduli = parameters.primes
         self._radix_bits = radix_bits
         self._moduli = list(moduli)
 
     @property
     def moduli(self) -> list[int]:
-        """Modulus order ``[Q | P]``."""
+        """Moduli in prime-id order."""
         return self._moduli
 
     @property

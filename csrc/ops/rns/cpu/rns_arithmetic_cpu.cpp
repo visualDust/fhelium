@@ -43,46 +43,24 @@ void check_cpu_peer(const torch::Tensor& reference,
               " with the operand dtype");
 }
 
-void check_compressed_binary(const torch::Tensor& lhs,
-                             const torch::Tensor& rhs,
-                             const char* operation) {
-  TORCH_CHECK(lhs.dim() == 3 && rhs.dim() == 3,
-              operation,
-              " requires rank-three views");
-  TORCH_CHECK(
-      lhs.size(1) == rhs.size(1), operation, " operand limb counts differ");
-  TORCH_CHECK(rhs.size(0) == lhs.size(0) || rhs.size(0) == 1,
-              operation,
-              " operand batch counts differ");
-  TORCH_CHECK(rhs.size(2) > 0 && rhs.size(2) < lhs.size(2) &&
-                  (rhs.size(2) & (rhs.size(2) - 1)) == 0 &&
-                  lhs.size(2) % rhs.size(2) == 0,
-              operation,
-              " requires a power-of-two compressed extent dividing N");
-}
-
 template <typename scalar_t, BinaryOperation operation>
-void binary_loop(torch::Tensor out,
-                 const torch::Tensor lhs,
-                 const torch::Tensor rhs,
+void binary_loop(const RnsRows& out,
+                 const RnsRows& lhs,
+                 const RnsRows& rhs,
                  const torch::Tensor params) {
-  scalar_t* output = out.data_ptr<scalar_t>();
-  const scalar_t* left = lhs.data_ptr<scalar_t>();
-  const scalar_t* right = rhs.data_ptr<scalar_t>();
+  scalar_t* output = out.data<scalar_t>();
+  const scalar_t* left = lhs.data<scalar_t>();
+  const scalar_t* right = rhs.data<scalar_t>();
   const scalar_t* parameters = params.data_ptr<scalar_t>();
   const int64_t batch_count = lhs.size(0);
   const int64_t limbs = lhs.size(1);
   const int64_t coefficients = lhs.size(2);
-  const int64_t rhs_batch_count = rhs.size(0);
   const int64_t parameter_row_stride = params.stride(0);
   const int64_t parameter_limb_stride = params.stride(1);
-  const int64_t lhs_stride0 = lhs.stride(0);
   const int64_t lhs_stride1 = lhs.stride(1);
   const int64_t lhs_stride2 = lhs.stride(2);
-  const int64_t rhs_stride0 = rhs.stride(0);
   const int64_t rhs_stride1 = rhs.stride(1);
   const int64_t rhs_stride2 = rhs.stride(2);
-  const int64_t out_stride0 = out.stride(0);
   const int64_t out_stride1 = out.stride(1);
   const int64_t out_stride2 = out.stride(2);
   const int64_t elements = batch_count * limbs * coefficients;
@@ -99,15 +77,14 @@ void binary_loop(torch::Tensor out,
           const int64_t coefficient_begin = index - batch_limb * coefficients;
           const int64_t coefficient_end =
               std::min<int64_t>(coefficients, end - batch_limb * coefficients);
-          const int64_t rhs_batch = rhs_batch_count == batch_count ? batch : 0;
           const auto constants = fhelium::cpu::load_constants(
               parameters, parameter_row_stride, parameter_limb_stride, limb);
           const scalar_t* left_row =
-              left + batch * lhs_stride0 + limb * lhs_stride1;
+              left + lhs.batch_offset(batch) + limb * lhs_stride1;
           const scalar_t* right_row =
-              right + rhs_batch * rhs_stride0 + limb * rhs_stride1;
+              right + rhs.batch_offset(batch) + limb * rhs_stride1;
           scalar_t* output_row =
-              output + batch * out_stride0 + limb * out_stride1;
+              output + out.batch_offset(batch) + limb * out_stride1;
           for (int64_t coefficient = coefficient_begin;
                coefficient < coefficient_end;
                ++coefficient) {
@@ -129,6 +106,8 @@ void binary_loop(torch::Tensor out,
       });
 }
 
+// Operands share one batch shape; repeated batch axes have stride zero.
+// `out` may coincide with an operand element by element.
 template <BinaryOperation operation>
 void binary_cpu_into(torch::Tensor out,
                      const torch::Tensor lhs,
@@ -137,11 +116,16 @@ void binary_cpu_into(torch::Tensor out,
                      const char* operation_name) {
   check_cpu_peer(lhs, rhs, operation_name, "rhs");
   check_cpu_peer(lhs, params, operation_name, "rns_params");
-  const auto left = view_rns_batch_3d(lhs, "lhs");
-  const auto right = view_rns_batch_3d(rhs, "rhs");
-  check_rns_binary_3d(left, right, operation_name, true);
-  check_rns_parameter_rows(left, params, operation_name);
-  auto output = view_rns_batch_3d(out, "out");
+  const auto left = view_rns_rows(lhs, "lhs");
+  const auto right = view_rns_rows(rhs, "rhs");
+  const auto output = view_rns_rows(out, "out");
+  check_rns_rows_binary(left, right, operation_name);
+  check_rns_rows_binary(left, output, operation_name);
+  check_rns_rows_parameters(left, params, operation_name);
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, lhs);
+  at::assert_no_partial_overlap(out, rhs);
+  at::assert_no_overlap(out, params);
   AT_DISPATCH_INTEGRAL_TYPES(lhs.scalar_type(), "rns_binary_cpu", [&] {
     binary_loop<scalar_t, operation>(output, left, right, params);
   });
@@ -152,106 +136,83 @@ torch::Tensor binary_cpu(const torch::Tensor lhs,
                          const torch::Tensor rhs,
                          const torch::Tensor params,
                          const char* operation_name) {
-  auto out = torch::empty_like(lhs);
+  auto out = torch::empty(lhs.sizes(), lhs.options());
   binary_cpu_into<operation>(out, lhs, rhs, params, operation_name);
   return out;
 }
 
-// Out forms write into a caller-owned Tensor, such as one slice of a
-// stacked result. `out` may coincide with an operand element by element.
-template <BinaryOperation operation>
-void binary_cpu_out(torch::Tensor out,
-                    const torch::Tensor lhs,
-                    const torch::Tensor rhs,
-                    const torch::Tensor params,
-                    const char* operation_name) {
-  TORCH_CHECK(out.sizes() == lhs.sizes() &&
-                  out.scalar_type() == lhs.scalar_type() &&
-                  out.device() == lhs.device(),
-              operation_name,
-              " out must match the shape, dtype and device of lhs");
-  at::assert_no_internal_overlap(out);
-  at::assert_no_partial_overlap(out, lhs);
-  at::assert_no_partial_overlap(out, rhs);
-  at::assert_no_overlap(out, params);
-  binary_cpu_into<operation>(out, lhs, rhs, params, operation_name);
-}
-
-template <UnaryOperation operation>
-void unary_cpu(torch::Tensor residues,
-               const torch::Tensor params,
-               const char* operation_name);
-
-torch::Tensor montgomery_weighted_sum_cpu(const at::TensorList ciphertexts,
-                                          const at::TensorList plaintexts,
-                                          const torch::Tensor rns_params) {
-  constexpr const char* operation = "rns_montgomery_weighted_sum";
-  TORCH_CHECK(!ciphertexts.empty(), operation, " requires at least one term");
-  TORCH_CHECK(ciphertexts.size() == plaintexts.size(),
-              operation,
-              " ciphertext and plaintext term counts differ");
-  TORCH_CHECK(plaintexts[0].dim() >= 2 &&
-                  ciphertexts[0].dim() == plaintexts[0].dim() + 1,
-              operation,
-              " expects RNS tensors with a ciphertext component axis before "
-              "plaintext batch axes");
-
-  const int64_t component_count = ciphertexts[0].size(0);
-  auto multiply_term = [&](int64_t term) {
-    TORCH_CHECK(ciphertexts[term].sizes() == ciphertexts[0].sizes() &&
-                    plaintexts[term].sizes() == plaintexts[0].sizes(),
-                operation,
-                " term shapes differ");
-    if (plaintexts[term].numel() ==
-        plaintexts[term].size(-2) * plaintexts[term].size(-1)) {
-      return binary_cpu<BinaryOperation::kMontgomeryMul>(
-          ciphertexts[term], plaintexts[term], rns_params, operation);
+// Reference evaluation of y_g = sum_t c_t p~_{g,t} R^{-1}: each term is one
+// Montgomery product added in the lazy range, and the sum is reduced once.
+template <typename scalar_t>
+void weighted_sums_loop(const fhelium::rns::WeightedSumOperands& sums,
+                        const torch::Tensor& params,
+                        torch::Tensor& out) {
+  using fhelium::rns::WeightedSumLayout;
+  const auto& reference = sums.ciphertexts[0];
+  const int64_t terms = sums.ciphertexts.size();
+  const int64_t groups = sums.group_count;
+  const int64_t batches = reference.size(0);
+  const int64_t limbs = reference.size(1);
+  const int64_t ring = reference.size(2);
+  const int64_t batch_per_component = batches / sums.component_count;
+  const auto parameters = params.accessor<scalar_t, 2>();
+  scalar_t* output = out.data_ptr<scalar_t>();
+  const int64_t tasks = batches * limbs * groups;
+  at::parallel_for(0, tasks, 1, [&](int64_t begin, int64_t end) {
+    std::vector<scalar_t> total(ring);
+    for (int64_t task = begin; task < end; ++task) {
+      const int64_t group = task % groups;
+      const int64_t limb = (task / groups) % limbs;
+      const int64_t batch = task / (groups * limbs);
+      const int64_t plaintext_row =
+          (batch % sums.plaintext_batch) * limbs + limb;
+      const auto constants = fhelium::cpu::load_constants(parameters, limb);
+      std::fill(total.begin(), total.end(), scalar_t{0});
+      for (int64_t term = 0; term < terms; ++term) {
+        const int64_t index = group * terms + term;
+        const auto& plaintext = sums.plaintexts[index];
+        const int64_t extent = plaintext.size(2);
+        const int64_t repeat = ring / extent;
+        const scalar_t* row =
+            plaintext.data_ptr<scalar_t>() + plaintext_row * extent;
+        const auto& source = sums.ciphertexts[term];
+        const int64_t stride2 = source.stride(2);
+        const scalar_t* ciphertext = source.data_ptr<scalar_t>() +
+                                     batch * source.stride(0) +
+                                     limb * source.stride(1);
+        const auto layout = sums.layouts[index];
+        const scalar_t implicit =
+            layout == WeightedSumLayout::kStridedSparse
+                ? sums.implicit[index].data_ptr<scalar_t>()[plaintext_row]
+                : scalar_t{0};
+        for (int64_t i = 0; i < ring; ++i) {
+          scalar_t value;
+          if (layout == WeightedSumLayout::kCyclic) {
+            value = row[i % extent];
+          } else if (layout == WeightedSumLayout::kContiguous) {
+            value = row[i / repeat];
+          } else {
+            value = i % repeat == 0 ? row[i / repeat] : implicit;
+          }
+          total[i] = fhelium::cpu::add_lazy(
+              total[i],
+              fhelium::cpu::multiply(ciphertext[i * stride2], value, constants),
+              constants.twice_modulus);
+        }
+      }
+      const int64_t component = batch / batch_per_component;
+      scalar_t* target =
+          output + (((component * groups + group) * batch_per_component +
+                     batch % batch_per_component) *
+                        limbs +
+                    limb) *
+                       ring;
+      for (int64_t i = 0; i < ring; ++i) {
+        target[i] =
+            fhelium::cpu::reduce_to_standard(total[i], constants.twice_modulus);
+      }
     }
-    std::vector<torch::Tensor> products;
-    products.reserve(component_count);
-    for (int64_t component = 0; component < component_count; ++component) {
-      products.push_back(binary_cpu<BinaryOperation::kMontgomeryMul>(
-          ciphertexts[term][component],
-          plaintexts[term],
-          rns_params,
-          operation));
-    }
-    return torch::stack(products, 0);
-  };
-
-  torch::Tensor out = multiply_term(0);
-  for (int64_t term = 1; term < ciphertexts.size(); ++term) {
-    out = rns_add_standard_cpu(out, multiply_term(term), rns_params);
-  }
-  if (ciphertexts.size() == 1) {
-    unary_cpu<UnaryOperation::kReduceToStandard>(
-        out, rns_params, "rns_montgomery_weighted_sum");
-  }
-  return out;
-}
-
-void montgomery_weighted_sums_cpu(const at::TensorList ciphertexts,
-                                  const at::TensorList plaintexts,
-                                  const int64_t group_count,
-                                  const torch::Tensor rns_params,
-                                  torch::Tensor& out) {
-  constexpr const char* operation = "rns_montgomery_weighted_sums";
-  TORCH_CHECK(group_count > 0, operation, " requires at least one group");
-  TORCH_CHECK(!ciphertexts.empty(), operation, " requires at least one term");
-  TORCH_CHECK(plaintexts.size() == group_count * ciphertexts.size(),
-              operation,
-              " plaintext matrix must have group_count * term_count entries");
-  std::vector<torch::Tensor> group_plaintexts;
-  group_plaintexts.reserve(ciphertexts.size());
-  for (int64_t group = 0; group < group_count; ++group) {
-    group_plaintexts.clear();
-    const int64_t first = group * ciphertexts.size();
-    for (int64_t term = 0; term < ciphertexts.size(); ++term) {
-      group_plaintexts.push_back(plaintexts[first + term]);
-    }
-    out.select(1, group).copy_(
-        montgomery_weighted_sum_cpu(ciphertexts, group_plaintexts, rns_params));
-  }
+  });
 }
 
 template <typename scalar_t, UnaryOperation operation>
@@ -323,29 +284,25 @@ void unary_cpu(torch::Tensor residues,
 }
 
 template <typename scalar_t, RepetitionLayout layout>
-void compressed_loop(torch::Tensor out,
-                     const torch::Tensor lhs,
-                     const torch::Tensor rhs,
+void compressed_loop(const RnsRows& out,
+                     const RnsRows& lhs,
+                     const RnsRows& rhs,
                      const torch::Tensor params) {
-  scalar_t* output = out.data_ptr<scalar_t>();
-  const scalar_t* left = lhs.data_ptr<scalar_t>();
-  const scalar_t* right = rhs.data_ptr<scalar_t>();
+  scalar_t* output = out.data<scalar_t>();
+  const scalar_t* left = lhs.data<scalar_t>();
+  const scalar_t* right = rhs.data<scalar_t>();
   const scalar_t* parameters = params.data_ptr<scalar_t>();
   const int64_t batch_count = lhs.size(0);
   const int64_t limbs = lhs.size(1);
   const int64_t coefficients = lhs.size(2);
   const int64_t unique = rhs.size(2);
   const int64_t repeat = coefficients / unique;
-  const int64_t rhs_batch_count = rhs.size(0);
   const int64_t parameter_row_stride = params.stride(0);
   const int64_t parameter_limb_stride = params.stride(1);
-  const int64_t lhs_stride0 = lhs.stride(0);
   const int64_t lhs_stride1 = lhs.stride(1);
   const int64_t lhs_stride2 = lhs.stride(2);
-  const int64_t rhs_stride0 = rhs.stride(0);
   const int64_t rhs_stride1 = rhs.stride(1);
   const int64_t rhs_stride2 = rhs.stride(2);
-  const int64_t out_stride0 = out.stride(0);
   const int64_t out_stride1 = out.stride(1);
   const int64_t out_stride2 = out.stride(2);
   const int64_t elements = batch_count * limbs * coefficients;
@@ -362,15 +319,14 @@ void compressed_loop(torch::Tensor out,
           const int64_t coefficient_begin = index - batch_limb * coefficients;
           const int64_t coefficient_end =
               std::min<int64_t>(coefficients, end - batch_limb * coefficients);
-          const int64_t rhs_batch = rhs_batch_count == batch_count ? batch : 0;
           const auto constants = fhelium::cpu::load_constants(
               parameters, parameter_row_stride, parameter_limb_stride, limb);
           const scalar_t* left_row =
-              left + batch * lhs_stride0 + limb * lhs_stride1;
+              left + lhs.batch_offset(batch) + limb * lhs_stride1;
           const scalar_t* right_row =
-              right + rhs_batch * rhs_stride0 + limb * rhs_stride1;
+              right + rhs.batch_offset(batch) + limb * rhs_stride1;
           scalar_t* output_row =
-              output + batch * out_stride0 + limb * out_stride1;
+              output + out.batch_offset(batch) + limb * out_stride1;
           for (int64_t coefficient = coefficient_begin;
                coefficient < coefficient_end;
                ++coefficient) {
@@ -395,11 +351,13 @@ void compressed_cpu(const torch::Tensor lhs,
                     const char* operation_name) {
   check_cpu_peer(lhs, rhs, operation_name, "compressed_rhs");
   check_cpu_peer(lhs, params, operation_name, "rns_params");
-  const auto left = view_rns_batch_3d(lhs, "lhs");
-  const auto right = view_rns_batch_3d(rhs, "compressed_rhs");
-  check_compressed_binary(left, right, operation_name);
-  check_rns_parameter_rows(left, params, operation_name);
-  auto output = view_rns_batch_3d(out, "out");
+  const auto left = view_rns_rows(lhs, "lhs");
+  const auto right = view_rns_rows(rhs, "compressed_rhs");
+  const auto output = view_rns_rows(out, "out");
+  check_rns_rows_binary(left, right, operation_name, true);
+  check_rns_rows_binary(left, output, operation_name);
+  check_rns_rows_parameters(left, params, operation_name);
+  at::assert_no_internal_overlap(out);
   AT_DISPATCH_INTEGRAL_TYPES(lhs.scalar_type(), "rns_compressed_cpu", [&] {
     compressed_loop<scalar_t, layout>(output, left, right, params);
   });
@@ -467,30 +425,27 @@ void add_lazy_twice_modulus_cpu(torch::Tensor out,
   constexpr const char* operation = "rns_add_lazy_with_twice_modulus";
   check_cpu_peer(lhs, rhs, operation, "rhs");
   check_cpu_peer(lhs, twice_modulus, operation, "twice_modulus");
-  const auto left = view_rns_batch_3d(lhs, "lhs");
-  const auto right = view_rns_batch_3d(rhs, "rhs");
-  check_rns_binary_3d(left, right, operation, true);
+  const auto left = view_rns_rows(lhs, "lhs");
+  const auto right = view_rns_rows(rhs, "rhs");
+  const auto output = view_rns_rows(out, "out");
+  check_rns_rows_binary(left, right, operation);
+  check_rns_rows_binary(left, output, operation);
   check_rns_row_vector(twice_modulus, left.size(1), operation, "twice_modulus");
   at::assert_no_internal_overlap(out);
   at::assert_no_partial_overlap(out, rhs);
-  auto output = view_rns_batch_3d(out, "out");
   AT_DISPATCH_INTEGRAL_TYPES(lhs.scalar_type(), operation, [&] {
-    scalar_t* values = output.data_ptr<scalar_t>();
-    const scalar_t* a = left.data_ptr<scalar_t>();
-    const scalar_t* b = right.data_ptr<scalar_t>();
+    scalar_t* values = output.data<scalar_t>();
+    const scalar_t* a = left.data<scalar_t>();
+    const scalar_t* b = right.data<scalar_t>();
     const scalar_t* twice = twice_modulus.data_ptr<scalar_t>();
     const int64_t twice_stride = twice_modulus.stride(0);
     const int64_t batch_count = left.size(0);
     const int64_t limbs = left.size(1);
     const int64_t coefficients = left.size(2);
-    const int64_t rhs_batch_count = right.size(0);
-    const int64_t a_stride0 = left.stride(0);
     const int64_t a_stride1 = left.stride(1);
     const int64_t a_stride2 = left.stride(2);
-    const int64_t b_stride0 = right.stride(0);
     const int64_t b_stride1 = right.stride(1);
     const int64_t b_stride2 = right.stride(2);
-    const int64_t out_stride0 = output.stride(0);
     const int64_t out_stride1 = output.stride(1);
     const int64_t out_stride2 = output.stride(2);
     const int64_t elements = batch_count * limbs * coefficients;
@@ -507,14 +462,13 @@ void add_lazy_twice_modulus_cpu(torch::Tensor out,
             const int64_t coefficient_begin = index - batch_limb * coefficients;
             const int64_t coefficient_end = std::min<int64_t>(
                 coefficients, end - batch_limb * coefficients);
-            const int64_t rhs_batch =
-                rhs_batch_count == batch_count ? batch : 0;
             const scalar_t twice_modulus_value = twice[limb * twice_stride];
-            const scalar_t* a_row = a + batch * a_stride0 + limb * a_stride1;
+            const scalar_t* a_row =
+                a + left.batch_offset(batch) + limb * a_stride1;
             const scalar_t* b_row =
-                b + rhs_batch * b_stride0 + limb * b_stride1;
+                b + right.batch_offset(batch) + limb * b_stride1;
             scalar_t* output_row =
-                values + batch * out_stride0 + limb * out_stride1;
+                values + output.batch_offset(batch) + limb * out_stride1;
             for (int64_t coefficient = coefficient_begin;
                  coefficient < coefficient_end;
                  ++coefficient) {
@@ -587,6 +541,9 @@ void lift_integer_rows(const torch::Tensor& input,
                        lift_integer_rows_typed<residue_t, scalar_t>(
                            input, twice_modulus, output);
                      }) AT_DISPATCH_CASE(at::kLong, [&] {
+                       lift_integer_rows_typed<residue_t, scalar_t>(
+                           input, twice_modulus, output);
+                     }) AT_DISPATCH_CASE(at::kDouble, [&] {
                        lift_integer_rows_typed<residue_t, scalar_t>(
                            input, twice_modulus, output);
                      }));
@@ -943,20 +900,17 @@ at::Tensor montgomery_mul(const at::Tensor& a,
       a, b, p, "rns_montgomery_mul");
 }
 
-void montgomery_weighted_sum_out(at::TensorList ciphertexts,
-                                 at::TensorList plaintexts,
-                                 const at::Tensor& rns_params,
-                                 at::Tensor& out) {
-  out.copy_(::montgomery_weighted_sum_cpu(ciphertexts, plaintexts, rns_params));
-}
-
-void montgomery_weighted_sums_out(at::TensorList ciphertexts,
-                                  at::TensorList plaintexts,
-                                  int64_t group_count,
+void montgomery_weighted_sums_out(const WeightedSumOperands& sums,
                                   const at::Tensor& rns_params,
                                   at::Tensor& out) {
-  ::montgomery_weighted_sums_cpu(
-      ciphertexts, plaintexts, group_count, rns_params, out);
+  check_cpu_peer(sums.ciphertexts[0],
+                 rns_params,
+                 "montgomery_weighted_sums",
+                 "rns_params");
+  AT_DISPATCH_INTEGRAL_TYPES(
+      rns_params.scalar_type(), "montgomery_weighted_sums_cpu", [&] {
+        weighted_sums_loop<scalar_t>(sums, rns_params, out);
+      });
 }
 
 void montgomery_mul_cyclic_compressed_out(const at::Tensor& a,
@@ -993,7 +947,7 @@ void montgomery_mul_out(const at::Tensor& a,
                         const at::Tensor& b,
                         const at::Tensor& p,
                         at::Tensor& out) {
-  binary_cpu_out<BinaryOperation::kMontgomeryMul>(
+  binary_cpu_into<BinaryOperation::kMontgomeryMul>(
       out, a, b, p, "rns_montgomery_mul_out");
 }
 
@@ -1001,7 +955,7 @@ void add_lazy_out(const at::Tensor& a,
                   const at::Tensor& b,
                   const at::Tensor& p,
                   at::Tensor& out) {
-  binary_cpu_out<BinaryOperation::kAddLazy>(out, a, b, p, "rns_add_lazy_out");
+  binary_cpu_into<BinaryOperation::kAddLazy>(out, a, b, p, "rns_add_lazy_out");
 }
 
 void add_lazy_with_twice_modulus_out(const at::Tensor& lhs,
@@ -1015,7 +969,7 @@ void sub_lazy_out(const at::Tensor& a,
                   const at::Tensor& b,
                   const at::Tensor& p,
                   at::Tensor& out) {
-  binary_cpu_out<BinaryOperation::kSubLazy>(out, a, b, p, "rns_sub_lazy_out");
+  binary_cpu_into<BinaryOperation::kSubLazy>(out, a, b, p, "rns_sub_lazy_out");
 }
 
 void reduce_to_standard_(at::Tensor& a, const at::Tensor& p) {

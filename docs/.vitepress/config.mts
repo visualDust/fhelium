@@ -9,10 +9,10 @@ const repository = 'https://github.com/VisualDust/fhelium'
 const siteOrigin = process.env.DOCS_ORIGIN ?? 'https://fhelium.550w.host'
 const base = process.env.DOCS_BASE ?? '/'
 const siteDescription =
-  'Cross-stack CKKS research with Python, PyTorch, CPU, and CUDA'
+  'Tensor-native FHE execution across the stack.'
 const socialTitle = 'FHElium — FHE, built from the tensor up.'
 const socialDescription =
-  'A tensor-native CKKS framework for fully homomorphic encryption on CPU and NVIDIA CUDA with Python and PyTorch.'
+  'Tensor-native FHE execution across the stack, from Python tensor code to compiled CPU and GPU kernels.'
 
 // Page URL as published in the sitemap and links: index pages end in `/`.
 function pageUrl(relativePath: string): string {
@@ -105,6 +105,35 @@ function installApiReferences(md: any) {
   })
 }
 
+function installTables(md: any) {
+  // Tables scroll inside a wrapper only when their narrowest layout exceeds
+  // the content width. Code longer than 12 characters in cells may break
+  // after `_`, `.`, `(`, `,`, `=` or `/`, so a column narrows at identifier
+  // separators instead of inside a word.
+  md.core.ruler.push('fhelium-table-code', (state: any) => {
+    let depth = 0
+    for (const token of state.tokens) {
+      if (token.type === 'table_open') depth += 1
+      else if (token.type === 'table_close') depth -= 1
+      else if (depth > 0 && token.type === 'inline') {
+        for (const child of token.children ?? []) {
+          if (child.type !== 'code_inline') continue
+          if (child.content.length <= 12) continue
+          const text = md.utils.escapeHtml(child.content)
+          child.type = 'html_inline'
+          child.content = `<code>${text.replace(/([_(,=/]|\.(?!\.))/gu, '$1<wbr>')}</code>`
+        }
+      }
+    }
+  })
+  const renderOpen = md.renderer.rules.table_open ?? ((tokens: any[], index: number, options: any, env: any, self: any) => self.renderToken(tokens, index, options))
+  const renderClose = md.renderer.rules.table_close ?? ((tokens: any[], index: number, options: any, env: any, self: any) => self.renderToken(tokens, index, options))
+  md.renderer.rules.table_open = (tokens: any[], index: number, options: any, env: any, self: any) =>
+    `<div class="table-wrap">${renderOpen(tokens, index, options, env, self)}`
+  md.renderer.rules.table_close = (tokens: any[], index: number, options: any, env: any, self: any) =>
+    `${renderClose(tokens, index, options, env, self)}</div>`
+}
+
 function installMermaid(md: any) {
   const renderFence = md.renderer.rules.fence.bind(md.renderer.rules)
 
@@ -137,7 +166,7 @@ const learningSidebar = [
     items: [
       { text: '01 - Basic CKKS workflow', link: '/tutorial/basic-ckks-workflow' },
       { text: '02 - Evaluation keys', link: '/tutorial/key-materials' },
-      { text: '03 - Depth and scale', link: '/tutorial/depth-and-scale' },
+      { text: '03 - Modulus chain and scale', link: '/tutorial/level-and-scale' },
       { text: '04 - NTT reuse and late relinearization', link: '/tutorial/late-relinearization-and-ntt-reuse' },
       { text: '05 - Rotation hoisting', link: '/tutorial/rotation-hoisting' },
       { text: '06 - Homogeneous batching', link: '/tutorial/homogeneous-batching' },
@@ -196,13 +225,6 @@ const learningSidebar = [
       { text: '23 - Compiled ciphertext all-reduce', link: '/tutorial/rank-local-collective-ir' },
     ],
   },
-  {
-    text: 'Experimental',
-    collapsed: false,
-    items: [
-      { text: '24 - Experimental multiparty CKKS', link: '/tutorial/multiparty-ckks' },
-    ],
-  },
 ]
 
 const howToSidebar = [
@@ -225,7 +247,7 @@ const howToSidebar = [
   {
     text: 'Parameters and implementations',
     items: [
-      { text: 'Choose parameters and depth', link: '/how-to/choose-preset-and-depth' },
+      { text: 'Choose parameters and modulus chain', link: '/how-to/choose-preset-and-level' },
       { text: 'Manage evaluation keys', link: '/how-to/provision-keyset' },
       { text: 'Choose operation implementations', link: '/how-to/select-operation-implementation' },
       { text: 'Choose an NTT implementation', link: '/how-to/choose-ntt-implementation' },
@@ -277,6 +299,7 @@ const howToSidebar = [
   {
     text: 'Experimental',
     items: [
+      { text: 'Translate HEIR programs', link: '/how-to/translate-heir-programs' },
       { text: 'Use multiparty CKKS', link: '/how-to/use-multiparty-ckks' },
     ],
   },
@@ -310,6 +333,27 @@ const developerSidebar = [
     items: [
       { text: 'Dialects, capture, and passes', link: '/developer/ir-capture-and-passes' },
       { text: 'Materials and preparation functions', link: '/developer/materials-and-preparation' },
+      { text: 'Platform models and transfer costs', link: '/developer/platform-and-cost' },
+    ],
+  },
+  {
+    text: 'Built-in passes',
+    collapsed: true,
+    items: [
+      { text: 'Pass index', link: '/developer/passes/' },
+      { text: 'fhelium-assign-ckks-bases', link: '/developer/passes/assign-ckks-bases' },
+      { text: 'fhelium-assign-ckks-scales', link: '/developer/passes/assign-ckks-scales' },
+      { text: 'fhelium-factor-rotations', link: '/developer/passes/factor-rotations' },
+      { text: 'fhelium-place-ckks-management', link: '/developer/passes/place-ckks-management' },
+      { text: 'fhelium-lower-logical-to-ckks', link: '/developer/passes/lower-logical-to-ckks' },
+      { text: 'fhelium-sink-mod-switch', link: '/developer/passes/sink-mod-switch' },
+      { text: 'fhelium-select-key-layouts', link: '/developer/passes/select-key-layouts' },
+      { text: 'fhelium-outline-preparation', link: '/developer/passes/outline-preparation' },
+      { text: 'fhelium-recover-structured-sums', link: '/developer/passes/recover-structured-sums' },
+      { text: 'fhelium-group-plaintext-operands', link: '/developer/passes/group-plaintext-operands' },
+      { text: 'fhelium-hoist-rotations', link: '/developer/passes/hoist-rotations' },
+      { text: 'fhelium-lower-ckks-to-rns', link: '/developer/passes/lower-ckks-to-rns' },
+      { text: 'fhelium-fuse-rns', link: '/developer/passes/fuse-rns' },
     ],
   },
   {
@@ -397,12 +441,15 @@ export default defineConfig({
   },
   sitemap: {
     hostname: `${siteOrigin}${base}`,
+    // Search engines are given the guides; generated API reference pages stay reachable through links.
+    transformItems: (items) => items.filter((item) => !item.url.startsWith('api/')),
   },
   markdown: {
     lineNumbers: true,
     config(md) {
       installApiReferences(md)
       installMermaid(md)
+      installTables(md)
       md.use(mathjax3)
     },
   },
@@ -448,7 +495,7 @@ export default defineConfig({
       {
         property: 'og:image:alt',
         content:
-          'FHElium — FHE, built from the tensor up. Python, PyTorch, CPU, and CUDA.',
+          'FHElium — FHE, built from the tensor up. Tensor-native FHE execution across the stack.',
       },
     ],
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
@@ -494,6 +541,7 @@ export default defineConfig({
       { text: 'Learn', link: '/tutorial/' },
       { text: 'Concepts', link: '/concepts/' },
       { text: 'How-to', link: '/how-to/' },
+      { text: 'Gallery', link: '/gallery/' },
       { text: 'Benchmarks', link: '/benchmarks/' },
       { text: 'Developer', link: '/developer/' },
       { text: 'Blog', link: '/blog/' },
@@ -625,6 +673,10 @@ export default defineConfig({
             {
               text: 'CKKS workload cost model',
               link: '/concepts/performance/cost-model',
+            },
+            {
+              text: 'Program graphs and executions',
+              link: '/concepts/performance/graphs-and-executions',
             },
           ],
         },

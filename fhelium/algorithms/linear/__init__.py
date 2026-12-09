@@ -8,17 +8,18 @@ and report rotation steps. :func:`apply` evaluates ordered stages;
 :func:`prepare` encodes their diagonals and selects keys once so repeated
 :func:`apply` calls and Compile capture only read the prepared materials.
 
-A plan, built-in or custom, provides ``required_depths(stage)``,
+A plan, built-in or custom, provides ``consumed_levels(stage)``,
 ``required_rotation_offsets(stage)`` and ``evaluate(arithmetic, ciphertext,
 stage, *, rotation_paths, rotate, encode_diagonal)``. ``rotation_paths`` maps
 each required offset to its selected primitive keys, ``rotate(value, offset)``
 performs that rotation, and ``encode_diagonal(transform=, offset=, giant=,
-depth=, diagonal=)`` returns the NTT-domain plaintext of ``diagonal`` at the
-stage's :meth:`~fhelium.algorithms.Arithmetic.plaintext_scale`, keyed by
+basis=, diagonal=)`` returns the NTT-domain plaintext of ``diagonal`` on the
+Q basis ``basis`` at the stage's
+:meth:`~fhelium.algorithms.Arithmetic.plaintext_scale`, keyed by
 ``(transform, offset, giant)`` so preparation records it and prepared calls
-reuse it. With input depth $d$, the result is at depth
-$d+$ ``required_depths(stage)`` with scale ``arithmetic.target_scales`` of that
-depth, two components and the input batch axes.
+reuse it. With the input at level $d$, the result is at position
+$d-$ ``consumed_levels(stage)`` with scale ``arithmetic.target_scales`` of that
+position, two components and the input batch axes.
 """
 
 from __future__ import annotations
@@ -39,7 +40,6 @@ def radix2_dft(
     *,
     direction: Literal["coeffs_to_slots", "slots_to_coeffs"],
     stages: int,
-    generator: int = 5,
     scale: float = 1.0,
     scale_stage: int | None = None,
     imaginary_unit_correction: bool = False,
@@ -57,27 +57,30 @@ def radix2_dft(
         stage_count=stages,
         scale_stage=scale_stage,
         imaginary_unit_correction=imaginary_unit_correction,
-    ).compile(
-        slots=slots, direction=direction, generator=generator, scale=scale
-    )
+    ).compile(slots=slots, direction=direction, scale=scale)
 
 
 def plan(transform: LinearTransform | Sequence[LinearTransform]) -> BsgsPlan:
     r"""Return a BSGS plan with baby step $2^{\lceil\log_2\sqrt{n}\rceil}$.
 
-    $n$ is the largest diagonal count among the stages.
+    $n$ is the largest diagonal count among the stages. During Compile capture under bounded numerics, the compilation's planning policy may choose a different giant-group batch by operation prices and its device-memory requirement. A caller-supplied plan is used as written.
     """
 
     stages = _stages(transform)
     count = max(len(stage.normalized_diagonals()) for stage in stages)
-    return BsgsPlan(baby_step=1 << math.ceil(math.log2(math.sqrt(count))))
+    from ._planning import choose
+
+    return choose(
+        stages,
+        BsgsPlan(baby_step=1 << math.ceil(math.log2(math.sqrt(count)))),
+    )
 
 
 @dataclass
 class PreparedLinearTransform:
     """Encoded diagonals and selected rotation keys owned by the caller.
 
-    The object is produced by :func:`prepare` for one input depth, scale and
+    The object is produced by :func:`prepare` for one input level, scale and
     device. Passing it to :func:`apply` reuses its materials without encoding;
     drop the object to release them.
     """
@@ -101,12 +104,12 @@ def _run(engine, ciphertext, stages, selected, keys, output_scale, prepared):
     from fhelium.algorithms._arithmetic import Arithmetic
     from fhelium.algorithms.linear._execution import _apply_linear_transform
 
-    depth = ciphertext.depth + sum(
-        selected.required_depths(stage) for stage in stages
+    level = engine.parameters.chain.level(ciphertext.prime_ids) - sum(
+        selected.consumed_levels(stage) for stage in stages
     )
-    scales = list(engine.config.scales)
+    scales = list(engine.parameters.chain.scales)
     if output_scale is not None:
-        scales[depth] = float(output_scale)
+        scales[level] = float(output_scale)
     return _apply_linear_transform(
         Arithmetic(engine, {}, _scales=tuple(scales)),
         stages,
@@ -133,7 +136,7 @@ def prepare(
 
     Keys are selected from ``keys``, by default ``engine.keys``.
     The preparation evaluates the stages once on ``like`` (any ciphertext with
-    the intended depth, scale, batch shape and device); the encoding RNG
+    the intended level, scale, batch shape and device); the encoding RNG
     advances once per diagonal. The result does not retain ``like``.
     """
 
@@ -165,9 +168,9 @@ def apply(
     r"""Evaluate ordered stages $L_{m-1}\circ\cdots\circ L_0$ on a ciphertext.
 
     Each BSGS or direct stage multiplies encoded diagonals at plaintext scale
-    $\Delta_p=s_{d+1}\rho_d/\Delta_{in}$ and rescales once, so stage $i$ moves
-    depth $d\to d+1$ with actual scale $s_{d+1}$: the configured
-    $\Delta_{d+1}$, or ``output_scale`` for the last stage. The coefficient-
+    $\Delta_p=s_{d-1}\rho_d/\Delta_{in}$ and rescales once, so stage $i$ moves
+    level $d\to d-1$ with actual scale $s_{d-1}$: the configured
+    $\Delta_{d-1}$, or ``output_scale`` for the last stage. The coefficient-
     domain input keeps two components and its batch axes. Without
     ``prepared``, diagonals are encoded and keys selected from ``keys``
     (default ``engine.keys``) for this call; with ``prepared``, its stages, plan, output scale and materials

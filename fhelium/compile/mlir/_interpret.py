@@ -2,13 +2,14 @@
 
 The interpreter is the reference semantics of the dialect: every operation
 calls the Engine method that it was captured from, and
-``fhelium_ckks.tensor_call`` calls its ATen operator. With ``check_types``,
+``fhelium_ckks.tensor_call`` calls its ATen operator and
+``fhelium_ckks.from_tensors`` forms the value of its result type around its
+operand Tensors. With ``check_types``,
 each result's Eager state is compared with its MLIR type.
 """
 
 from __future__ import annotations
 
-import copy
 import json
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -16,33 +17,15 @@ from typing import Any
 import torch
 
 from fhelium.eager import Engine
-from fhelium.values import Ciphertext, CompressedPlaintext
+from fhelium.values import Ciphertext, CompressedPlaintext, Plaintext
 
 from ._capture import CapturedFunction
 from ._ir import value_state
+from ._eager_calls import attributes as _attributes, eager_call
 
 
 class StateMismatch(AssertionError):
     pass
-
-
-def _attributes(op) -> dict[str, Any]:
-    values = {}
-    attributes = op.attributes
-    for name in attributes:
-        attribute = attributes[name]
-        value = getattr(attribute, "value", None)
-        if value is None and hasattr(attribute, "__len__"):
-            value = list(attribute)
-        values[name] = value
-    return values
-
-
-_KEY_SWITCH = ("output_domain", "moddown_rounding", "basis_conversion")
-
-
-def _options(attributes, names=_KEY_SWITCH) -> dict[str, Any]:
-    return {name: attributes[name] for name in names if name in attributes}
 
 
 _ATEN: dict[str, Callable[..., object]] = {}
@@ -100,6 +83,47 @@ def _tensor_call(op, operands) -> list[object]:
     return outputs
 
 
+def _from_tensors(engine: Engine, op, tensors: list[Any]) -> object:
+    state: Any = value_state(op.results[0].type)
+    parameters = engine.parameters
+    prime_ids = state.prime_ids
+    if state.modulus_basis == "QP":
+        prime_ids += parameters.spare_prime_ids
+    if state.kind == "ciphertext":
+        return Ciphertext._from_fields(
+            data=tensors[0],
+            scale=state.scale,
+            prime_ids=prime_ids,
+            polynomial_domain=state.polynomial_domain,
+            modulus_basis=state.modulus_basis,
+            residue_representation=state.residue_representation,
+            engine=engine,
+        )
+    if state.kind == "compressed_plaintext":
+        return CompressedPlaintext._from_fields(
+            data=tensors[0],
+            implicit_data=tensors[1] if len(tensors) > 1 else None,
+            ring_dimension=parameters.ring.N,
+            compression_layout=state.compression_layout,
+            scale=state.scale,
+            polynomial_domain=state.polynomial_domain,
+            modulus_basis=state.modulus_basis,
+            residue_representation=state.residue_representation,
+            prime_ids=prime_ids,
+        )
+    rns = state.representation == "rns"
+    return Plaintext._from_fields(
+        message=None,
+        scale=state.scale,
+        data=tensors[0],
+        representation=state.representation,
+        polynomial_domain=state.polynomial_domain,
+        modulus_basis=state.modulus_basis if rns else None,
+        residue_representation=(state.residue_representation if rns else None),
+        prime_ids=prime_ids if rns else (),
+    )
+
+
 def _execute(
     engine: Engine, op, operands: list[Any], materials
 ) -> list[object]:
@@ -109,110 +133,9 @@ def _execute(
         return [materials[attributes["symbol"]]]
     if name == "tensor_call":
         return _tensor_call(op, operands)
-    if name == "rotate_many":
-        return list(
-            engine.rotate_many_with_keys(
-                operands[0],
-                operands[1:],
-                use_hoisting=attributes.get("use_hoisting", True),
-                **_options(attributes),
-            )
-        )
-    if name == "encode":
-        message = operands[0]
-        result = engine.encode(
-            message,
-            depth=attributes["depth"],
-            scale=attributes["scale"],
-            device=message.device,
-        )
-    elif name == "prepare_compressed":
-        message = operands[0]
-        result = engine.prepare_compressed_plaintext(
-            message,
-            depth=attributes["depth"],
-            scale=attributes["scale"],
-            modulus_basis=attributes.get("modulus_basis", "Q"),
-            polynomial_domain=attributes.get("polynomial_domain", "ntt"),
-            device=message.device,
-        )
-    elif name == "to_rns":
-        result = engine.integer_coefficients_to_rns(
-            operands[0], modulus_basis=attributes.get("modulus_basis", "Q")
-        )
-    elif name == "rotate":
-        result = engine.rotate_with_key(
-            operands[0], operands[1], **_options(attributes)
-        )
-    elif name == "relinearize":
-        result = engine.relinearize(
-            operands[0],
-            operands[1],
-            **_options(
-                attributes, (*_KEY_SWITCH, "rescale", "rescale_rounding")
-            ),
-        )
-    elif name == "conjugate":
-        result = engine.conjugate(
-            operands[0], operands[1], **_options(attributes)
-        )
-    elif name == "rescale":
-        result = engine.rescale_to_next_depth(
-            operands[0], **_options(attributes, ("rounding",))
-        )
-    elif name == "mod_switch":
-        result = engine.mod_switch_to_depth(
-            operands[0], attributes["target_depth"]
-        )
-    elif name == "multiply_integer_scalar":
-        result = engine.multiply_integer_scalar(
-            operands[0], attributes["scalar"]
-        )
-    elif name == "sum_plaintext_products":
-        count = len(op.ciphertexts)
-        ciphertexts, plaintexts = operands[:count], operands[count:]
-        result = engine.sum_plaintext_products(
-            ciphertexts if count > 1 else ciphertexts[0],
-            plaintexts if len(plaintexts) > 1 else plaintexts[0],
-            **_options(attributes, ("implementation", "term_chunk_size")),
-        )
-    elif name in ("add_scalar", "multiply_scalar"):
-        method = (
-            engine.add_scalar
-            if name == "add_scalar"
-            else engine._multiply_scalar
-        )
-        result = method(
-            operands[0],
-            attributes["scalar"],
-            scalar_scale=attributes["scalar_scale"],
-        )
-    elif name == "copy":
-        result = operands[0].clone()
-    elif name == "select_batch":
-        result = operands[0].select_batch(
-            attributes["index"], dim=attributes.get("dim", 0)
-        )
-    elif name == "reinterpret_scale":
-        result = copy.copy(operands[0])
-        result.scale = attributes["scale"]
-    else:
-        result = getattr(engine, _ENGINE_METHODS[name])(*operands)
-    return [result]
-
-
-_ENGINE_METHODS = {
-    "to_montgomery": "standard_residues_to_montgomery_residues",
-    "to_standard": "montgomery_residues_to_standard_residues",
-    "to_ntt": "coefficient_domain_to_ntt_domain",
-    "from_ntt": "ntt_domain_to_coefficient_domain",
-    "add": "add",
-    "subtract": "subtract",
-    "negate": "negate",
-    "multiply": "multiply",
-    "multiply_plaintext": "multiply_plaintext",
-    "add_plaintext": "add_plaintext",
-}
+    if name == "from_tensors":
+        return [_from_tensors(engine, op, operands)]
+    return eager_call(op.operation).execute(engine, operands)
 
 
 def _check(op, values: list[Any]) -> None:
@@ -221,7 +144,7 @@ def _check(op, values: list[Any]) -> None:
         if state.kind is None:
             continue
         actual = (
-            value.depth,
+            value.prime_ids[: len(state.prime_ids)],
             value.scale,
             value.polynomial_domain or "coefficient",
             value.residue_representation or "standard",
@@ -229,7 +152,7 @@ def _check(op, values: list[Any]) -> None:
             tuple(value.batch_shape),
         )
         expected = (
-            state.depth,
+            state.prime_ids,
             state.scale,
             state.polynomial_domain,
             state.residue_representation,
@@ -256,14 +179,26 @@ def run_function(
     *,
     check_types: bool = False,
 ) -> list[object]:
-    """Run one ``func.func`` on ``arguments`` and return its results."""
+    """Run one ``func.func`` on ``arguments`` and return its results.
+
+    Each value is dropped after the operation that reads it last, so intermediate values are released as in Eager execution.
+    """
 
     block = function.regions[0].blocks[0]
+    operations = list(block.operations)
+    last = {
+        value: index
+        for index, op in enumerate(operations)
+        for value in op.operands
+    }
     environment = dict(zip(block.arguments, arguments))
-    for op in block.operations:
+    for index, op in enumerate(operations):
         operands = [environment[value] for value in op.operands]
         if op.name == "func.return":
             return operands
+        for value in op.operands:
+            if last[value] == index:
+                environment.pop(value, None)
         results = _execute(engine, op, operands, materials)
         if check_types:
             _check(op, results)

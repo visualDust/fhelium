@@ -27,19 +27,19 @@ void check_cuda_status(const cudaError_t status,
               cudaGetErrorString(status));
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename offsets_t>
 __global__ void fused_scalar_kernel(
-    CudaTensorAccessor32<scalar_t, 3> d0,
-    CudaTensorAccessor32<scalar_t, 3> d1,
-    CudaTensorAccessor32<scalar_t, 3> d2,
-    const CudaTensorAccessor32<scalar_t, 3> lhs0,
-    const CudaTensorAccessor32<scalar_t, 3> lhs1,
-    const CudaTensorAccessor32<scalar_t, 3> rhs0,
-    const CudaTensorAccessor32<scalar_t, 3> rhs1,
+    RnsRowsAccessor32<scalar_t, offsets_t> d0,
+    RnsRowsAccessor32<scalar_t, offsets_t> d1,
+    RnsRowsAccessor32<scalar_t, offsets_t> d2,
+    const RnsRowsAccessor32<scalar_t, offsets_t> lhs0,
+    const RnsRowsAccessor32<scalar_t, offsets_t> lhs1,
+    const RnsRowsAccessor32<scalar_t, offsets_t> rhs0,
+    const RnsRowsAccessor32<scalar_t, offsets_t> rhs1,
     const CudaTensorAccessor32<scalar_t, 2> params) {
-  const int row = blockIdx.x;
+  const int row = blockIdx.z;
   const int coefficient = blockIdx.y * blockDim.x + threadIdx.x;
-  const int batch = blockIdx.z;
+  const int batch = blockIdx.x;
   if (coefficient >= lhs0.size(2)) return;
 
   const scalar_t modulus_lo = params[RNS_PARAM_MODULUS_LO][row];
@@ -67,21 +67,52 @@ void launch(const TwoComponentMultiplyInputs& inputs,
             const ThreeComponentMultiplyOutput& output,
             const torch::Tensor& params) {
   const int device = inputs.lhs0.device().index();
-  check_cuda_status(
-      cudaSetDevice(device), kOperation, "select the input CUDA device");
+  check_cuda_status(fhelium::gpu::set_device(device),
+                    kOperation,
+                    "select the input CUDA device");
   auto stream = at::cuda::getCurrentCUDAStream(device);
-  const dim3 grid(inputs.lhs0.size(1),
-                  (inputs.lhs0.size(2) + kCudaBlockSize - 1) / kCudaBlockSize,
-                  inputs.lhs0.size(0));
-  fused_scalar_kernel<scalar_t><<<grid, kCudaBlockSize, 0, stream>>>(
-      FHELIUM_CUDA_ACCESSOR32(output.d0, scalar_t, 3),
-      FHELIUM_CUDA_ACCESSOR32(output.d1, scalar_t, 3),
-      FHELIUM_CUDA_ACCESSOR32(output.d2, scalar_t, 3),
-      FHELIUM_CUDA_ACCESSOR32(inputs.lhs0, scalar_t, 3),
-      FHELIUM_CUDA_ACCESSOR32(inputs.lhs1, scalar_t, 3),
-      FHELIUM_CUDA_ACCESSOR32(inputs.rhs0, scalar_t, 3),
-      FHELIUM_CUDA_ACCESSOR32(inputs.rhs1, scalar_t, 3),
-      FHELIUM_CUDA_ACCESSOR32(params, scalar_t, 2));
+  const fhelium::work::Planes planes{
+      inputs.lhs0.size(0), inputs.lhs0.size(1), inputs.lhs0.size(2)};
+  dispatch_rns_rows32<scalar_t>(
+      [&](auto d0_view,
+          auto d1_view,
+          auto d2_view,
+          auto lhs0_view,
+          auto lhs1_view,
+          auto rhs0_view,
+          auto rhs1_view) {
+        fhelium_launch(
+            fused_scalar_kernel<scalar_t, decltype(d0_view.offsets)>,
+            fhelium::work::tiled(planes),
+            stream,
+            [&](fhelium::describe::Work& work) {
+              const fhelium::describe::Operands operands{inputs.lhs0.tensor,
+                                                         inputs.lhs1.tensor,
+                                                         inputs.rhs0.tensor,
+                                                         inputs.rhs1.tensor,
+                                                         output.d0.tensor,
+                                                         output.d1.tensor,
+                                                         output.d2.tensor};
+              work.add(fhelium::work::tensor_product(
+                           planes, sizeof(scalar_t), operands.bytes()),
+                       operands);
+            },
+            d0_view,
+            d1_view,
+            d2_view,
+            lhs0_view,
+            lhs1_view,
+            rhs0_view,
+            rhs1_view,
+            FHELIUM_CUDA_ACCESSOR32(params, scalar_t, 2));
+      },
+      output.d0,
+      output.d1,
+      output.d2,
+      inputs.lhs0,
+      inputs.lhs1,
+      inputs.rhs0,
+      inputs.rhs1);
 }
 
 void multiply_two_component_out_cuda(const torch::Tensor lhs_components,

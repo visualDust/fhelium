@@ -22,18 +22,17 @@ namespace {
 
 struct LowerLogicalToCkksPass
     : public fhelium::impl::LowerLogicalToCkksBase<LowerLogicalToCkksPass> {
-  // The RNS Montgomery coefficient plaintext of `message` at `type`'s depth
-  // and actual scale, for addition.
+  // The RNS Montgomery coefficient plaintext of `message` on `type`'s basis
+  // at its actual scale, for addition.
   static Value addend(OpBuilder& builder,
                       Location loc,
                       Value message,
                       CiphertextType type) {
-    Value plain =
-        builder.create<EncodeOp>(loc,
-                                 message,
-                                 type.getChain(),
-                                 builder.getI64IntegerAttr(type.getDepth()),
-                                 builder.getF64FloatAttr(type.getScaleValue()));
+    Value plain = builder.create<EncodeOp>(
+        loc,
+        message,
+        builder.getDenseI64ArrayAttr(type.getPrimeIds()),
+        builder.getF64FloatAttr(type.getScaleValue()));
     plain = builder.create<ToRnsOp>(loc, plain);
     return builder.create<ToMontgomeryOp>(loc, plain);
   }
@@ -50,8 +49,17 @@ struct LowerLogicalToCkksPass
                                     builder.getStringAttr("coefficient"));
   }
 
-  static Value lower(Operation* op, OpBuilder& builder, Materials& materials) {
+  static Value lower(Operation* op,
+                     OpBuilder& builder,
+                     Materials& materials,
+                     const Parameters& parameters) {
     Location loc = op->getLoc();
+    // The chain's default scale of the basis of `type`.
+    auto defaultScale = [&](CiphertextType type) {
+      return builder.getF64FloatAttr(
+          parameters.chain
+              .getScales()[*parameters.chain.level(type.getPrimeIds())]);
+    };
     auto cipherOperand = [&]() {
       return ciphertextType(op->getOperand(0)) ? op->getOperand(0)
                                                : op->getOperand(1);
@@ -86,10 +94,8 @@ struct LowerLogicalToCkksPass
       Value plain = builder.create<EncodeOp>(
           loc,
           message,
-          type.getChain(),
-          builder.getI64IntegerAttr(type.getDepth()),
-          builder.getF64FloatAttr(
-              type.getChain().getScales()[type.getDepth()]));
+          builder.getDenseI64ArrayAttr(type.getPrimeIds()),
+          defaultScale(type));
       plain = builder.create<ToRnsOp>(loc, plain);
       plain = builder.create<ToMontgomeryOp>(loc, plain);
       plain = builder.create<ToNttOp>(loc, plain);
@@ -106,8 +112,7 @@ struct LowerLogicalToCkksPass
           loc,
           scalar.getSource(),
           cast<FloatAttr>(scalar.getScalarAttr()),
-          builder.getF64FloatAttr(
-              type.getChain().getScales()[type.getDepth()]));
+          defaultScale(type));
     }
     if (auto negate = dyn_cast<logical::NegateOp>(op))
       return builder.create<NegateOp>(loc, negate.getSource());
@@ -119,15 +124,14 @@ struct LowerLogicalToCkksPass
           builder.getF64FloatAttr(
               ciphertextType(scalar.getSource()).getScaleValue()));
     if (auto roll = dyn_cast<logical::RollOp>(op)) {
-      CiphertextType type = ciphertextType(roll.getSource());
-      int64_t step = logical::normalizeStep(roll.getShift(),
-                                            type.getChain().getRingDimension());
+      int64_t step =
+          logical::normalizeStep(roll.getShift(), parameters.ringDimension());
       if (step == 0) return roll.getSource();
       return rotate(builder, loc, materials, roll.getSource(), step);
     }
     auto sum = cast<logical::SumOp>(op);
     Value total = sum.getSource();
-    int64_t ring = ciphertextType(total).getChain().getRingDimension();
+    int64_t ring = parameters.ringDimension();
     for (int64_t step = 1; step < ring / 2; step *= 2)
       total = builder.create<AddOp>(loc,
                                     total,
@@ -142,12 +146,13 @@ struct LowerLogicalToCkksPass
   void runOnOperation() override {
     func::FuncOp function = getOperation();
     Materials materials(function);
+    Parameters parameters = parametersOf(function.getOperation());
     OpBuilder builder(&getContext());
     Block& body = function.getBody().front();
     for (Operation& op : llvm::make_early_inc_range(body)) {
       if (!isa<logical::LogicalDialect>(op.getDialect())) continue;
       builder.setInsertionPoint(&op);
-      Value lowered = lower(&op, builder, materials);
+      Value lowered = lower(&op, builder, materials, parameters);
       if (lowered.getType() != op.getResult(0).getType()) {
         op.emitOpError("lowers to ")
             << lowered.getType() << " but its placed state is "

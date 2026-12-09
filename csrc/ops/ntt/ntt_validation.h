@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../common/backend_dispatch.h"
 #include "../common/overlap.h"
 #include "ntt_execution_constants.h"
 
@@ -23,7 +24,7 @@ inline void validate_no_residue_overlap(const torch::Tensor& residues,
 inline void validate_residues_and_parameters(const torch::Tensor& residues,
                                              const torch::Tensor& twiddles,
                                              const torch::Tensor& rns_params) {
-  TORCH_CHECK(residues.device().is_cpu() || residues.is_cuda(),
+  TORCH_CHECK(residues.device().is_cpu() || fhelium::detail::on_gpu(residues),
               "NTT residues must be a CPU or CUDA tensor");
   at::assert_no_internal_overlap(residues);
   TORCH_CHECK(residues.dim() >= 2,
@@ -41,7 +42,7 @@ inline void validate_residues_and_parameters(const torch::Tensor& residues,
   TORCH_CHECK(
       ring_dimension >= 256 && (ring_dimension & (ring_dimension - 1)) == 0,
       "NTT coefficient count must be a power of two >= 256");
-  if (residues.is_cuda()) {
+  if (fhelium::detail::on_gpu(residues)) {
     TORCH_CHECK(
         ring_dimension % 256 == 0,
         "CUDA NTT coefficient count must be divisible by the block size");

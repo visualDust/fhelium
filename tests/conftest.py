@@ -79,3 +79,25 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
             and not pinned_memory_ready
         ):
             item.add_marker(pinned_memory_skip)
+
+
+@pytest.fixture
+def platform_fixture():
+    """Load exported hardware and its cost data from test fixtures."""
+    import json
+    from pathlib import Path
+    from fhelium.compile import Platform
+
+    root = Path(__file__).parent / "fixtures"
+
+    def load(name):
+        platform = Platform.parse(
+            (root / "platforms" / f"{name}.json").read_text()
+        )
+        table = root / "cost" / f"{name}.json"
+        if table.is_file():
+            target = platform.view("gpu0")
+            platform.cost_tables[target.key] = json.loads(table.read_text())
+        return platform
+
+    return load

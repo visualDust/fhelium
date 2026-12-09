@@ -24,7 +24,7 @@ def make_residue_rows(ntt: NttContext, *, seed: int) -> torch.Tensor:
         row = torch.randint(
             0,
             modulus,
-            (ntt.config.N,),
+            (ntt.parameters.ring.N,),
             dtype=ntt.rns_context.dtype,
             generator=generator,
             device="cpu",

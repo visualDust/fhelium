@@ -32,17 +32,17 @@ class BinaryChebyshevPlan:
     $$
 
     Shared basis nodes are retained until their last polynomial or recurrence
-    consumer. Depth-specific $T_1$ copies serve the odd recurrences.
+    consumer. Level-specific $T_1$ copies serve the odd recurrences.
     Basis-node scales follow the input scale through each product and group
     rescale; the advanced copies of $T_1$ use that same recurrence.
-    Coefficient products built from basis values at one depth are accumulated
-    before one shared rescale; the resulting depth groups are then aligned and
+    Coefficient products built from basis values at one level are accumulated
+    before one shared rescale; the resulting level groups are then aligned and
     added. This keeps intermediate inputs near the approximation's bounded
-    domain and exposes the critical-path depth.
+    domain and exposes the critical-path level.
 
     The coordinate, tensor axes, arithmetic-state preconditions, functional
-    behavior, per-product transitions, output depth, active `prime_ids`, and
-    depth-dependent scale schedule match `BalancedPowerPlan`; only the
+    behavior, per-product transitions, output level, active `prime_ids`, and
+    level-dependent scale schedule match `BalancedPowerPlan`; only the
     polynomial basis and multiplication DAG differ.
     """
 
@@ -54,9 +54,9 @@ class BinaryChebyshevPlan:
         """Return multiplying operations executed by :meth:`evaluate`.
 
         Alignment includes operand advancement within odd recurrences, the
-        shared depth chain for $T_1=x$, and advancement between coefficient
-        depth groups. ``rescale_operations`` counts one coefficient rescale per
-        occupied basis depth rather than one per coefficient product.
+        shared consumed_levels chain for $T_1=x$, and advancement between coefficient
+        consumed_levels groups. ``rescale_operations`` counts one coefficient rescale per
+        occupied basis consumed_levels rather than one per coefficient product.
         """
 
         if polynomial.basis != 'chebyshev':
@@ -75,60 +75,65 @@ class BinaryChebyshevPlan:
 
         ciphertext_multiplications = 0
         basis_alignment_multiplications = 0
-        maximum_linear_depth = 0
-        basis_depths: dict[int, int] = {1: 0}
+        maximum_linear_consumed_levels = 0
+        basis_consumed_levels: dict[int, int] = {1: 0}
 
-        def basis_depth(degree: int) -> int:
+        def basis_cost(degree: int) -> int:
             nonlocal ciphertext_multiplications
             nonlocal basis_alignment_multiplications
-            nonlocal maximum_linear_depth
-            cached = basis_depths.get(degree)
+            nonlocal maximum_linear_consumed_levels
+            cached = basis_consumed_levels.get(degree)
             if cached is not None:
                 return cached
             half = degree // 2
-            left = basis_depth(half)
-            right = left if degree % 2 == 0 else basis_depth(half + 1)
+            left = basis_cost(half)
+            right = left if degree % 2 == 0 else basis_cost(half + 1)
             basis_alignment_multiplications += abs(left - right)
-            depth = max(left, right) + 1
+            consumed_levels = max(left, right) + 1
             ciphertext_multiplications += 1
             if degree % 2:
-                maximum_linear_depth = max(maximum_linear_depth, depth)
-            basis_depths[degree] = depth
-            return depth
+                maximum_linear_consumed_levels = max(
+                    maximum_linear_consumed_levels, consumed_levels
+                )
+            basis_consumed_levels[degree] = consumed_levels
+            return consumed_levels
 
-        term_depths = {basis_depth(degree) + 1 for degree in degrees}
-        grouped_term_alignment = max(term_depths) - min(term_depths)
+        term_consumed_levels = {basis_cost(degree) + 1 for degree in degrees}
+        grouped_term_alignment = max(term_consumed_levels) - min(
+            term_consumed_levels
+        )
         alignment_multiplications = (
             basis_alignment_multiplications
-            + maximum_linear_depth
+            + maximum_linear_consumed_levels
             + grouped_term_alignment
         )
-        return basis_depths, _inventory(
+        return basis_consumed_levels, _inventory(
             ciphertext_multiplications=ciphertext_multiplications,
             coefficient_multiplications=len(degrees),
             alignment_multiplications=alignment_multiplications,
-            coefficient_rescales=len(term_depths),
+            coefficient_rescales=len(term_consumed_levels),
         )
 
     def operation_inventory(self, polynomial: Polynomial) -> dict[str, int]:
         """Return multiplying operations in the shared basis schedule."""
         return self._schedule(polynomial)[1]
 
-    def required_depths(self, polynomial: Polynomial) -> int:
+    def consumed_levels(self, polynomial: Polynomial) -> int:
         """Count the deepest shared basis node plus its coefficient rescale."""
         return max(self._schedule(polynomial)[0].values()) + 1
 
-    def relinearization_depths(
-        self, polynomial: Polynomial, *, input_depth: int = 0
+    def relinearization_levels(
+        self, polynomial: Polynomial, *, input_level: int
     ) -> tuple[int, ...]:
-        """Return product-input depths of the required shared basis nodes."""
+        """Return product-input levels of the required shared basis nodes."""
         return tuple(
             sorted(
                 {
-                    input_depth + depth - 1
-                    for degree, depth in self._schedule(polynomial)[0].items()
+                    input_level - level + 1
+                    for degree, level in self._schedule(polynomial)[0].items()
                     if degree > 1
-                }
+                },
+                reverse=True,
             )
         )
 
@@ -143,9 +148,9 @@ class BinaryChebyshevPlan:
         | Mapping[int, RelinearizationKey]
         | None = None,
     ) -> Ciphertext:
-        r"""Build required $T_n(x)$ values, align term depths, and sum them.
+        r"""Build required $T_n(x)$ values, align term levels, and sum them.
 
-        Terms at or below `skip_near_zero` are omitted. A constant-only polynomial consumes one depth, as reported by `required_depths`. The method is functional
+        Terms at or below `skip_near_zero` are omitted. A constant-only polynomial consumes one level, as reported by `consumed_levels`. The method is functional
         and returns a two-component coefficient-domain standard-RNS Q value at
         the arithmetic owner's target scale.
         """
@@ -155,7 +160,7 @@ class BinaryChebyshevPlan:
         engine = arithmetic.engine
         ops = arithmetic
         basis_ops = arithmetic.for_input(
-            ciphertext, self.required_depths(polynomial) - 1
+            ciphertext, self.consumed_levels(polynomial) - 1
         )
 
         coefficients = polynomial.coefficients
@@ -189,19 +194,21 @@ class BinaryChebyshevPlan:
             if consumers[degree] == 0:
                 del basis_values[degree]
 
-        linear_depths: dict[int, Ciphertext] = {ciphertext.depth: ciphertext}
+        linear_levels: dict[int, Ciphertext] = {
+            arithmetic.level(ciphertext): ciphertext
+        }
 
-        def linear_at_depth(target_depth: int) -> Ciphertext:
-            cached = linear_depths.get(target_depth)
+        def linear_at_level(target_level: int) -> Ciphertext:
+            cached = linear_levels.get(target_level)
             if cached is not None:
                 return cached
-            source_depth = max(
-                depth for depth in linear_depths if depth < target_depth
+            source_level = min(
+                level for level in linear_levels if level > target_level
             )
-            value = linear_depths[source_depth]
-            while value.depth < target_depth:
-                value = basis_ops.advance_depth(value)
-                linear_depths[value.depth] = value
+            value = linear_levels[source_level]
+            while arithmetic.level(value) > target_level:
+                value = basis_ops.consume_level(value)
+                linear_levels[arithmetic.level(value)] = value
             return value
 
         def basis(degree: int) -> Ciphertext:
@@ -235,7 +242,7 @@ class BinaryChebyshevPlan:
                     if current % 2 == 0
                     else engine.subtract(
                         doubled,
-                        linear_at_depth(doubled.depth),
+                        linear_at_level(arithmetic.level(doubled)),
                     )
                 )
                 consume(half)
@@ -248,8 +255,8 @@ class BinaryChebyshevPlan:
         domains: dict[int, str] = {}
         for degree in degrees:
             value = basis(degree)
-            depth = value.depth
-            domains[depth] = value.polynomial_domain
+            level = arithmetic.level(value)
+            domains[level] = value.polynomial_domain
             value_ntt = (
                 value
                 if value.polynomial_domain == 'ntt'
@@ -264,30 +271,30 @@ class BinaryChebyshevPlan:
                     constant_cache=ops.constant_cache,
                 ),
             )
-            accumulator = pending_terms.get(depth)
+            accumulator = pending_terms.get(level)
             if accumulator is not None and term.scale != accumulator.scale:
                 term.scale = accumulator.scale
-            pending_terms[depth] = (
+            pending_terms[level] = (
                 term if accumulator is None else engine.add(accumulator, term)
             )
             consume(degree)
             del value, value_ntt, term, accumulator
-        ordered_depths = sorted(pending_terms)
+        ordered_levels = sorted(pending_terms, reverse=True)
         grouped_terms: dict[int, Ciphertext] = {}
-        for depth in ordered_depths:
-            term = pending_terms.pop(depth)
+        for level in ordered_levels:
+            term = pending_terms.pop(level)
             term = _rescale(engine, term, retain_ntt=ops.retain_ntt)
-            if domains[depth] == 'coefficient' and ops.retain_ntt:
+            if domains[level] == 'coefficient' and ops.retain_ntt:
                 term = engine.ntt_domain_to_coefficient_domain(term)
-            grouped_terms[depth] = term
+            grouped_terms[level] = term
         del term
-        result = grouped_terms.pop(ordered_depths[0])
-        for depth in ordered_depths[1:]:
-            result, term = ops.align_depths(
+        result = grouped_terms.pop(ordered_levels[0])
+        for level in ordered_levels[1:]:
+            result, term = ops.align_levels(
                 result,
-                grouped_terms.pop(depth),
+                grouped_terms.pop(level),
             )
-            # Fresh products targeting one depth agree up to binary64 rounding.
+            # Fresh products targeting one level agree up to binary64 rounding.
             if term.scale != result.scale:
                 term.scale = result.scale
             result = engine.add(result, term)

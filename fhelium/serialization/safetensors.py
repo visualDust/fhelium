@@ -4,18 +4,23 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, TypeVar, cast
 
 import torch
 
+from fhelium.config import CkksParameters
+from fhelium.errors import ParameterDigestMismatchError
 from fhelium.native.artifact import (
+    decode_container,
+    encode_container,
     load_container,
     read_container_header,
     save_container,
 )
-from fhelium.values import SecretKey, TensorResident
+from fhelium.values import Ciphertext, SecretKey, TensorResident
 from fhelium.serialization.value import (
     VALUE_SCHEMA_VERSION,
     ValueEnvelope,
@@ -23,7 +28,11 @@ from fhelium.serialization.value import (
     validate_value_description,
 )
 
+if TYPE_CHECKING:
+    from fhelium.eager import Engine
+
 FILE_FORMAT = "fhelium-value"
+TENSORS_FORMAT = "fhelium-tensors"
 FILE_SCHEMA_VERSION = 2
 _FORMAT_METADATA_KEY = "fhelium.format"
 _SCHEMA_METADATA_KEY = "fhelium.schema_version"
@@ -42,29 +51,42 @@ class ValueFileMetadata:
     nbytes: int
     tensor_metadata: dict[str, dict[str, Any]]
     value_metadata: dict[str, Any]
+    parameter_digest: str | None = None
+    """Parameter digest the value file records, if any."""
 
 
-def save_value(
+def _parameter_digest(
+    parameters: Engine | CkksParameters | None, value: TensorResident | None
+) -> str | None:
+    """Digest of ``parameters``; a Ciphertext without them uses its Engine's."""
+    if parameters is None and isinstance(value, Ciphertext):
+        parameters = value._engine
+    if parameters is None:
+        return None
+    if isinstance(parameters, CkksParameters):
+        return parameters.parameter_digest()
+    return parameters.parameter_digest
+
+
+def _encode(
     value: TensorResident,
-    path: str | os.PathLike[str],
     *,
-    allow_secret: bool = False,
-    overwrite: bool = False,
-) -> ValueFileMetadata:
-    """Atomically save one value to the caller-selected file path.
-
-    The file uses the versioned ValueEnvelope representation. Saving a secret
-    key requires ``allow_secret=True``. The file stores plaintext key data;
-    callers must protect the destination and apply any required encryption.
-    """
-
-    envelope = ValueEnvelope.from_value(value)
+    allow_secret: bool,
+    parameters: Engine | CkksParameters | None,
+    compact: bool,
+) -> tuple[dict[str, torch.Tensor], dict[str, str], ValueFileMetadata]:
+    """Container tensors and metadata of one value, and its file metadata."""
     if isinstance(value, SecretKey) and not allow_secret:
         raise PermissionError(
             "SecretKey persistence is disabled by default; pass "
-            "allow_secret=True only when the selected path has an appropriate "
+            "allow_secret=True only when the destination has an appropriate "
             "at-rest security policy."
         )
+    envelope = ValueEnvelope.from_value(
+        value,
+        compact=compact,
+        parameter_digest=_parameter_digest(parameters, value),
+    )
     logical_tensors, payload_tensors, tensor_metadata = _pack_tensors(
         envelope.tensors
     )
@@ -79,6 +101,11 @@ def save_value(
         "nbytes": nbytes,
         "tensor_metadata": tensor_metadata,
         "value_metadata": envelope.metadata,
+        **(
+            {}
+            if envelope.parameter_digest is None
+            else {"parameter_digest": envelope.parameter_digest}
+        ),
     }
     metadata = _metadata_from_manifest(manifest)
     safetensors_metadata = {
@@ -90,11 +117,53 @@ def save_value(
             separators=(",", ":"),
         ),
     }
+    return payload_tensors, safetensors_metadata, metadata
 
-    _write_safetensors(
-        payload_tensors, safetensors_metadata, path, overwrite=overwrite
+
+def save_value(
+    value: TensorResident,
+    path: str | os.PathLike[str] | BinaryIO,
+    *,
+    allow_secret: bool = False,
+    overwrite: bool = False,
+    parameters: Engine | CkksParameters | None = None,
+) -> ValueFileMetadata:
+    """Save one value to a file path or a binary file object.
+
+    The file uses the versioned ValueEnvelope representation. A path is written atomically; a file object receives the bytes that :func:`dumps` returns, and ``overwrite`` applies to paths only. ``parameters`` records the :meth:`~fhelium.config.CkksParameters.parameter_digest` of an Engine or configuration; a Ciphertext produced by an Engine records that Engine's digest when ``parameters`` is omitted. Saving a secret key requires ``allow_secret=True``. The file stores plaintext key data; callers must protect the destination and apply any required encryption.
+    """
+
+    payload_tensors, safetensors_metadata, metadata = _encode(
+        value, allow_secret=allow_secret, parameters=parameters, compact=True
     )
+    if isinstance(path, (str, os.PathLike)):
+        _write_safetensors(
+            payload_tensors, safetensors_metadata, path, overwrite=overwrite
+        )
+    else:
+        path.write(encode_container(payload_tensors, safetensors_metadata))
     return metadata
+
+
+def dumps(
+    value: TensorResident,
+    *,
+    allow_secret: bool = False,
+    parameters: Engine | CkksParameters | None = None,
+    compact: bool = True,
+) -> bytes:
+    """Return the bytes of the value file that :func:`save_value` writes for ``value``.
+
+    Key-switching and public keys with a seed and secret-key ciphertexts whose $c_1$ is still the expansion of their seed store their first component and seed rows, as files do; ``compact=False`` stores their full ``data`` instead. ``parameters`` and ``allow_secret`` have the meaning of :func:`save_value`.
+    """
+
+    payload_tensors, safetensors_metadata, _ = _encode(
+        value,
+        allow_secret=allow_secret,
+        parameters=parameters,
+        compact=compact,
+    )
+    return encode_container(payload_tensors, safetensors_metadata)
 
 
 def _write_safetensors(
@@ -143,32 +212,43 @@ def inspect_value(
 
 
 def load_value(
-    path: str | os.PathLike[str],
+    path: str | os.PathLike[str] | BinaryIO,
     *,
     device: torch.device | str = "cpu",
     expected_type: type[T] | None = None,
+    parameters: Engine | CkksParameters | None = None,
+    check_parameters: bool = True,
 ) -> T:
-    """Load one value from a caller-selected value-file path.
+    """Load one value from a caller-selected value-file path or binary file object.
 
     This is a file-codec operation: the caller owns path naming, replacement,
     and lifecycle. ``ValueStore.get`` is the separate repository operation
     for logical names, generations, checksums, and catalog transactions.
     Materialization defaults to CPU unless ``device`` selects another target.
+    With ``parameters``, an Engine or configuration, a file that records a
+    parameter digest must record that of ``parameters``; otherwise
+    :class:`~fhelium.errors.ParameterDigestMismatchError` is raised.
+    ``check_parameters=False`` skips the comparison, and files without a
+    digest load without it. A file object is read to its end and decoded as
+    by :func:`loads`.
     """
 
+    if not isinstance(path, (str, os.PathLike)):
+        return loads(
+            path.read(),
+            device=device,
+            expected_type=expected_type,
+            parameters=parameters,
+            check_parameters=check_parameters,
+        )
     source = _require_value_file(path)
     target = torch.device(device)
     try:
         raw_metadata, header = read_container_header(source)
         metadata = _metadata_from_safetensors(raw_metadata)
-        if (
-            expected_type is not None
-            and metadata.value_type != expected_type.__name__
-        ):
-            raise TypeError(
-                f"Value file has type {metadata.value_type}, "
-                f"expected {expected_type.__name__}"
-            )
+        _check_value_metadata(
+            metadata, expected_type, parameters, check_parameters
+        )
         _validate_payload_names(set(header), metadata)
         _validate_payload_headers(header, metadata)
         physical, _ = load_container(source, target)
@@ -176,11 +256,117 @@ def load_value(
         if isinstance(error, (TypeError, ValueError, OSError)):
             raise
         raise ValueError(f"Invalid FHElium value file: {source}") from error
+    return _materialize(physical, metadata, expected_type, str(source))
 
+
+def loads(
+    data: bytes | bytearray | memoryview,
+    *,
+    device: torch.device | str = "cpu",
+    expected_type: type[T] | None = None,
+    parameters: Engine | CkksParameters | None = None,
+    check_parameters: bool = True,
+) -> T:
+    """Reconstruct one value from the bytes of a value file.
+
+    ``data`` holds the bytes that :func:`dumps` returns or a value file contains; the other arguments have the meaning of :func:`load_value`. A secret-key ciphertext stored with its seed is returned with $c_1$ regenerated from the seed.
+    """
+
+    target = torch.device(device)
+    try:
+        physical, raw_metadata = decode_container(data)
+        metadata = _metadata_from_safetensors(raw_metadata)
+        _check_value_metadata(
+            metadata, expected_type, parameters, check_parameters
+        )
+        header = {
+            name: {
+                "shape": list(tensor.shape),
+                "dtype": _SAFETENSORS_DTYPE_BY_TORCH.get(str(tensor.dtype)),
+            }
+            for name, tensor in physical.items()
+        }
+        _validate_payload_names(set(header), metadata)
+        _validate_payload_headers(header, metadata)
+    except Exception as error:
+        if isinstance(error, (TypeError, ValueError, OSError)):
+            raise
+        raise ValueError("Invalid FHElium value bytes") from error
+    physical = {name: tensor.to(target) for name, tensor in physical.items()}
+    return _materialize(physical, metadata, expected_type, "bytes")
+
+
+def dump_tensors(
+    tensors: Mapping[str, torch.Tensor], metadata: Mapping[str, Any]
+) -> bytes:
+    """Return a container holding named Tensors and JSON metadata, the encoding of messages that are not single FHElium values.
+
+    ``metadata`` must be JSON-serializable. Tensors on a device are copied to the host; complex Tensors are stored in their native dtype. :func:`load_tensors` reverses the encoding.
+    """
+
+    return encode_container(
+        tensors,
+        {
+            _FORMAT_METADATA_KEY: TENSORS_FORMAT,
+            _MANIFEST_METADATA_KEY: json.dumps(
+                metadata, sort_keys=True, separators=(",", ":")
+            ),
+        },
+    )
+
+
+def load_tensors(
+    data: bytes | bytearray | memoryview,
+    *,
+    device: torch.device | str = "cpu",
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Return the Tensors on ``device`` and the metadata of a :func:`dump_tensors` container."""
+
+    tensors, raw_metadata = decode_container(data, device)
+    if raw_metadata.get(_FORMAT_METADATA_KEY) != TENSORS_FORMAT:
+        raise ValueError(
+            "Data is not an FHElium tensor container: format "
+            f"{raw_metadata.get(_FORMAT_METADATA_KEY)!r}"
+        )
+    return tensors, json.loads(raw_metadata[_MANIFEST_METADATA_KEY])
+
+
+def _check_value_metadata(
+    metadata: ValueFileMetadata,
+    expected_type: type | None,
+    parameters: Engine | CkksParameters | None,
+    check_parameters: bool,
+) -> None:
+    if (
+        expected_type is not None
+        and metadata.value_type != expected_type.__name__
+    ):
+        raise TypeError(
+            f"Value file has type {metadata.value_type}, "
+            f"expected {expected_type.__name__}"
+        )
+    if (
+        check_parameters
+        and parameters is not None
+        and metadata.parameter_digest is not None
+    ):
+        expected = _parameter_digest(parameters, None)
+        if metadata.parameter_digest != expected:
+            raise ParameterDigestMismatchError(
+                recorded=metadata.parameter_digest, expected=cast(str, expected)
+            )
+
+
+def _materialize(
+    physical: dict[str, torch.Tensor],
+    metadata: ValueFileMetadata,
+    expected_type: type[T] | None,
+    source_name: str,
+) -> T:
     logical = _unpack_tensors(
         physical,
         metadata.tensor_metadata,
-        source_name=str(source),
+        source_name=source_name,
     )
     actual_nbytes = sum(
         tensor.numel() * tensor.element_size() for tensor in logical.values()
@@ -195,6 +381,7 @@ def load_value(
         value_type=metadata.value_type,
         metadata=metadata.value_metadata,
         tensors=logical,
+        parameter_digest=metadata.parameter_digest,
     )
     value = envelope.to_value()
     if expected_type is not None and type(value) is not expected_type:
@@ -253,7 +440,7 @@ def _metadata_from_manifest(manifest: dict[str, Any]) -> ValueFileMetadata:
         raise ValueError(
             f"Value file manifest is missing fields: {sorted(missing)}"
         )
-    unexpected = set(manifest).difference(required)
+    unexpected = set(manifest).difference(required, {"parameter_digest"})
     if unexpected:
         raise ValueError(
             f"Value file manifest has unexpected fields: {sorted(unexpected)}"
@@ -289,6 +476,9 @@ def _metadata_from_manifest(manifest: dict[str, Any]) -> ValueFileMetadata:
         value_metadata, dict
     ):
         raise ValueError("Value file metadata fields must be JSON objects")
+    parameter_digest = manifest.get("parameter_digest")
+    if parameter_digest is not None and not isinstance(parameter_digest, str):
+        raise ValueError("Value file parameter_digest must be a string")
     _validate_tensor_metadata(tensor_metadata)
     validate_value_description(
         schema_version=manifest["value_schema_version"],
@@ -304,6 +494,7 @@ def _metadata_from_manifest(manifest: dict[str, Any]) -> ValueFileMetadata:
         nbytes=nbytes,
         tensor_metadata=tensor_metadata,
         value_metadata=value_metadata,
+        parameter_digest=parameter_digest,
     )
 
 

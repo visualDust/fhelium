@@ -3,8 +3,8 @@
 // Residue-level operations on CKKS values. Operands are ciphertext and
 // plaintext values whose types keep the CKKS value state, followed by the
 // numerical tables that the operation reads. A table is a
-// `fhelium_rns.table` value whose description names the table by the modulus
-// chain facts it is computed from; linking resolves each distinct
+// `fhelium_rns.table` value whose description names the table by the prime
+// ids and other facts it is computed from; linking resolves each distinct
 // description to one Tensor.
 //
 //===----------------------------------------------------------------------===//
@@ -42,8 +42,8 @@ def RNS_TableOp : Op<RNS_Dialect, "table", [Pure]> {
   let description = [{
     `description` holds `kind` and the fields that determine the table:
     prime ids, transform direction and index, rescale source and target
-    bases, rounding and NTT algorithm. Together with the function's
-    `fhelium_ckks.chain` it determines the table entries.
+    bases, rounding and NTT algorithm. Together with the module's
+    `fhelium_ckks.primes` it determines the table entries.
   }];
   let arguments = (ins DictionaryAttr:$description);
   let results = (outs RNS_TableType:$result);
@@ -95,8 +95,8 @@ def RNS_MontgomeryToStandardOp : RNS_Op<"montgomery_to_standard"> {
 def RNS_SumStandardBatchOp : RNS_Op<"sum_standard_batch"> {
   let summary = "$\\sum_k x^{(k)} \\bmod q_i$ along data axis `dim` of standard residues, which the result drops";
 }
-def RNS_RestrictDepthOp : RNS_Op<"restrict_depth"> {
-  let summary = "Select the rows of the target depth's subbasis";
+def RNS_RestrictBasisOp : RNS_Op<"restrict_basis"> {
+  let summary = "Select the rows of the result type's subbasis";
 }
 def RNS_RescaleOp : RNS_Op<"rescale"> {
   let summary = "Divide by the product $D$ of the dropped primes and restore entering primes";
@@ -139,7 +139,9 @@ def RNS_CrtModUpDigitOp : RNS_Op<"crt_modup_digit"> {
   let description = [{
     Operands: the coefficient/standard Q polynomial and the CRT table of
     digit `digit_index` (`basis_conversion` crt or normalized_crt). The
-    result holds the QP rows in coefficient/Montgomery residues.
+    result holds the QP rows in coefficient/Montgomery residues. With
+    `skip_source_rows`, rows [`start`, `start` + `count`) of the result are
+    unspecified; its consumer reads them from another value.
   }];
 }
 def RNS_ModDownAddRescaleOp : RNS_Op<"moddown_add_rescale"> {
@@ -151,20 +153,42 @@ def RNS_ModDownAddRescaleOp : RNS_Op<"moddown_add_rescale"> {
   }];
 }
 def RNS_MontgomeryWeightedSumOp : RNS_Op<"montgomery_weighted_sum"> {
-  let summary = "$y = \\sum_t c_t p_t R^{-1} \\bmod q_i$ over NTT/Montgomery terms";
+  let summary = "$y = \\sum_t c_t \\tilde p_t R^{-1} \\bmod q_i$ over NTT/Montgomery terms";
   let description = [{
-    Operands: `term_count` ciphertexts, then the plaintexts (one per term, or
-    with `plaintext_term_axis = 0` one plaintext whose first batch axis
-    enumerates the terms), then the RNS parameters. `plaintext_layouts`
-    lists the compressed layouts of the plaintexts.
+    Operands: `term_count` ciphertexts, then the plaintexts, then the RNS
+    parameters. The plaintexts are one value per term or, with
+    `plaintext_form`, one value for all terms: `stacked` enumerates the terms
+    along the leading batch axis of one plaintext, and `table` is a material
+    whose `members` list the separately stored items (see
+    `fhelium-group-plaintext-operands`), bound as a table of their addresses;
+    a table form records the batch element count of one item in
+    `plaintext_batch` and, for compressed items, their `unique_count` in
+    `plaintext_extent`.
+    `plaintext_layouts`
+    lists the plaintext layouts (`dense`, `cyclic`, `contiguous` or
+    `strided_sparse`); $\\tilde p_t$ is plaintext $t$ expanded to the ring
+    dimension under its layout. A `strided_sparse` plaintext value carries its
+    compact rows and its implicit rows.
   }];
 }
 def RNS_MontgomeryWeightedSumsOp : RNS_Op<"montgomery_weighted_sums"> {
-  let summary = "$y_g = \\sum_t c_t p_{g,t} R^{-1} \\bmod q_i$ for `group_count` plaintext rows";
+  let summary = "$y_g = \\sum_t c_t \\tilde p_{g,t} R^{-1} \\bmod q_i$ for `group_count` plaintext rows";
   let description = [{
     Operands: `term_count` ciphertexts, then the row-major
-    `group_count` x `term_count` plaintexts, then the RNS parameters. The
-    group axis precedes the ciphertexts' batch axes.
+    `group_count` x `term_count` plaintexts, then the RNS parameters.
+    `plaintext_form` and `plaintext_layouts` describe the plaintexts as in
+    `montgomery_weighted_sum`; one stacked or table plaintext enumerates the
+    group-major items. The group axis precedes the ciphertexts' batch
+    axes.
+  }];
+}
+def RNS_SumIntegerScalarProductsOp : RNS_Op<"sum_integer_scalar_products"> {
+  let summary = "$y_g = \\sum_k (W_{gk} \\bmod q_i)\\, x_k \\bmod q_i$ for an integer weight matrix $W$";
+  let description = [{
+    Operands: the $K$ terms (or one value whose data axis 1 enumerates
+    them), the integer weights of shape `[G, K]` or `[K]`, then the RNS
+    parameters. A 2-D weight matrix inserts the group axis at data axis 1.
+    `weight_bits`, when present, bounds $|W_{gk}| < 2^{b}$.
   }];
 }
 def RNS_ScaleAndPadRowsOp : RNS_Op<"scale_and_pad_rows"> {
@@ -196,11 +220,11 @@ def RNS_FusedOp : Op<RNS_Dialect, "fused",
   let description = [{
     The body computes the yielded values from the block arguments, which
     are the region inputs in order. `implementation` names the Backend
-    fusion implementation that generates the kernels; `operations` counts
-    the computational operations of the body.
+    fusion implementation that generates the kernels. `montgomery_sites`
+    is the selected maximum of Montgomery call sites per generated kernel.
   }];
   let arguments = (ins Variadic<AnyType>:$inputs, StrAttr:$implementation,
-                       I64Attr:$operations);
+                       I64Attr:$montgomery_sites);
   let results = (outs Variadic<AnyType>:$results);
   let regions = (region SizedRegion<1>:$body);
 }

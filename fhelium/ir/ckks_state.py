@@ -9,10 +9,8 @@ from fractions import Fraction
 
 from typing import Literal, TypeVar
 
-from fhelium.config import CkksConfig
 from fhelium.values._scale import coerce_scale
 from fhelium.values.state import (
-    ModulusBasis,
     PolynomialDomain,
     ResidueRepresentation,
 )
@@ -55,17 +53,6 @@ def transform_state(
     return "coefficient", "standard" if ciphertext else "montgomery"
 
 
-def depth_prime_ids(
-    config: CkksConfig, depth: int, basis: ModulusBasis
-) -> tuple[int, ...]:
-    """Select the Q basis at a depth and append the P rows for a QP value."""
-
-    q = config.q_prime_ids(depth)
-    if basis == "QP":
-        return (*q, *range(config.num_q_primes, config.total_num_primes))
-    return q
-
-
 def reinterpreted_scale(
     current: float, target: float, max_relative_change: float | None = None
 ) -> float:
@@ -91,7 +78,6 @@ def reinterpreted_scale(
 
 
 __all__ = [
-    "depth_prime_ids",
     "output_residues",
     "product_scale",
     "quotient_scale",

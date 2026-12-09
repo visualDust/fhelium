@@ -13,7 +13,7 @@
 // same names. These functions take no Tensor arguments, so one kernel serves
 // every dispatch key. Each registered kernel is the public function itself,
 // except preset_parameters, whose CkksParameters result is returned as
-// (log_n, q_moduli, flattened basis rows, basis sizes, scales, p_moduli).
+// (log_n, primes, flattened basis rows, basis sizes, scales).
 
 namespace {
 
@@ -21,22 +21,20 @@ std::tuple<int64_t,
            std::vector<int64_t>,
            std::vector<int64_t>,
            std::vector<int64_t>,
-           std::vector<double>,
-           std::vector<int64_t>>
+           std::vector<double>>
 preset_parameters_op(std::string_view name) {
   auto parameters = fhelium::ckks::preset_parameters(name);
   std::vector<int64_t> rows;
   std::vector<int64_t> sizes;
-  for (const auto& basis : parameters.q_bases) {
+  for (const auto& basis : parameters.bases) {
     rows.insert(rows.end(), basis.begin(), basis.end());
     sizes.push_back(static_cast<int64_t>(basis.size()));
   }
   return {parameters.log_n,
-          std::move(parameters.q_moduli),
+          std::move(parameters.primes),
           std::move(rows),
           std::move(sizes),
-          std::move(parameters.scales),
-          std::move(parameters.p_moduli)};
+          std::move(parameters.scales)};
 }
 
 }  // namespace
@@ -136,29 +134,27 @@ TORCH_LIBRARY_IMPL(fhelium_ntt_ops, CompositeImplicitAutograd, m) {
 }
 
 TORCH_LIBRARY_FRAGMENT(fhelium_ckks_ops, m) {
-  m.def("rotation_galois_element(int log_n, int step, int generator) -> int",
+  m.def("rotation_galois_element(int log_n, int step) -> int",
         {at::Tag::cudagraph_unsafe});
   m.def(
       "coefficient_galois_indices(int log_n, int galois_element) -> (Tensor, "
       "Tensor)",
       {at::Tag::cudagraph_unsafe});
-  m.def("slot_permutations(int log_n, int generator) -> (Tensor, Tensor)",
+  m.def("slot_permutations(int log_n) -> (Tensor, Tensor)",
         {at::Tag::cudagraph_unsafe});
-  m.def("periodic_extent(int period, int log_n, int generator) -> int",
+  m.def("periodic_extent(int period, int log_n) -> int",
         {at::Tag::cudagraph_unsafe});
-  m.def("periodic_slot_positions(int extent, int generator) -> Tensor",
+  m.def("periodic_slot_positions(int extent) -> Tensor",
         {at::Tag::cudagraph_unsafe});
   m.def("slot_twist(int length, bool inverse, Device device) -> Tensor",
         {at::Tag::cudagraph_unsafe});
-  m.def("scaling_primes(int prime_bits, int ring_dimension) -> int[]",
-        {at::Tag::cudagraph_unsafe});
-  m.def("special_primes(int prime_bits, int ring_dimension) -> int[]",
-        {at::Tag::cudagraph_unsafe});
-  m.def("preset_names() -> str[]", {at::Tag::cudagraph_unsafe});
   m.def(
-      "preset_parameters(str name) -> (int, int[], int[], int[], float[], "
-      "int[])",
+      "ntt_primes(float bits, int ring_dimension, int count, str direction, "
+      "int[] exclude) -> int[]",
       {at::Tag::cudagraph_unsafe});
+  m.def("preset_names() -> str[]", {at::Tag::cudagraph_unsafe});
+  m.def("preset_parameters(str name) -> (int, int[], int[], int[], float[])",
+        {at::Tag::cudagraph_unsafe});
   m.def("validate_moduli(int log_n, int[] moduli) -> ()",
         {at::Tag::cudagraph_unsafe});
   m.def("modulus_bits(int[] moduli) -> int", {at::Tag::cudagraph_unsafe});
@@ -178,8 +174,7 @@ TORCH_LIBRARY_IMPL(fhelium_ckks_ops, CompositeImplicitAutograd, m) {
   m.impl("periodic_extent", &fhelium::ckks::periodic_extent);
   m.impl("periodic_slot_positions", &fhelium::ckks::periodic_slot_positions);
   m.impl("slot_twist", &fhelium::ckks::slot_twist);
-  m.impl("scaling_primes", &fhelium::ckks::scaling_primes);
-  m.impl("special_primes", &fhelium::ckks::special_primes);
+  m.impl("ntt_primes", &fhelium::ckks::ntt_primes);
   m.impl("preset_names", &fhelium::ckks::preset_names);
   m.impl("preset_parameters", &preset_parameters_op);
   m.impl("key_digit_sizes", &fhelium::ckks::key_digit_sizes);

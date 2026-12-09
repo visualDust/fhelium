@@ -2,8 +2,8 @@
 
 macro(fhelium_prepare_native_install)
   # Remove current-ABI artifacts before installing replacements. This prevents a
-  # failed partial install from reporting a valid manifest or retaining
-  # cuda_info after a CPU-only rebuild.
+  # failed partial install from reporting a valid manifest or retaining a stale
+  # runtime extension.
   if(SKBUILD_STATE STREQUAL "editable")
     set(FHELIUM_INSTALL_PACKAGE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/fhelium")
   else()
@@ -14,6 +14,8 @@ macro(fhelium_prepare_native_install)
         # Earlier builds installed the operators as a Python-named module.
         file(GLOB _FHELIUM_STALE_OPS LIST_DIRECTORIES FALSE
           \"${FHELIUM_INSTALL_PACKAGE_ROOT}/native/torchops/_ops*\")
+        file(GLOB _FHELIUM_STALE_RUNTIME_INFO LIST_DIRECTORIES FALSE
+          \"${FHELIUM_INSTALL_PACKAGE_ROOT}/native/runtime_info*${FHELIUM_PYTHON_EXTENSION_SUFFIX}\")
         file(GLOB _FHELIUM_STALE_CUDA_INFO LIST_DIRECTORIES FALSE
           \"${FHELIUM_INSTALL_PACKAGE_ROOT}/native/cuda/cuda_info*${FHELIUM_PYTHON_EXTENSION_SUFFIX}\")
         if(WIN32)
@@ -24,6 +26,7 @@ macro(fhelium_prepare_native_install)
         file(GLOB _FHELIUM_STALE_MANIFESTS LIST_DIRECTORIES FALSE
           \"${FHELIUM_INSTALL_PACKAGE_ROOT}/native/torchops/_build_manifest*${FHELIUM_PYTHON_SOABI}*.json\")
         foreach(_FHELIUM_STALE_ARTIFACT IN LISTS _FHELIUM_STALE_OPS
+                                                _FHELIUM_STALE_RUNTIME_INFO
                                                 _FHELIUM_STALE_CUDA_INFO
                                                 _FHELIUM_STALE_LEGACY_CUDA_INFO
                                                 _FHELIUM_STALE_MANIFESTS)

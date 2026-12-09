@@ -14,6 +14,44 @@ def _require_native() -> None:
     require_native()
 
 
+def decode_container(
+    data: torch.Tensor, device: torch.device
+) -> tuple[Any, Any]:
+    """
+    Typed wrapper for ``fhelium_io::decode_container``.
+
+    Torch schema::
+
+        fhelium_io::decode_container(Tensor data, Device device) -> (Dict(str, Tensor), Dict(str, str))
+
+    Args:
+        data: torch.Tensor.
+        device: torch.device.
+
+    Returns: tuple[Any, Any].
+    """
+    _require_native()
+    return torch.ops.fhelium_io.decode_container(data, device)
+
+
+def encode_container(tensors: Any, metadata: Any) -> torch.Tensor:
+    """
+    Typed wrapper for ``fhelium_io::encode_container``.
+
+    Torch schema::
+
+        fhelium_io::encode_container(Dict(str, Tensor) tensors, Dict(str, str) metadata) -> Tensor
+
+    Args:
+        tensors: Any.
+        metadata: Any.
+
+    Returns: torch.Tensor.
+    """
+    _require_native()
+    return torch.ops.fhelium_io.encode_container(tensors, metadata)
+
+
 def load_container(path: str, device: torch.device) -> tuple[Any, Any]:
     """
     Typed wrapper for ``fhelium_io::load_container``.

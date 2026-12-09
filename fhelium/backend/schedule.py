@@ -186,8 +186,12 @@ class _Module:
         materials: Mapping[str, object],
         resources: Sequence[object],
         describe: Callable[[object], object],
+        externals: Mapping[str, Any] = {},
     ) -> None:
         self.native = native
+        # Functions that the module declares without a body, by name: schedule
+        # functions that another module or artifact provides.
+        self.externals = dict(externals)
         self.table = table
         self.materials = materials
         self.resources = tuple(resources)
@@ -199,7 +203,10 @@ class _Module:
     def function(
         self, name: str, destinations: tuple[int, ...] = ()
     ) -> NativeScheduleFunction:
-        """Return the schedule function of callee ``name``, which keeps only the materials it binds."""
+        """Return the schedule function of callee ``name``, which keeps only the materials it binds, or the function that :attr:`externals` provides for it."""
+        external = self.externals.get(name)
+        if external is not None:
+            return external
         key = (name, tuple(destinations))
         function = self._functions.get(key)
         if function is None:
@@ -391,13 +398,19 @@ def schedule_functions(
     materials: Mapping[str, object] = {},
     resources: Sequence[object] = (),
     describe: Callable[[object], object] = lambda value: value,
+    externals: Mapping[str, Any] = {},
 ) -> dict[str, ScheduleFunction]:
     """Translate the ``exec`` functions ``names`` of ``module`` and return their schedule functions.
 
-    Functions that ``names`` call through ``exec.call`` are translated as well. ``materials`` binds ``exec.material`` symbols and ``resources`` the :class:`~fhelium.backend.runner.Resources` selections of state bindings; ``describe`` returns the recorded form of a live resource bound to state buffers. Each function keeps non-escaping allocations in the shared arena of its device; :meth:`~fhelium.backend.runner.ScheduleFunction.graphed` returns its CUDA Graph form.
+    Functions that ``names`` call through ``exec.call`` are translated as well. ``materials`` binds ``exec.material`` symbols and ``resources`` the :class:`~fhelium.backend.runner.Resources` selections of state bindings; ``describe`` returns the recorded form of a live resource bound to state buffers. ``externals`` provides the functions that ``module`` declares without a body, by name: objects with the ``runner(private=True)`` of a schedule function, whose Runner takes the declared inputs. Each function keeps non-escaping allocations in the shared arena of its device; :meth:`~fhelium.backend.runner.ScheduleFunction.graphed` returns its CUDA Graph form.
     """
     linked = _Module(
-        _translate(module, names, table), table, materials, resources, describe
+        _translate(module, names, table),
+        table,
+        materials,
+        resources,
+        describe,
+        externals,
     )
     functions = {}
     for name in names:
@@ -421,10 +434,12 @@ _CONTEXT: list[Any] = []
 _CONTEXT_LOCK = threading.Lock()
 
 
-def fragment_function(fragment: Fragment) -> Callable[..., tuple[object, ...]]:
+def fragment_function(
+    fragment: Fragment, *, direct: bool = True
+) -> Callable[..., tuple[object, ...]]:
     """Return the function of a lowered Eager fragment.
 
-    The fragment is translated in one MLIR context that every fragment of the process shares. A fragment consisting of one operator call that returns its results calls the operator directly (:func:`~fhelium.backend.runner.direct_call`); every other fragment runs on a Runner whose temporaries return to the caching allocator after each call.
+    The fragment is translated in one MLIR context that every fragment of the process shares. With ``direct``, a fragment consisting of one operator call that returns its results calls the operator directly (:func:`~fhelium.backend.runner.direct_call`); every other fragment runs on a Runner whose temporaries return to the caching allocator after each call.
     """
     from fhelium._mlir import ir
 
@@ -439,9 +454,9 @@ def fragment_function(fragment: Fragment) -> Callable[..., tuple[object, ...]]:
             native = _translate(ir.Module.parse(text), ("fragment",), table)
     linked = _Module(native, table, {}, (), lambda value: value)
     schedule = linked.schedule(native.schedule("fragment", []))
-    direct = direct_call(schedule)
-    if direct is not None:
-        return direct
+    call = direct_call(schedule) if direct else None
+    if call is not None:
+        return call
     linked.link(schedule)
     return NativeScheduleFunction(linked, ("fragment", ()), schedule)
 

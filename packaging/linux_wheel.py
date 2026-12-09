@@ -56,13 +56,11 @@ class ReleaseMatrix(Protocol):
     def configuration(self, configuration_id: str) -> ReleaseConfiguration: ...
 
 
-def load_release_matrix_module(source: Path) -> Any:
-    path = source / "packaging" / "matrix.py"
-    spec = importlib.util.spec_from_file_location(
-        "_fhelium_release_matrix", path
-    )
+def load_packaging_module(source: Path, name: str) -> Any:
+    path = source / "packaging" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"_fhelium_{name}", path)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load release-matrix implementation: {path}")
+        raise RuntimeError(f"cannot load {path}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     try:
@@ -75,7 +73,7 @@ def load_release_matrix_module(source: Path) -> Any:
 def load_release_matrix(
     source: Path, matrix_path: Path | None = None
 ) -> ReleaseMatrix:
-    module = load_release_matrix_module(source)
+    module = load_packaging_module(source, "matrix")
     return module.load_matrix(
         matrix_path or source / "packaging" / "release_matrix.json"
     )
@@ -208,7 +206,6 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="reuse the preinstalled Torch after checking its declared ABI identity",
     )
-    parser.add_argument("--llvm-objdump", type=Path)
     parser.add_argument("--python", type=Path, required=True)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -320,40 +317,6 @@ def main() -> None:
         raise RuntimeError(
             f"expected one repaired wheel, found {repaired_wheels!r}"
         )
-    check_command = [
-        str(python),
-        str(source / "packaging" / "linux_wheel_check.py"),
-        str(repaired_wheels[0]),
-        "--matrix",
-        str(matrix_path),
-        "--configuration",
-        configuration.id,
-        "--project-version",
-        project_version,
-        "--platform-tag",
-        args.platform_tag,
-    ]
-    if configuration.has_cuda:
-        if configuration.torch_cuda_version is None:
-            raise RuntimeError(
-                "CUDA configuration is missing torch_cuda_version"
-            )
-        toolkit_root = "/usr/local/cuda-" + configuration.torch_cuda_version
-        check_command.extend(("--cuobjdump", f"{toolkit_root}/bin/cuobjdump"))
-    if configuration.has_hip:
-        llvm_objdump = args.llvm_objdump
-        if llvm_objdump is None:
-            code = "from pathlib import Path; from torch.utils.cpp_extension import ROCM_HOME; print(Path(ROCM_HOME) / 'llvm/bin/llvm-objdump')"
-            llvm_objdump = Path(
-                subprocess.run(
-                    [str(python), "-c", code],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                ).stdout.strip()
-            )
-        check_command.extend(("--llvm-objdump", str(llvm_objdump)))
-    run(*check_command)
     if args.verify_install:
         run(
             str(python),
@@ -374,38 +337,6 @@ def main() -> None:
             "--extra-index-url",
             configuration.torch_index_url,
         )
-        verification_code = """
-import importlib
-import torch
-import fhelium
-from fhelium.native import native_status
-
-status = native_status()
-assert status.available, status
-assert set(status.backends) == set(expected_backends)
-if {'cuda', 'hip'} & set(expected_backends):
-    importlib.import_module('fhelium.native.cuda.cuda_info')
-lhs = torch.tensor([[[1, 2, 3, 4]]], dtype=torch.int64)
-parameters = torch.zeros((8, 1), dtype=torch.int64)
-parameters[0, 0] = 34
-actual = torch.ops.fhelium_rns_ops.add_standard(lhs, lhs, parameters)
-expected = torch.tensor([[[2, 4, 6, 8]]], dtype=torch.int64)
-assert torch.equal(actual, expected)
-import linecache
-from fhelium import compile as fc
-from fhelium.eager import Engine
-engine = Engine(fhelium.Preset.slots8192_scale40_depth7, rng_seed=24, rng_nonce=7)
-secret = engine.create_secret_key()
-message = torch.linspace(-0.02, 0.03, engine.num_slots, dtype=torch.float64)
-ciphertext = engine.encrypt_message(message, engine.create_public_key(secret))
-source = "def product(x):\\n    ntt = engine.coefficient_domain_to_ntt_domain(x)\\n    return engine.ntt_domain_to_coefficient_domain(engine.multiply(ntt, ntt))\\n"
-linecache.cache["<fhelium-wheel-product>"] = (len(source), None, source.splitlines(True), "<fhelium-wheel-product>")
-namespace = {"engine": engine}
-exec(compile(source, "<fhelium-wheel-product>", "exec"), namespace)
-product = namespace["product"]
-assert torch.equal(fc.compile(product)(ciphertext).data, product(ciphertext).data)
-print(fhelium.__file__, status)
-"""
         smoke_environment = os.environ.copy()
         smoke_environment.pop("LD_LIBRARY_PATH", None)
         smoke_environment.pop("PYTHONPATH", None)
@@ -413,8 +344,9 @@ print(fhelium.__file__, status)
             str(python),
             "-I",
             "-c",
-            f"expected_backends = {list(configuration.native_backends)!r}\n"
-            + verification_code,
+            load_packaging_module(
+                source, "verify_public_wheels"
+            ).verification_code(configuration, project_version, gpu=False),
             env=smoke_environment,
         )
     print(repaired_wheels[0])

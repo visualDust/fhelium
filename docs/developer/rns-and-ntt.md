@@ -2,45 +2,45 @@
 
 FHElium represents large CKKS moduli as dense residue rows and uses NTT-domain pointwise arithmetic for polynomial multiplication. Correctness depends on mapping every compact active row to the correct configured modulus and transform parameters.
 
-## Chain order
+## Prime pool and chain bases
 
-`RnsChain` assigns prime IDs in `[Q | P]` order:
-
-```text
-Q prime IDs: 0 ... num_q - 1
-P prime IDs: num_q ... num_q + num_p - 1
-```
-
-At depth $d$, the active Q basis is the increasing prime-ID tuple `config.q_bases[d]`, and a QP basis appends the auxiliary prime IDs of the key layout:
+The prime ID of a prime is its position in the prime pool `parameters.primes`. The built-in presets list the chain primes first and the spare primes, which supply key-switch auxiliary rows, after them:
 
 ```text
-Q_d  = [Q[i] for i in q_bases[d]]
-QP_d = Q_d + auxiliary primes
+chain prime IDs: parameters.chain.prime_ids
+spare prime IDs: parameters.spare_prime_ids
 ```
 
-A rescale drops $D_d=B_d\setminus B_{d+1}$ and introduces $R_d=B_{d+1}\setminus B_d$; a suffix chain introduces no prime. RNS parameter tables for a contiguous run of prime IDs are views of the dense parameter tensor; QP bases and other prime sets are gathered.
+A chain basis $B_d$ is the increasing prime-ID tuple `parameters.chain[d]`, and a QP basis appends the auxiliary prime IDs of the key layout:
+
+```text
+Q_d  = [parameters.primes[i] for i in parameters.chain[d]]
+QP_d = Q_d + [parameters.primes[i] for i in parameters.key_layout(parameters.chain[d]).auxiliary_ids]
+```
+
+A rescale drops $D_d=B_d\setminus B_{d+1}$ and restores $R_d=B_{d+1}\setminus B_d$; a suffix chain restores no prime. RNS parameter tables for a contiguous run of prime IDs are views of the dense parameter tensor; QP bases and other prime sets are gathered.
 
 ```mermaid
 graph TB
-    L0[depth 0<br/>B0 = Q 0 ... num_q - 1]
-    L1[depth 1<br/>B1 = Q s_1 ... e_1 - 1]
-    L2[depth 2<br/>B2 = Q s_2 ... e_2 - 1]
-    QP[depth-specific Q plus special P rows]
+    L0[B0 = chain primes]
+    L1[B1 = chain[-2]]
+    L2[B2 = chain[-3]]
+    QP[B1 plus auxiliary P rows]
     L0 -->|rescale| L1 -->|rescale| L2
     L1 -->|ModUp| QP
     QP -->|ModDown| L1
 ```
 
-The dense tensor is compact at the current depth, while `prime_ids` and runtime layout map each row to its parameter rows.
+The dense tensor is compact at the current level, while `prime_ids` and runtime layout map each row to its parameter rows.
 
 ## Placement-independent layout
 
 `RnsLayout` describes:
 
 - active Q or QP prime IDs;
-- depth-specific row counts and parameter slices;
+- level-specific row counts and parameter slices;
 - hybrid decomposition digit rows;
-- stable depth-zero key-digit indices;
+- stable level-zero key-digit indices;
 - component-relative digit row IDs.
 
 An SPMD workload selects subsets of the layout's prime IDs for each rank.
@@ -82,7 +82,7 @@ graph TB
     ENG[eager Engine]
     RNSCTX[RnsContext]
     NTTCTX[NttContext]
-    LAYOUT[RnsChain + RnsLayout]
+    LAYOUT[RnsLayout]
     PARAM[RnsParameterStore<br/>aligned parameter views]
     PLAN[NTT policy + host plan]
     TABLE[Typed device tables]
@@ -190,7 +190,7 @@ The table stores $\beta^1,\ldots,\beta^{R-1}$ for every digit group. Across a co
 
 Radix-4 uses a dedicated four-point cyclic NTT butterfly. Radix-8 uses a dedicated 2x4 Cooley--Tukey butterfly: two radix-4 transforms, fixed $\zeta_8^u$ coupling, and one combine step. Radix-16 uses a dedicated 4x4 Cooley--Tukey butterfly: four radix-4 column transforms, the fixed radix-16 coupling matrix, and four radix-4 row transforms. These dedicated butterflies operate independently of radix-2 stage schedules and twiddles. Inverse DIT executes the dual fixed-width digit order, applies inverse cyclic roots, and then the inverse outer twist; the usual single $N^{-1}$ epilogue remains unchanged.
 
-Shared-memory capacity and the production fusion depth are recorded by the native CUDA implementation. The compiled maximum and current production default are both eight transform bits, corresponding to a maximum 256-coefficient physical tile. Production Torch operators use this compiled choice directly.
+Shared-memory capacity and the production fusion level are recorded by the native CUDA implementation. The compiled maximum and current production default are both eight transform bits, corresponding to a maximum 256-coefficient physical tile. Production Torch operators use this compiled choice directly.
 
 For an eligible strict schedule, the forward launcher chooses the largest suffix of complete radix digits whose widths fit the native default; the inverse launcher chooses the corresponding dual prefix. A realized selection may cover fewer than eight bits because a digit is never split merely to fill the budget. The selected digits execute consecutively after one coalesced tile load and before one coalesced store, while preserving the digit-bit-reversed intermediate layout after every individual DIF digit.
 
@@ -235,7 +235,7 @@ NTT domain and Montgomery form are separate metadata dimensions even when a vali
 
 Public RNS operands use `[..., limb, coefficient]`. A full ciphertext uses `[component, *batch, limb, coefficient]`. Numerical implementations may select components or supply a component bundle to an operator whose ABI supports that prefix; the called schema determines which axes may be collapsed.
 
-Native CUDA helpers collapse only that homogeneous batch prefix into a zero-copy flattened view:
+Native transform and basis-conversion helpers collapse only that homogeneous batch prefix into a zero-copy flattened view:
 
 ```text
 [*batch, limb, N] -> [B_flat, limb, N]
@@ -243,13 +243,13 @@ Native CUDA helpers collapse only that homogeneous batch prefix into a zero-copy
 
 For an unbatched component, `B_flat=1`. RNS parameters retain their independent `[parameter, limb]` layout and are never interpreted as message batches. The owning operation determines whether components or hybrid digits are separate arguments or part of an accepted homogeneous prefix; their mathematical roles remain distinct after flattening.
 
-The collapse uses a zero-copy `view`. A caller that creates a non-collapsible layout must expose its repacking step. Native binary operators require equal `B_flat`, except for named shared-public operand requirements that allow a singleton batch.
+The collapse uses a zero-copy `view`. A caller that creates a non-collapsible layout must expose its repacking step. Two-operand elementwise operators instead broadcast the operand batch shapes as in `torch.broadcast_shapes` and expand both operands to the result batch shape as metadata-only views. Their kernels map a flattened result batch index $b$ to each operand's storage offset $\sum_k \lfloor b/\mathrm{inner}_k\rfloor \bmod \mathrm{size}_k\cdot\mathrm{stride}_k$ over the operand's stored batch axes (`csrc/ops/common/rns_broadcast.h`); repeated axes have stride zero and adjacent contiguous axes merge, so `[16, 8]` against `[16, 1]` uses one stored axis and no operand is copied.
 
 ## High-risk layout and state cases
 
 Whenever row mapping, tables, or kernels change, test:
 
-- depth zero and a middle depth;
+- the first and a middle chain basis;
 - the final legal active row configuration;
 - one-row/singleton digit paths;
 - Q and QP bases;
@@ -269,7 +269,7 @@ Benchmark NTT policy at three layers:
 2. CKKS operators that use the transforms;
 3. complete workloads with keys, memory, and launch policy.
 
-Do not promote the fastest depth-zero transform automatically to every depth or workload.
+Do not promote the fastest transform on the first chain basis automatically to every basis or workload.
 
 ## Continue
 

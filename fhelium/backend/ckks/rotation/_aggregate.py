@@ -22,7 +22,7 @@ class RotationSumAccumulator:
     the ordinary components contribute $a$ in Q. The final coefficient quotient
     is $\lfloor (v+Pa+h)/P \rfloor$ over Q, or with rescaling the joint
     ModDown and rescale $\lfloor (R(v+Pa)+h)/(PD) \rfloor$ over the next
-    depth's basis, where $D$ and $R$ are the products of the primes that
+    chain basis, where $D$ and $R$ are the products of the primes that
     leave and enter the Q basis (``rotation_sum_add_`` and
     ``rotation_sum_finish_``). Inputs, keys and tables are unchanged; this
     object owns its accumulators.

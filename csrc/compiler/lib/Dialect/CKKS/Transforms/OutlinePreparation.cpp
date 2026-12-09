@@ -21,6 +21,15 @@ using namespace fhelium::ckks;
 
 namespace {
 
+// A material or a batch selection of one, which the function reads without
+// preparation work.
+bool bound(Value value) {
+  Operation* op = value.getDefiningOp();
+  while (auto select = dyn_cast_or_null<SelectBatchOp>(op))
+    op = select.getSource().getDefiningOp();
+  return isa_and_nonnull<MaterialOp>(op);
+}
+
 struct OutlinePreparationPass
     : public fhelium::impl::OutlinePreparationBase<OutlinePreparationPass> {
   void outline(func::FuncOp function) {
@@ -32,11 +41,13 @@ struct OutlinePreparationPass
       bool fromArguments = llvm::any_of(op.getOperands(), [&](Value value) {
         return dependent.contains(value);
       });
-      if (fromArguments || op.hasTrait<OpTrait::IsTerminator>()) {
+      // Collectives consume the current process-group state, including a
+      // broadcast receiver whose only operand is the bound group.
+      bool collective = op.getName().getDialectNamespace() == "fhelium_dist";
+      if (fromArguments || collective || op.hasTrait<OpTrait::IsTerminator>()) {
         dependent.insert(op.result_begin(), op.result_end());
         for (Value value : op.getOperands())
-          if (!dependent.contains(value) &&
-              !isa_and_nonnull<MaterialOp>(value.getDefiningOp()))
+          if (!dependent.contains(value) && !bound(value))
             boundary.insert(value);
       }
     }
@@ -56,8 +67,6 @@ struct OutlinePreparationPass
     std::string name = (function.getSymName() + "_prepare").str();
     auto prepare = builder.create<func::FuncOp>(
         function.getLoc(), name, builder.getFunctionType({}, {}));
-    if (auto chain = function->getAttr("fhelium_ckks.chain"))
-      prepare->setAttr("fhelium_ckks.chain", chain);
     Block* entry = prepare.addEntryBlock();
     builder.setInsertionPointToStart(entry);
     IRMapping mapping;

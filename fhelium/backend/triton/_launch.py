@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-from triton.runtime._async_compile import FutureKernel
 
 
 @dataclass(frozen=True)
@@ -54,72 +53,24 @@ class KernelRecord:
         )
 
 
-def kernel_record(binary: Any) -> KernelRecord:
-    """Extract the record of a Triton ``CompiledKernel``."""
-    import triton
-
-    metadata = binary.metadata
-    if metadata.launch_cooperative_grid or metadata.launch_pdl:
-        raise ValueError(
-            f"Kernel {metadata.name} requires a cooperative or programmatic-dependent launch"
-        )
-    types = tuple(binary.src.signature.values())
-    positions = tuple(
-        index for index, kind in enumerate(types) if kind != "constexpr"
-    )
-    kind = "hsaco" if metadata.backend_name == "hip" else "cubin"
-    return KernelRecord(
-        name=metadata.name,
-        arch=str(metadata.target.arch),
-        image_kind=kind,
-        image=binary.asm[kind],
-        ptx=binary.asm.get("ptx", ""),
-        num_warps=metadata.num_warps,
-        warp_size=metadata.target.warp_size,
-        num_ctas=metadata.num_ctas,
-        shared=metadata.shared,
-        parameter_types=tuple(types[i] for i in positions),
-        runtime_positions=positions,
-        global_scratch_size=metadata.global_scratch_size,
-        global_scratch_align=metadata.global_scratch_align,
-        profile_scratch_size=metadata.profile_scratch_size,
-        profile_scratch_align=metadata.profile_scratch_align,
-        triton_version=triton.__version__,
-    )
-
-
 class PreparedKernel:
-    """Bind one compiled kernel while keeping launch operands and stream live.
+    """Bind one kernel source while keeping launch operands and stream live.
 
-    Generated kernels omit pointer-alignment specialization unless their data
-    interface guarantees it. Layout and dtype requirements are checked by the
-    owning operation preparation, rather than rediscovered by Triton on hits.
+    ``source`` is the ``(kind, text)`` pair of the kernel (:mod:`._jit`); the kernel holds no Triton function, so lowering and launch recording need no Triton compilation in this process. Generated kernels omit pointer-alignment specialization unless their data interface guarantees it. Layout and dtype requirements are checked by the owning operation preparation, rather than rediscovered by Triton on hits.
 
-    Lowering records each call as a launch with its signature: pointer
-    operands as ``torch.dtype`` placeholders and scalar and constexpr operands
-    as their values. ``warm`` compiles the kernel for a signature without
-    launching it; under Triton's asynchronous compile mode it only submits the
-    compilation. ``record`` returns the :class:`KernelRecord` of a signature,
-    compiling it or reading it from Triton's cache.
+    Lowering records each call as a launch with its signature: pointer operands as ``torch.dtype`` placeholders and scalar and constexpr operands as their values. ``record`` returns the :class:`KernelRecord` of a signature, compiling it in this process or reading it from Triton's cache; linking compiles the records of a function's launches in the compilation pool (:func:`._warm.compile_records`).
 
-    ``source`` is the ``(compile, text)`` pair that produced ``function``; it
-    lets a persisted launcher compile the same function again.
-
-    Floating-point multiply-add contraction is enabled unless
-    ``enable_fp_fusion`` is supplied, which fixes the floating-point results of
-    generated kernels across Triton releases with different defaults.
+    Floating-point multiply-add contraction is enabled unless ``enable_fp_fusion`` is supplied, which fixes the floating-point results of generated kernels across Triton releases with different defaults.
     """
 
     def __init__(
         self,
-        function: Any,
+        source: tuple[str, str],
         grid: tuple[int, ...],
         *,
         num_warps: int = 4,
-        source: tuple[Any, str] | None = None,
         **compile_options,
     ):
-        self.function = function
         self.source = source
         self.grid = tuple(grid) + (1,) * (3 - len(grid))
         self.num_warps = num_warps
@@ -127,64 +78,76 @@ class PreparedKernel:
         self._records: dict[tuple[object, ...], KernelRecord] = {}
 
     def __reduce__(self):
-        if self.source is None:
-            raise TypeError("PreparedKernel has no recorded source")
-        compile_function, text = self.source
         return (
             _restore,
-            (
-                compile_function,
-                text,
-                self.grid,
-                self.num_warps,
-                self.compile_options,
-            ),
+            (self.source, self.grid, self.num_warps, self.compile_options),
         )
 
-    def _binary(self, signature: tuple[object, ...], *, wait: bool) -> Any:
-        """Compile for ``signature``; return None while a submitted compilation is pending."""
+    @property
+    def function(self) -> Any:
+        """The Triton function of the source, compiled in this process."""
+        from ._jit import function
+
+        return function(*self.source)
+
+    def request(
+        self, signature: tuple[object, ...]
+    ) -> tuple[
+        str,
+        str,
+        tuple[int, ...],
+        int,
+        dict[str, Any],
+        tuple[object, ...],
+        dict[int, str],
+    ]:
+        """The arguments of :func:`._jit.record` for ``signature``, which name pointer element types instead of Torch dtypes."""
+        pointers = {
+            i: str(value)
+            for i, value in enumerate(signature)
+            if isinstance(value, torch.dtype)
+        }
+        values = tuple(
+            None if i in pointers else value
+            for i, value in enumerate(signature)
+        )
+        return (
+            *self.source,
+            self.grid,
+            self.num_warps,
+            self.compile_options,
+            values,
+            pointers,
+        )
+
+    def _binary(self, signature: tuple[object, ...]) -> Any:
+        """Compile for ``signature`` in this process, or read it from Triton's cache."""
         from triton.runtime.jit import MockTensor
 
-        binary = self.function.run(
+        return self.function.run(
             *map(MockTensor.wrap_dtype, signature),
             grid=self.grid,
             warmup=True,
             num_warps=self.num_warps,
             **self.compile_options,
         )
-        if isinstance(binary, FutureKernel):
-            if not wait:
-                return None
-            binary = binary.result()
-        return binary
-
-    def warm(self, *signature) -> bool:
-        """Compile this kernel for ``signature``; report a new compilation."""
-        from triton import knobs
-
-        if knobs.runtime.interpret:
-            return False
-        from triton.runtime import driver
-
-        # Triton annotates driver.active as DriverBase; the active GPU driver
-        # defines get_current_device.
-        device = driver.active.get_current_device()  # pyright: ignore[reportAttributeAccessIssue]
-        kernel_cache = self.function.device_caches[device][0]
-        before = len(kernel_cache)
-        self._binary(signature, wait=False)
-        return len(kernel_cache) > before
 
     def record(self, *signature) -> KernelRecord:
         """Return the loadable record of this kernel compiled for ``signature``."""
         record = self._records.get(signature)
         if record is None:
-            record = self._records[signature] = self._record(signature)
+            from ._jit import record as compiled
+
+            record = self._records[signature] = self.checked(
+                KernelRecord(**compiled(*self.request(signature))), signature
+            )
         return record
 
-    def _record(self, signature: tuple[object, ...]) -> KernelRecord:
-        record = kernel_record(self._binary(signature, wait=True))
-        # The Runner passes Tensor buffers as pointers and other values as
-        # scalars, so the compiled parameters must follow the recorded launch.
+    @staticmethod
+    def checked(
+        record: KernelRecord, signature: tuple[object, ...]
+    ) -> KernelRecord:
+        """Return ``record`` after checking that its pointer parameters are the Tensor positions of ``signature``: the Runner passes Tensor buffers as pointers and other values as scalars."""
         launched = tuple(
             isinstance(signature[i], torch.dtype)
             for i in record.runtime_positions
@@ -210,11 +173,5 @@ class PreparedKernel:
         return None
 
 
-def _restore(compile_function, text, grid, num_warps, compile_options):
-    return PreparedKernel(
-        compile_function(text),
-        grid,
-        num_warps=num_warps,
-        source=(compile_function, text),
-        **compile_options,
-    )
+def _restore(source, grid, num_warps, compile_options):
+    return PreparedKernel(source, grid, num_warps=num_warps, **compile_options)

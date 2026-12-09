@@ -7,7 +7,7 @@ from typing import cast, TYPE_CHECKING
 
 import torch
 
-from fhelium.config import CkksConfig
+from fhelium.config import CkksParameters
 from fhelium.backend.random.stream import RandomStream
 
 from ..ntt.context import NttContext
@@ -39,14 +39,14 @@ if TYPE_CHECKING:
 class CkksDeviceResources:
     """Own lazily constructed CKKS resources for one concrete device.
 
-    The default RNS layout follows the configuration's Q depth groups and
-    hybrid decomposition. Callers can supply an existing layout for reuse.
+    The default RNS layout follows the configuration's chain and hybrid
+    decomposition. Callers can supply an existing layout for reuse.
     """
 
     def __init__(
         self,
         *,
-        config: CkksConfig,
+        parameters: CkksParameters,
         device: str | torch.device,
         rns_layout: RnsLayout | None = None,
         ntt_backend: str | None = None,
@@ -54,9 +54,11 @@ class CkksDeviceResources:
         rng_nonce: int | None = None,
         rns_dtype: torch.dtype | None = None,
     ) -> None:
-        self.config = config
+        self.parameters = parameters
         self.rns_layout = (
-            RnsLayout.from_config(config) if rns_layout is None else rns_layout
+            RnsLayout.from_parameters(parameters)
+            if rns_layout is None
+            else rns_layout
         )
         self.device = torch.device(device)
         if self.device.type == "cuda" and self.device.index is None:
@@ -67,7 +69,7 @@ class CkksDeviceResources:
         self.rns_dtype = rns_dtype
         self._bindings: dict[str, BoundResource] = {}
         self._periodic_tables: dict[
-            tuple[int, int, str], tuple[torch.Tensor, ...]
+            tuple[int, tuple[int, ...]], tuple[torch.Tensor, ...]
         ] = {}
         self._rns_context: RnsContext | None = None
         self._ntt_context: NttContext | None = None
@@ -99,7 +101,7 @@ class CkksDeviceResources:
 
         require_native_backend(self.device.type)
         context = RnsContext(
-            self.config,
+            self.parameters,
             device=self.device,
             rns_layout=self.rns_layout,
             dtype=self.rns_dtype,
@@ -133,7 +135,7 @@ class CkksDeviceResources:
             )
             rng = RandomStream(
                 self.device,
-                sigma=self.config.sigma,
+                sigma=self.parameters.ring.sigma,
                 seed=self.rng_seed,
                 nonce=self.rng_nonce,
                 stream_id=stream_id,
@@ -148,7 +150,7 @@ class CkksDeviceResources:
         resource = self._key_generation
         if resource is None:
             resource = KeyGenerationResource.create(
-                config=self.config,
+                parameters=self.parameters,
                 rng=self.rng,
                 rns_context=self.rns_context,
                 ntt_context=self.ntt_context,
@@ -156,19 +158,18 @@ class CkksDeviceResources:
             self._key_generation = resource
         return resource
 
-    def periodic_encode_operands(self, period: int, depth: int, basis: str):
-        """Return compact tables and the existing live rounding stream."""
+    def periodic_encode_operands(self, period: int, prime_ids: tuple[int, ...]):
+        """Return compact tables of the rows ``prime_ids`` and the existing live rounding stream."""
         from .codec._periodic import periodic_materials
 
         cache = self._periodic_tables
-        identity = (period, depth, basis)
+        identity = (period, prime_ids)
         if identity not in cache:
             cache[identity] = periodic_materials(
-                self.config,
+                self.parameters,
                 self.rns_context,
                 period,
-                depth,
-                basis,
+                prime_ids,
                 self.rng.seed,
             )
         return cache[identity]
@@ -180,7 +181,7 @@ class CkksDeviceResources:
         from .codec import _embedding
 
         tables = _embedding.embedding_tables(
-            self.config.N, self.config.galois_generator, str(self.device)
+            self.parameters.ring.N, str(self.device)
         )
         return tables["pre"], tables["twister"], self.rng.seed
 
@@ -189,7 +190,7 @@ class CkksDeviceResources:
         from .codec import _embedding
 
         tables = _embedding.embedding_tables(
-            self.config.N, self.config.galois_generator, str(self.device)
+            self.parameters.ring.N, str(self.device)
         )
         return tables["post"], tables["skewer"]
 
@@ -202,29 +203,27 @@ class CkksDeviceResources:
             from fhelium.native.tables import galois_tables
 
             tables = self._galois[galois_element] = galois_tables(
-                self.config.N, galois_element, self.device
+                self.parameters.ring.N, galois_element, self.device
             )
         return tables
 
     def rotation_galois_tables(
         self, steps: Iterable[int]
     ) -> list[torch.Tensor]:
-        """Return the Galois tables of rotation ``steps`` under the configured generator, three per step."""
-        from .rotation._galois import rotation_galois_element
+        """Return the Galois tables of rotation ``steps``, three per step."""
+        from fhelium.utils.rotation import rotation_galois_element
 
         return [
             table
             for step in steps
             for table in self.galois_tables(
-                rotation_galois_element(
-                    self.config.N, int(step), self.config.galois_generator
-                )
+                rotation_galois_element(self.parameters.ring.N, int(step))
             )
         ]
 
     def key_switch_operands(
         self,
-        depth: int,
+        basis: tuple[int, ...],
         *,
         moddown_rounding: str = "nearest",
         basis_conversion: str = "exact",
@@ -237,14 +236,10 @@ class CkksDeviceResources:
         """Prepare Tensor views and digit ranges for a hybrid key switch."""
         tables = self._key_switch
         if tables is None:
-            tables = KeySwitchTables(
-                self.rns_context,
-                self.ntt_context,
-                self.config.galois_generator,
-            )
+            tables = KeySwitchTables(self.rns_context, self.ntt_context)
             self._key_switch = tables
         return tables.tensor_operands(
-            depth,
+            basis,
             moddown_rounding=moddown_rounding,
             basis_conversion=basis_conversion,
             rescale=rescale,
@@ -256,7 +251,7 @@ class CkksDeviceResources:
 
     def rotation_sum_tables(
         self,
-        depth: int,
+        basis: tuple[int, ...],
         *,
         rescale: bool = False,
         rounding: str = "nearest",
@@ -268,7 +263,7 @@ class CkksDeviceResources:
         from .tables import prepare_rotation_sum_tables
 
         token = (
-            depth,
+            basis,
             rescale,
             rounding,
             basis_conversion,
@@ -277,7 +272,7 @@ class CkksDeviceResources:
         )
         if token not in self._rotation_sums:
             self.key_switch_operands(
-                depth,
+                basis,
                 moddown_rounding=rounding,
                 basis_conversion=basis_conversion,
                 key_prime_ids=key_prime_ids,
@@ -286,7 +281,7 @@ class CkksDeviceResources:
             assert self._key_switch is not None
             self._rotation_sums[token] = prepare_rotation_sum_tables(
                 self._key_switch,
-                depth,
+                basis,
                 rescale=rescale,
                 rounding=rounding,
                 basis_conversion=basis_conversion,
@@ -296,19 +291,19 @@ class CkksDeviceResources:
         return self._rotation_sums[token]
 
     def modulus_raise_operands(
-        self, source_depth: int, target_depth: int
+        self, source_basis: tuple[int, ...], target_basis: tuple[int, ...]
     ) -> tuple[dict[str, torch.Tensor], dict[str, object]]:
-        """Prepare centered-extension operands on this configuration's Q chain."""
+        """Prepare centered-extension operands from one Q basis to another."""
         from ..rns.tables import centered_basis_extension_tables
 
-        token = ("centered", source_depth, target_depth)
+        token = ("centered", source_basis, target_basis)
         if token not in self._modulus_raise:
             self._modulus_raise[token] = (
                 centered_basis_extension_tables(
                     self.rns_context,
                     self.rns_context,
-                    self.rns_layout.prime_ids(source_depth),
-                    self.rns_layout.prime_ids(target_depth),
+                    source_basis,
+                    target_basis,
                 ),
                 {},
             )
@@ -316,8 +311,8 @@ class CkksDeviceResources:
 
     def encapsulated_modulus_raise_operands(
         self,
-        source_depth: int,
-        target_depth: int,
+        source_basis: tuple[int, ...],
+        target_basis: tuple[int, ...],
         low_p_moduli: tuple[int, ...],
         return_prime: int,
         return_p_moduli: tuple[int, ...],
@@ -329,8 +324,8 @@ class CkksDeviceResources:
 
         token = (
             "encapsulated",
-            source_depth,
-            target_depth,
+            source_basis,
+            target_basis,
             low_p_moduli,
             return_prime,
             return_p_moduli,
@@ -340,8 +335,8 @@ class CkksDeviceResources:
             self._modulus_raise[token] = prepare_encapsulated_raise_operands(
                 self.rns_context,
                 self.ntt_context,
-                source_depth=source_depth,
-                target_depth=target_depth,
+                source_basis=source_basis,
+                target_basis=target_basis,
                 low_p_moduli=low_p_moduli,
                 return_prime=return_prime,
                 return_p_moduli=return_p_moduli,
@@ -371,13 +366,15 @@ class CkksDeviceResources:
             self._rescale[key] = cached
         return cached
 
-    def reconstruction_operands(self, depth: int) -> tuple[torch.Tensor, ...]:
+    def reconstruction_operands(
+        self, basis: tuple[int, ...]
+    ) -> tuple[torch.Tensor, ...]:
         """Prepare Q parameters and centered mixed-radix reconstruction tables."""
         tables = self._decrypt_reconstruction
         if tables is None:
-            tables = DecryptReconstructionTables.create(self.rns_context)
+            tables = DecryptReconstructionTables(self.rns_context)
             self._decrypt_reconstruction = tables
-        return tables.tensor_operands(self.rns_context, depth)
+        return tables.tensor_operands(basis)
 
     @property
     def bindings(self) -> ResourceBindings:

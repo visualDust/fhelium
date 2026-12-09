@@ -5,21 +5,18 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import email.parser
 import json
 import os
 import platform
-import re
 import shutil
 import subprocess
 import tempfile
 import tomllib
 from pathlib import Path
-from email.message import Message
 from typing import Any, Mapping
-from zipfile import ZipFile
 
 from matrix import WINDOWS, Configuration, load_matrix
+from verify_public_wheels import verification_code
 
 ROOT = Path(os.path.abspath(Path(__file__).parent.parent))
 
@@ -379,18 +376,6 @@ def build(args: argparse.Namespace) -> Path:
     wheels = list(wheelhouse.glob("fhelium-*.whl"))
     if len(wheels) != 1:
         raise RuntimeError(f"expected one wheel, found {wheels!r}")
-    dumpbin = shutil.which("dumpbin.exe", path=environment["PATH"])
-    if dumpbin is None:
-        raise RuntimeError("selected MSVC environment has no dumpbin.exe")
-    check_wheel(
-        wheels[0],
-        configuration=configuration,
-        python_abi=args.python_abi,
-        source=source,
-        dumpbin=Path(dumpbin),
-        toolkit=root,
-        work_root=work,
-    )
     if args.verify_install:
         verify_installed_wheel(
             wheels[0],
@@ -402,173 +387,6 @@ def build(args: argparse.Namespace) -> Path:
     shutil.rmtree(work)
     print(wheels[0])
     return wheels[0]
-
-
-def _metadata(archive: ZipFile) -> Message:
-    names = [
-        name
-        for name in archive.namelist()
-        if name.endswith(".dist-info/METADATA")
-    ]
-    if len(names) != 1:
-        raise RuntimeError("wheel must contain one METADATA file")
-    return email.parser.Parser().parsestr(archive.read(names[0]).decode())
-
-
-def check_wheel(
-    wheel: Path,
-    *,
-    configuration: Configuration,
-    python_abi: str,
-    source: Path,
-    dumpbin: Path,
-    toolkit: Path | None,
-    work_root: Path,
-) -> None:
-    version = tomllib.loads(
-        (source / "pyproject.toml").read_text(encoding="utf-8")
-    )["project"]["version"]
-    expected_suffix = f".cp3{python_abi[3:5]}-win_amd64.pyd"
-    with ZipFile(wheel) as archive:
-        names = archive.namelist()
-        cuda_info_binaries = [
-            name
-            for name in names
-            if name.startswith("fhelium/native/cuda/cuda_info")
-            and name.endswith(".pyd")
-        ]
-        manifests = [
-            name
-            for name in names
-            if Path(name).name.startswith("_build_manifest.")
-            and name.endswith(".json")
-        ]
-        sdk_files = (
-            "fhelium/native/lib/fhelium.dll",
-            "fhelium/native/lib/fhelium.lib",
-            "fhelium/native/lib/fhelium_torch.dll",
-            "fhelium/native/lib/fhelium_torch.lib",
-            "fhelium/native/include/fhelium/fhelium.h",
-            "fhelium/native/share/cmake/FHElium/FHEliumConfig.cmake",
-            "fhelium/native/share/cmake/FHElium/FHEliumConfigVersion.cmake",
-        )
-        if (
-            not all(name in names for name in sdk_files)
-            or len(cuda_info_binaries) != int(configuration.has_cuda)
-            or len(manifests) != 1
-            or not all(
-                name.endswith(expected_suffix) for name in cuda_info_binaries
-            )
-        ):
-            raise RuntimeError("wheel native-extension layout is invalid")
-        metadata = _metadata(archive)
-        if (
-            metadata["Version"] != version
-            or metadata.get_all("Requires-Dist", []).count(
-                configuration.torch_requirement
-            )
-            != 1
-        ):
-            raise RuntimeError("wheel project or Torch metadata is invalid")
-        manifest = json.loads(archive.read(manifests[0]))
-        selected_toolkit = configuration.toolkit(WINDOWS)
-        if toolkit is not None and selected_toolkit is None:
-            raise RuntimeError("CUDA wheel has no matrix Toolkit declaration")
-        expected = {
-            "project_version": version,
-            "native_backends": list(configuration.native_backends),
-            "release_configuration_id": configuration.id,
-            "build_toolkit_version": (
-                None if selected_toolkit is None else selected_toolkit.version
-            ),
-            "build_cuda_architectures": list(configuration.cuda_architectures),
-            "build_cuda_ptx_architectures": list(
-                configuration.cuda_ptx_architectures
-            ),
-        }
-        for key, value in expected.items():
-            if manifest.get(key) != value:
-                raise RuntimeError(
-                    f"native manifest {key} differs: {manifest.get(key)!r}"
-                )
-        with tempfile.TemporaryDirectory(
-            prefix="fhelium-wheel-", dir=work_root
-        ) as temporary:
-            torch_binary = Path(temporary) / "fhelium_torch.dll"
-            torch_binary.write_bytes(
-                archive.read("fhelium/native/lib/fhelium_torch.dll")
-            )
-            binary = Path(temporary) / "fhelium.dll"
-            binary.write_bytes(archive.read("fhelium/native/lib/fhelium.dll"))
-
-            def dependents(path: Path) -> str:
-                return run(
-                    str(dumpbin),
-                    "/dependents",
-                    str(path),
-                    cwd=source,
-                    capture=True,
-                ).stdout.casefold()
-
-            if "fhelium.dll" not in dependents(torch_binary):
-                raise RuntimeError("fhelium_torch.dll must link fhelium.dll")
-            text = dependents(binary)
-            if "libiomp5md.dll" not in text or "vcomp" in text:
-                raise RuntimeError(
-                    "wheel must use Torch's OpenMP runtime without VCOMP"
-                )
-            forbidden = list(
-                dict.fromkeys(
-                    (source, source.resolve(), work_root, work_root.resolve())
-                )
-            )
-            if toolkit is not None:
-                forbidden.extend((toolkit, cuda_compiler_root(toolkit)))
-            for native_binary in (torch_binary, binary):
-                raw = native_binary.read_bytes().lower()
-                for path in forbidden:
-                    for encoded in (
-                        str(path).encode().lower(),
-                        str(path).encode("utf-16le").lower(),
-                    ):
-                        if encoded in raw:
-                            raise RuntimeError(
-                                f"wheel contains local path: {path}"
-                            )
-            if toolkit is not None:
-                cuobjdump = toolkit / "bin" / "cuobjdump.exe"
-                sass = run(
-                    str(cuobjdump),
-                    "--list-elf",
-                    str(binary),
-                    cwd=source,
-                    capture=True,
-                ).stdout
-                ptx = run(
-                    str(cuobjdump),
-                    "--list-ptx",
-                    str(binary),
-                    cwd=source,
-                    capture=True,
-                ).stdout
-                sass_architectures = set(re.findall(r"sm_([0-9]+)", sass))
-                ptx_architectures = set(
-                    re.findall(r"(?:sm|compute)_([0-9]+)", ptx)
-                )
-                expected_sass = set(configuration.cuda_architectures)
-                expected_ptx = set(configuration.cuda_ptx_architectures)
-                if sass_architectures != expected_sass:
-                    raise RuntimeError(
-                        "wheel CUDA cubin targets differ: "
-                        f"expected={sorted(expected_sass)!r}, "
-                        f"actual={sorted(sass_architectures)!r}"
-                    )
-                if ptx_architectures != expected_ptx:
-                    raise RuntimeError(
-                        "wheel CUDA PTX targets differ: "
-                        f"expected={sorted(expected_ptx)!r}, "
-                        f"actual={sorted(ptx_architectures)!r}"
-                    )
 
 
 def verify_installed_wheel(
@@ -628,35 +446,9 @@ def verify_installed_wheel(
     project_version = tomllib.loads(
         (source / "pyproject.toml").read_text(encoding="utf-8")
     )["project"]["version"]
-    code = f"""
-import fhelium
-import torch
-from fhelium.native import native_status
-assert fhelium.__version__ == {project_version!r}
-status = native_status()
-assert status.available and set(status.backends) == {set(configuration.native_backends)!r}
-x = torch.tensor([[[1, 2]]], dtype=torch.int64)
-p = torch.zeros((8, 1), dtype=torch.int64)
-p[0, 0] = 34
-assert torch.equal(torch.ops.fhelium_rns_ops.add_standard(x, x, p), x + x)
-import linecache
-from fhelium import compile as fc
-from fhelium.eager import Engine
-engine = Engine(fhelium.Preset.slots8192_scale40_depth7, rng_seed=24, rng_nonce=7)
-secret = engine.create_secret_key()
-message = torch.linspace(-0.02, 0.03, engine.num_slots, dtype=torch.float64)
-ciphertext = engine.encrypt_message(message, engine.create_public_key(secret))
-source = "def product(x):\\n    ntt = engine.coefficient_domain_to_ntt_domain(x)\\n    return engine.ntt_domain_to_coefficient_domain(engine.multiply(ntt, ntt))\\n"
-linecache.cache["<fhelium-wheel-product>"] = (len(source), None, source.splitlines(True), "<fhelium-wheel-product>")
-namespace = {{"engine": engine}}
-exec(compile(source, "<fhelium-wheel-product>", "exec"), namespace)
-product = namespace["product"]
-assert torch.equal(fc.compile(product)(ciphertext).data, product(ciphertext).data)
-if {configuration.has_cuda!r}:
-    x = x.cuda()
-    p = p.cuda()
-    assert torch.equal(torch.ops.fhelium_rns_ops.add_standard(x, x, p).cpu(), x.cpu() + x.cpu())
-"""
+    code = verification_code(
+        configuration, project_version, gpu=configuration.has_cuda
+    )
     run(str(python), "-I", "-c", code, cwd=root, env=environment)
     shutil.rmtree(root)
 

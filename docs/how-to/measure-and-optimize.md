@@ -4,7 +4,7 @@ Optimization starts from a correct evaluator and a small reproducible measuremen
 
 ## Prerequisites
 
-Have an evaluator whose decoded output matches a clear-message reference within its error criterion, representative inputs, and the keys it needs. Record the CKKS preset, the input and output depth, the actual scale, the device with its full model name, power limit, and SM clock, and whether CUDA Graphs are enabled.
+Have an evaluator whose decoded output matches a clear-message reference within its error criterion, representative inputs, and the keys it needs. Record the CKKS preset, the input and output level, the actual scale, the device with its full model name, power limit, and SM clock, and whether CUDA Graphs are enabled.
 
 ## 1. Take a before/after measurement
 
@@ -81,17 +81,17 @@ Compiled functions on one device share one arena, so its size follows the larges
 | Device memory | Streaming with `DoubleBuffer`, Residency placement between compiled calls, fewer resident keys. |
 | Independent requests | Homogeneous batching or data parallelism across GPUs. |
 
-Model weights and evaluation keys usually dominate device memory and host-device traffic. A dense prepared plaintext holds $\text{rows}\times N$ residues per diagonal, where rows is the number of active primes at its depth, while a compressed plaintext of slot period $p$ holds $\text{rows}\times 2p$, which is smaller by the factor $\text{slots}/p$; diagonals are periodic when the packing replicates the input vector or token segments share weights, and `fhelium.algorithms.linear` prepares such diagonals compressed. Encode plaintexts at the depth that consumes them, since rows decrease with depth. Compact keys hold half the bytes of expanded keys. Weights streamed with `DoubleBuffer` one layer ahead approach $\max(T, C)$ for transfer time $T$ and compute time $C$; streaming hides the transfer when each streamed byte is reused by enough computation that the compute time per byte exceeds the transfer time per byte, roughly when the reuse factor exceeds the ratio of device-memory bandwidth to host-device bandwidth. [Prepare and evaluate compressed plaintexts](../tutorial/compressed-plaintext.md) and [Manage CUDA memory with buffers and Residency](manage-cuda-memory.md) describe the mechanisms.
+Model weights and evaluation keys usually dominate device memory and host-device traffic. A dense prepared plaintext holds $\text{rows}\times N$ residues per diagonal, where rows is the number of active primes at its level, while a compressed plaintext of slot period $p$ holds $\text{rows}\times 2p$, which is smaller by the factor $\text{slots}/p$; diagonals are periodic when the packing replicates the input vector or token segments share weights, and `fhelium.algorithms.linear` prepares such diagonals compressed. Encode plaintexts at the level that consumes them, since rows decrease with level. Compact keys hold half the bytes of expanded keys. Weights streamed with `DoubleBuffer` one layer ahead approach $\max(T, C)$ for transfer time $T$ and compute time $C$; streaming hides the transfer when each streamed byte is reused by enough computation that the compute time per byte exceeds the transfer time per byte, roughly when the reuse factor exceeds the ratio of device-memory bandwidth to host-device bandwidth. [Prepare and evaluate compressed plaintexts](../tutorial/compressed-plaintext.md) and [Manage CUDA memory with buffers and Residency](manage-cuda-memory.md) describe the mechanisms.
 
 Before implementing a mechanism, estimate what it removes, such as the number of key switches, NTTs, launches, or bytes moved, and what it adds, such as larger keys, temporaries, or Graph memory. A substantial latency gain can justify more resident memory; a gain of a few percent rarely justifies a large memory increase.
 
 ## 5. Change one variable
 
-Hold the input, packing, preset, depth schedule, key strategy, warmup, run count, and synchronization fixed while changing one mechanism, and measure latency, memory, and error together. Several controls are non-monotonic, including the hoisting group size, the NTT grouping width, tile sizes, and the Residency lookahead; sweep a small range.
+Hold the input, packing, preset, level schedule, key strategy, warmup, run count, and synchronization fixed while changing one mechanism, and measure latency, memory, and error together. Several controls are non-monotonic, including the hoisting group size, the NTT grouping width, tile sizes, and the Residency lookahead; sweep a small range.
 
 ## 6. Check the invariants
 
-After each change, check the output error, the depth and scale schedule, the active prime rows, the component count, and the rotation direction. An optimization keeps the declared rescale and relinearization placement or updates the computation to the new placement deliberately.
+After each change, check the output error, the level and scale schedule, the active prime rows, the component count, and the rotation direction. An optimization keeps the declared rescale and relinearization placement or updates the computation to the new placement deliberately.
 
 ## Verify the outcome
 

@@ -11,7 +11,7 @@ The shared theme is that encrypted applications should not be optimized one laye
 
 ## Collaborate with us
 
-We welcome research collaborations on FHE algorithms, compilers, numerical methods, runtime systems, distributed execution, benchmarking, and hardware acceleration. FHElium is intended to support work that studies one layer in depth or follows its effects across the encrypted-execution stack. Researchers and organizations interested in developing, evaluating, or integrating related ideas are invited to [contact us](mailto:zgong6@ncsu.edu).
+We welcome research collaborations on FHE algorithms, compilers, numerical methods, runtime systems, distributed execution, benchmarking, and hardware acceleration. FHElium is intended to support work that studies one layer in level or follows its effects across the encrypted-execution stack. Researchers and organizations interested in developing, evaluating, or integrating related ideas are invited to [contact us](mailto:zgong6@ncsu.edu).
 
 If you use FHElium as software, please cite the repository, see also [`CITATION.cff`](https://github.com/VisualDust/fhelium/blob/main/CITATION.cff) or cite the following BibTeX entry:
 
@@ -21,7 +21,7 @@ If you use FHElium as software, please cite the repository, see also [`CITATION.
   author       = {Gong, Zhaoting and Liang, Jiaming and Ran, Ran and Wen, Wujie},
   year         = {2026},
   month        = jul,
-  note         = {Version 0.60.0},
+  note         = {Version 0.70.0},
   url          = {https://github.com/VisualDust/fhelium}
 }
 ```

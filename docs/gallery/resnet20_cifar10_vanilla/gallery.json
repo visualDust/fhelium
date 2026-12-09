@@ -1,0 +1,75 @@
+{
+  "title": "ResNet-20 (vanilla)",
+  "source": "https://github.com/550W-HOST/fhelium-vanilla-apps/tree/main/resnet20_cifar10",
+  "input": "3\u00d732\u00d732 image",
+  "note": "ReLU ranges calibrated",
+  "contributors": [
+    {
+      "name": "550W",
+      "url": "https://550w.host/",
+      "avatar": "https://github.com/550W-HOST.png?size=64"
+    },
+    {
+      "name": "Gavin Gong",
+      "url": "https://github.com/VisualDust",
+      "avatar": "https://github.com/VisualDust.png?size=64"
+    }
+  ],
+  "fhelium": {
+    "version": "0.70.0"
+  },
+  "hardware": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition, 300 W",
+  "environment": {
+    "GPU": {
+      "Model": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "Memory": "96 GB GDDR7",
+      "Power limit": "300 W",
+      "Maximum SM clock": "3,090 MHz",
+      "Driver": "595.112.07"
+    },
+    "Interconnect": {
+      "Host link": "PCIe 5.0 x16",
+      "Host-to-device bandwidth": "57.0 GB/s pinned, 29.5 GB/s pageable"
+    },
+    "CPU": {
+      "Model": "AMD Ryzen Threadripper PRO 9965WX",
+      "Cores": "24 cores, 48 threads",
+      "Maximum frequency": "5.49 GHz"
+    },
+    "Host memory": {
+      "Capacity": "512 GB",
+      "Type": "DDR5-6400",
+      "Channels": "8",
+      "NUMA nodes": "1"
+    },
+    "Software": {
+      "OS": "Ubuntu 24.04.5 LTS",
+      "Python": "3.13.9",
+      "PyTorch": "2.15.0+cu132",
+      "CUDA": "13.2",
+      "Triton": "3.9.0"
+    }
+  },
+  "performance": [
+    {
+      "key": "Compiled",
+      "value": "532.8 ms",
+      "description": "Median latency of one request with the compiled program"
+    },
+    {
+      "key": "Eager",
+      "value": "593.0 ms",
+      "description": "Latency of one request in Eager mode after one warmup"
+    },
+    {
+      "key": "GPU memory",
+      "value": "10.05 GB",
+      "description": "Peak reserved GPU memory of the compiled run; weights and plaintexts stay on the GPU"
+    },
+    {
+      "key": "Accuracy",
+      "value": "92.3%",
+      "description": "Top-1 accuracy on 1,000 sampled CIFAR-10 test images: encrypted 92.3%, plaintext 92.2%"
+    }
+  ]
+}

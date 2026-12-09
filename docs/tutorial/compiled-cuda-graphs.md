@@ -11,7 +11,7 @@ python examples/17_runtime_cuda_graph.py
 python examples/17_runtime_cuda_graph.py --size 16 --runs 100
 ```
 
-The example requires CUDA and uses `slots8192-scale40-depth7`. It prints the latency and segment choices of each `graph` setting, then the pipeline's error, Graph variants, staged copies, and compiled execution memory, and finally the result-ownership counters.
+The example requires CUDA and uses `slots8192-scale40-levels7`. It prints the latency and segment choices of each `graph` setting, then the pipeline's error, Graph variants, staged copies, and compiled execution memory, and finally the result-ownership counters.
 
 ## The two functions
 
@@ -20,14 +20,14 @@ def matvec(x):
     rotated = Ciphertext.stack_batch([x, *engine.rotate_many_by_steps(x, steps)])
     products = engine.sum_plaintext_products(
         engine.coefficient_domain_to_ntt_domain(rotated), diagonals)
-    return engine.rescale_to_next_depth(engine.ntt_domain_to_coefficient_domain(products))
+    return engine.rescale(engine.ntt_domain_to_coefficient_domain(products))
 
 def square(y):
     ntt = engine.coefficient_domain_to_ntt_domain(y)
     return engine.relinearize(engine.multiply(ntt, ntt), relinearization_key, rescale=True)
 ```
 
-`matvec` evaluates $\sum_{k} d_{-k}\odot\operatorname{roll}(x,-k)$ over an 8-slot period with hoisted rotations and one fused plaintext-product sum; `square` multiplies, relinearizes, and rescales. The pipeline moves the input from depth 0 to depth 2.
+`matvec` evaluates $\sum_{k} d_{-k}\odot\operatorname{roll}(x,-k)$ over an 8-slot period with hoisted rotations and one fused plaintext-product sum; `square` multiplies, relinearizes, and rescales. The pipeline moves the input from level 0 to level 2.
 
 ## Graph settings
 

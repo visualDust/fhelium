@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "fhelium_version": "0.60.0",
+  "fhelium_version": "0.70.0",
   "torch_distributions": [
     {
       "os": "linux-x86_64",
@@ -80,7 +80,7 @@
       "torch": "2.15",
       "compute": "cuda-132",
       "configuration": "torch215-cu132",
-      "fhelium_version": "0.60.0",
+      "fhelium_version": "0.70.0",
       "simple_index_url": "https://download.fhelium.550w.host/torch215-cu132/simple/",
       "published": true
     },
@@ -90,7 +90,7 @@
       "torch": "2.15",
       "compute": "cuda-132",
       "configuration": "torch215-cu132",
-      "fhelium_version": "0.60.0",
+      "fhelium_version": "0.70.0",
       "simple_index_url": "https://download.fhelium.550w.host/torch215-cu132/simple/",
       "published": true
     },
@@ -100,7 +100,7 @@
       "torch": "2.14",
       "compute": "cuda-130",
       "configuration": "torch214-cu130",
-      "fhelium_version": "0.60.0",
+      "fhelium_version": "0.70.0",
       "simple_index_url": "https://download.fhelium.550w.host/torch214-cu130/simple/",
       "published": true
     },
@@ -110,7 +110,7 @@
       "torch": "2.14",
       "compute": "cuda-130",
       "configuration": "torch214-cu130",
-      "fhelium_version": "0.60.0",
+      "fhelium_version": "0.70.0",
       "simple_index_url": "https://download.fhelium.550w.host/torch214-cu130/simple/",
       "published": true
     },
@@ -120,7 +120,7 @@
       "torch": "2.15",
       "compute": "cpu",
       "configuration": "torch215-cpu",
-      "fhelium_version": "0.60.0",
+      "fhelium_version": "0.70.0",
       "simple_index_url": "https://download.fhelium.550w.host/torch215-cpu/simple/",
       "published": true
     },
@@ -130,7 +130,7 @@
       "torch": "2.15",
       "compute": "cpu",
       "configuration": "torch215-cpu",
-      "fhelium_version": "0.60.0",
+      "fhelium_version": "0.70.0",
       "simple_index_url": "https://download.fhelium.550w.host/torch215-cpu/simple/",
       "published": true
     },
@@ -140,7 +140,7 @@
       "torch": "2.14",
       "compute": "cpu",
       "configuration": "torch214-cpu",
-      "fhelium_version": "0.60.0",
+      "fhelium_version": "0.70.0",
       "simple_index_url": "https://download.fhelium.550w.host/torch214-cpu/simple/",
       "published": true
     },
@@ -150,7 +150,7 @@
       "torch": "2.14",
       "compute": "cpu",
       "configuration": "torch214-cpu",
-      "fhelium_version": "0.60.0",
+      "fhelium_version": "0.70.0",
       "simple_index_url": "https://download.fhelium.550w.host/torch214-cpu/simple/",
       "published": true
     }

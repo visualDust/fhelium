@@ -7,6 +7,7 @@ from fhelium.values.compressed_plaintext import (
 from fhelium.values.keys import (
     ConjugationKey,
     EncapsulationKey,
+    EvaluationKeyLayout,
     EvaluationKeyRequirements,
     EvaluationKeySet,
     KeySwitchKey,
@@ -33,6 +34,7 @@ __all__ = [
     "CompressedPlaintextLayout",
     "ConjugationKey",
     "EncapsulationKey",
+    "EvaluationKeyLayout",
     "EvaluationKeyRequirements",
     "EvaluationKeySet",
     "KeySwitchKey",

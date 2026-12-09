@@ -145,7 +145,9 @@ FHELIUM_API void forward_ntt_to_montgomery_compact_add_scaled_(
 /// $\mathrm{acc}_c \mathrel{+}= D \cdot k_c R^{-1} \bmod q_r$ for $c \in \{0,
 /// 1\}$, with `key_digit_qp` of shape `[2, key_rows, N]` and digit row $r$
 /// using key row `key_row_start + r`. `coefficient_digit_qp` serves as scratch
-/// storage; its contents after the call are unspecified.
+/// storage; its contents after the call are unspecified. Digit rows
+/// `[skip_row_start, skip_row_start + skip_row_count)` are neither transformed
+/// nor accumulated.
 FHELIUM_API void forward_ntt_montgomery_compact_keyswitch_accumulate_(
     at::Tensor& coefficient_digit_qp,
     const at::Tensor& forward_twiddles,
@@ -154,7 +156,9 @@ FHELIUM_API void forward_ntt_montgomery_compact_keyswitch_accumulate_(
     at::Tensor& accumulator0_qp,
     at::Tensor& accumulator1_qp,
     int64_t key_row_start,
-    int64_t key_p_row_start = -1);
+    int64_t key_p_row_start = -1,
+    int64_t skip_row_start = 0,
+    int64_t skip_row_count = 0);
 
 /// Forward NTT of coefficient-domain Montgomery residues with power-of-two
 /// radix stages, in place.

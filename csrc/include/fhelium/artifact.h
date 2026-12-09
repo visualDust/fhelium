@@ -9,13 +9,14 @@
 //   identity   fhelium_version, native_schema_hash, torch_abi, cuda_runtime
 //              of the producing library (see `io::native_identity`), and the
 //              producing Triton version.
-//   config     the CKKS configuration text; signatures: the exported call
+//   ckks_parameters  the CKKS parameter text; signatures: the exported call
 //              signatures and the entry each one runs.
 //   devices    {execution, other}: the device the entries' Ciphertext
 //              payloads lay on when they were written ("cpu" or "cuda:<k>")
 //              and the further CUDA devices that entries, constants and
 //              materials use, such as a device a function moves a Tensor to.
-//   materials  {keys, rounding, tables, weights}: records {symbol, binding,
+//   materials  {keys, rounding, tables, weights, plaintext_tables}: records
+//              {symbol, binding,
 //              shape, dtype, ...}. `binding` is `caller` (bound with `bind`),
 //              `embedded` (stored as container tensor `tensor`, or with
 //              `view: {sizes, strides, offset}` in elements as that view of
@@ -26,7 +27,12 @@
 //              `rounding_state`: the random stream state that plaintext
 //              encoding and real-scalar arithmetic advance. A weight with
 //              binding `prepare` is output `output` of the per-call preparation
-//              entry `entry`.
+//              entry `entry`. A plaintext table has binding `table`: the int64
+//              words of `weighted_sum_plaintext_table` for the materials
+//              `members` (and `implicit` for a `strided_sparse` `layout`),
+//              the batch `items` (-1 for a whole member) and `groups`, written
+//              when the members are bound and rewritten at its address when
+//              one of them is bound again.
 //   prepare    {name: {entry, inputs, outputs}}: per-call preparation entries,
 //              which compute materials from Tensors the caller supplies with
 //              each call, such as plaintexts encoded from call arguments.
@@ -37,7 +43,13 @@
 //   kernels    [{name, num_warps, warp_size, num_ctas, shared,
 //              parameter_types, scratch: [global size, global alignment,
 //              profile size, profile alignment], triton_version, images:
-//              {<arch>: tensor, ptx: tensor}}], with images as uint8 tensors.
+//              {<arch>: tensor, ptx: tensor}}], with embedded images as uint8
+//              tensors. Each distinct compiled record appears once; launch
+//              instructions refer to its index. Cache images instead hold
+//              {sha256: digest}, naming <digest>.bin in kernel_library.
+//   kernel_library  optional directory relative to the artifact file, holding
+//              the cache's content-addressed device binaries. Cache records
+//              contain only their current-device binary, without PTX.
 //   constants  [{tensor, sizes, strides, offset, device}]: link-time constant
 //              Tensors, each a strided view of one stored tensor, on their
 //              placed `device` ("cpu" or "cuda:<k>").
@@ -124,6 +136,7 @@ class FHELIUM_TORCH_API Artifact : public torch::CustomClassHolder {
   Artifact(const std::string& path, const DeviceMap& devices);
   ~Artifact() override;
 
+  // The manifest JSON text as stored.
   std::string manifest() const;
   // Each device the artifact uses with the device it is placed on, the
   // execution device first.
@@ -171,10 +184,17 @@ class FHELIUM_TORCH_API Artifact : public torch::CustomClassHolder {
   // before running an entry whenever the argument Tensors change.
   void refresh(const std::string& name,
                const std::vector<at::Tensor>& arguments);
+  // Binds the called entry name `callee`, which the artifact does not hold,
+  // to `runner`: entries that call it run that Runner, such as the Runner of
+  // a called entry of another artifact. The binding replaces an earlier one
+  // for the Runners built afterwards.
+  void bind_callee(const std::string& callee,
+                   c10::intrusive_ptr<exec::Runner> runner);
   // A finalized Runner of `entry` with its materials and constants bound.
   // `graphs` is the segment mode (off, on or auto); `arena` holds its arena
   // buffers instead of a Runner-owned region. Called entries run on Runners
-  // that this artifact keeps, with private regions.
+  // that this artifact keeps, with private regions, or on the Runners that
+  // `bind_callee` binds.
   c10::intrusive_ptr<exec::Runner> runner(
       const std::string& entry,
       const std::optional<c10::intrusive_ptr<exec::Arena>>& arena,

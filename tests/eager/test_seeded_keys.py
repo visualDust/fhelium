@@ -21,7 +21,7 @@ def test_compact_keys_match_expanded_keys(device: str) -> None:
     if device.startswith("cuda") and not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
     with torch.device(device):
-        engine = Engine(Preset.slots8192_scale40_depth7, expand_keys=False)
+        engine = Engine(Preset.slots8192_scale40_levels7, expand_keys=False)
         relin = engine.relinearization_key
         rotation = engine.create_rotation_key(3, engine.secret_key)
         assert not relin.is_expanded and not rotation.is_expanded
@@ -30,8 +30,10 @@ def test_compact_keys_match_expanded_keys(device: str) -> None:
         assert expanded_relin.is_expanded and not relin.is_expanded
         index = torch.arange(engine.num_slots, dtype=torch.float64)
         message = 0.01 * torch.sin(index * 0.013)
-        for depth in (0, 4):
-            value = engine.encrypt_message(message, depth=depth)
+        for consumed_levels in (0, 4):
+            value = engine.encrypt_message(
+                message, basis=engine.parameters.chain[-1 - (consumed_levels)]
+            )
             ntt = engine.coefficient_domain_to_ntt_domain(value)
             triplet = engine.multiply(ntt, ntt)
             assert torch.equal(
@@ -45,7 +47,7 @@ def test_compact_keys_match_expanded_keys(device: str) -> None:
 
 
 def test_generated_keys_are_expanded_and_files_store_the_seed(tmp_path) -> None:
-    engine = Engine(Preset.slots8192_scale40_depth7)
+    engine = Engine(Preset.slots8192_scale40_levels7)
     key = engine.create_rotation_key(1, engine.secret_key)
     assert key.is_expanded and key.seed is not None
     expanded = key.data.clone()
@@ -55,7 +57,7 @@ def test_generated_keys_are_expanded_and_files_store_the_seed(tmp_path) -> None:
     fh.save_value(key, path)
     loaded = fh.load_value(path)
     assert not loaded.is_expanded and loaded.seed_spec == key.seed_spec
-    runtime = Engine(engine.config, allow_automatic_key_generation=False)
+    runtime = Engine(engine.parameters, allow_automatic_key_generation=False)
     runtime.keys.add(loaded)
     assert torch.equal(runtime.rotation_key(1, device="cpu").data, expanded)
     if torch.cuda.is_available():

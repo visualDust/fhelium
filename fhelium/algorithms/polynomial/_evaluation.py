@@ -66,7 +66,7 @@ def _validate_encrypted_evaluation(
     ciphertext: Ciphertext,
     polynomial: Polynomial,
     *,
-    required_depths: int,
+    consumed_levels: int,
     relinearization_key: RelinearizationKey
     | EvaluationKeySet
     | Mapping[int, RelinearizationKey]
@@ -87,22 +87,21 @@ def _validate_encrypted_evaluation(
             'NTT/Montgomery ciphertext input'
         )
     ciphertext.assert_state(modulus_basis='Q', components=2)
-    output_depth = ciphertext.depth + required_depths
-    if output_depth > engine.max_depth:
+    remaining = engine.levels_remaining(ciphertext)
+    if consumed_levels > remaining:
         raise ValueError(
-            f'{evaluator_name} needs {required_depths} depth transitions '
-            f'from entry depth {ciphertext.depth}, but the final public '
-            f'depth is {engine.max_depth}'
+            f'{evaluator_name} needs {consumed_levels} rescales, but the '
+            f'modulus chain has {remaining} after the input basis'
         )
     if requires_relinearization:
         if relinearization_key is None:
             raise ValueError(f'{evaluator_name} requires a relinearization key')
         if isinstance(relinearization_key, (EvaluationKeySet, Mapping)):
-            # The aligned product determines the depth-specific key at consumption.
+            # The aligned product determines the level-specific key at consumption.
             return
         if type(relinearization_key) is not RelinearizationKey:
             raise TypeError(
-                "relinearization_key must be a primitive key, an inventory, or bound depth references"
+                "relinearization_key must be a primitive key, an inventory, or bound level references"
             )
         engine.validate_key_switch_key(relinearization_key)
         if relinearization_key.modulus_basis != 'QP':
